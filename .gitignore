@@ -1,0 +1,27 @@
+# Secrets & environment
+.env
+*.key
+
+# Python & virtualenvs
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Generated media, caches & local projects
+output/
+projects/
+assets/sfx/
+assets/ambience/
+assets/iconify_cache/
+*.mp4
+*.wav
+*.mp3
+*.ass
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

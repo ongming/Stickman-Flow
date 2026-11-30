@@ -1,0 +1,2134 @@
+"""
+cartoon_engine.py (v6.0 — Lush Multi-Layered 2D Studio Worlds + 3-Stage Compositor)
+Upgraded visual richness & unified pipeline:
+  - 12 procedural 2D vector studio worlds (Kurzgesagt / Gravity Falls inspired)
+  - Uniform 3-Stage Compositor across ALL static background modes (vector_2d, ai_flat_2d, uploaded_image):
+      1) render_bg_layer (BG + world_physics overlays -> RGBA)
+      2) draw_stickman_on_image (Character Actor with custom hoodie/eyes/accessory -> RGBA)
+      3) _apply_shot_camera (Shot framing & camera motion -> RGB)
+  - render_theme_thumbnail(theme, out_path) for 360x640 JPEG theme previews
+"""
+
+import math
+import re
+from pathlib import Path
+from typing import Optional, Union
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageOps
+
+WORLD_THEMES = {
+    "bedroom_night": "Phòng ngủ ánh trăng",
+    "living_room": "Phòng khách gia đình",
+    "kitchen_fridge": "Nhà bếp & Tủ lạnh",
+    "dining_room": "Phòng ăn bàn trống",
+    "city_street": "Đại lộ thành phố",
+    "sky_clouds": "Tầng mây cao",
+    "outer_space": "Quỹ đạo Trái Đất",
+    "work_office": "Phòng làm việc số",
+    "science_lab": "Phòng thí nghiệm AI",
+    "hospital_room": "Phòng bệnh viện & ICU",
+    "school_classroom": "Lớp học & Bảng đen",
+    "bathroom_mirror": "Phòng tắm & Gương soi",
+    "nature_park": "Công viên cây xanh",
+    "dramatic_void": "Sân khấu tâm điểm",
+    "supermarket_pizza": "Siêu thị & Quầy Pizza",
+    "desert_heat": "Sa mạc nắng gắt",
+    "underground_bunker": "Hầm trú ẩn bê tông",
+    "cyberpunk_alley": "Phố Cyberpunk Neon",
+    "underwater_ocean": "Đáy đại dương xanh",
+    "volcano_lava": "Miệng núi lửa dung nham",
+    "arctic_snow": "Bắc cực bão tuyết",
+    "ancient_ruins": "Kim tự tháp & Phế tích",
+    "gym_fitness": "Phòng tập thể hình Gym",
+    "subway_train": "Toa tàu điện ngầm",
+    "rooftop_skyline": "Sân thượng chọc trời",
+    "bathroom_bathtub": "Phòng tắm & Bồn tắm nước",
+    "swimming_pool": "Hồ bơi ngoài trời",
+    "flooded_room": "Căn phòng ngập nước",
+    "elevator_cabin": "Buồng thang máy kín",
+    "human_body_inside": "Bên trong Mạch máu & Cơ thể",
+    "inside_brain": "Bên trong Bộ Não & Nơ-ron",
+    "bloodstream": "Dòng Chảy Mạch Máu & Hồng Cầu",
+    "stomach_interior": "Bên trong Dạ Dày & Axit Tiêu Hóa",
+    "lungs_airway": "Phế Quản & Túi Khí Phổi",
+    "cellular_micro": "Thế Giới Vi Mô Tế Bào & Vi Khuẩn",
+    "forest_jungle": "Rừng rậm nhiệt đới",
+    "bank_vault": "Kho két sắt Ngân hàng",
+    "courtroom_trial": "Phòng xử án Tòa án",
+    "airplane_cabin": "Khoang máy bay",
+    "server_datacenter": "Trung tâm Dữ liệu & AI",
+    "haunted_mansion": "Biệt thự cổ ma ám (Gothic)",
+    "pitch_black_void": "Bóng tối đèn pin nghẹt thở",
+}
+
+INDOOR_THEMES = frozenset({
+    "bedroom_night", "living_room", "kitchen_fridge", "dining_room", "work_office",
+    "science_lab", "hospital_room", "school_classroom", "bathroom_mirror",
+    "bathroom_bathtub", "flooded_room", "elevator_cabin",
+    "underground_bunker", "supermarket_pizza", "gym_fitness", "subway_train",
+    "human_body_inside", "inside_brain", "bloodstream", "stomach_interior", "lungs_airway", "cellular_micro",
+    "bank_vault", "courtroom_trial", "airplane_cabin", "server_datacenter",
+    "haunted_mansion", "pitch_black_void",
+})
+
+
+def get_scene_actor_scale(theme: str, base_scale: float = 1.05) -> float:
+    """Calibrate stickman height to human-scale (0.85x indoors, 0.68x outdoors) while allowing giant/tiny overrides."""
+    factor = 0.85 if theme in INDOOR_THEMES else 0.68
+    return max(0.25, min(3.20, float(base_scale) * factor))
+
+WORLD_PHYSICS = {
+    "normal": "Trọng lực chuẩn",
+    "zero_gravity": "Không trọng lực (Trôi nổi)",
+    "heavy_crash": "Rơi va đập mạnh",
+    "time_freeze": "Đóng băng thời gian",
+    "chaos_storm": "Rung chấn hỗn loạn",
+    "spotlight_twist": "Chiếu sáng điểm nhấn",
+}
+
+SHOT_TYPES = {
+    "closeup": "Cận mặt (Close-Up 1.5x)",
+    "extreme_closeup": "Siêu cận mặt (Extreme Face 2.3x)",
+    "medium": "Trung cảnh (Medium)",
+    "wide": "Toàn cảnh (Wide)",
+    "low_angle": "Góc thấp ngước lên (Hero Tilt)",
+    "high_angle": "Góc cao từ trên (Bird's Eye)",
+    "tracking": "Camera bám nhân vật di chuyển",
+    "dutch_zoom": "Góc nghiêng kịch tính (-6°)",
+    "rule_thirds_left": "Lệch Trái 1/3 (Thấy rõ cảnh phải)",
+    "rule_thirds_right": "Lệch Phải 1/3 (Thấy rõ cảnh trái)",
+    "worm_eye_up": "Sát đất ngước lên (Worm's Eye)",
+    "bird_eye_down": "Từ trên cao nhìn xuống (Top-Down)",
+    "over_the_shoulder": "Qua vai nhìn tới (OTS Sau lưng)",
+    "silhouette_backlit": "Ngược sáng bóng đen (Mắt phát sáng)",
+}
+
+CAMERA_FX_LABELS = {
+    "auto": "Tự động theo góc máy",
+    "radial_burst": "Mờ tỏa tâm + Tia tốc độ",
+    "rgb_glitch": "Tách màu RGB (Glitch Impact)",
+    "cinema_bars": "Viền đen điện ảnh (2.35:1)",
+    "impact_flash": "Chớp sáng + Rung va chạm",
+    "vignette_focus": "Tâm điểm tối viền (Focus)",
+}
+
+TRANSITION_LABELS = {
+    "auto": "Tự động xoay vòng",
+    "cut_clean": "Cắt sắc điện ảnh (Cut)",
+    "zoom_through": "Vút Zoom xuyên cảnh",
+    "dive_head": "Zoom Xuyên Đầu -> Vào Não",
+    "dive_chest": "Zoom Xuyên Ngực -> Tim/Mạch Máu",
+    "dive_stomach": "Zoom Xuyên Bụng -> Dạ Dày",
+    "dive_skin_micro": "Zoom Xuyên Da -> Thế Giới Vi Mô",
+    "pull_out_body": "Vút Lùi Ra Ngoài Cơ Thể",
+    "zoom_out_reveal": "Mở Rộng Toàn Cảnh Không Gian",
+    "whip_pan_left": "Lia vút Trái (Whip Left)",
+    "whip_pan_right": "Lia vút Phải (Whip Right)",
+    "flash_cut": "Chớp sáng chuyển cảnh",
+    "glitch_cut": "Nhiễu sóng RGB Cut",
+    "iris_wipe": "Đóng/mở vòng tròn (Iris)",
+}
+
+ACTOR_MODES = {
+    "auto": "Tự động theo cảnh",
+    "full": "Nhân vật đầy đủ",
+    "xray_silhouette": "Chế độ X-Quang xuyên thấu",
+    "hidden": "Ẩn nhân vật (Cảnh nội tạng/vi mô)",
+}
+
+# 2.5D Environment Lighting, Floor Grounding & Rim-Light Stage Profiles
+WORLD_STAGE_PROFILES = {
+    "inside_brain":      {"floor_y": 0.78, "rim": (167, 139, 250), "rim_alpha": 0.42, "light_dir": 0.0,  "fg_ring": (67, 56, 202)},
+    "bloodstream":       {"floor_y": 0.77, "rim": (248, 113, 113), "rim_alpha": 0.44, "light_dir": 0.2,  "fg_ring": (127, 29, 29)},
+    "human_body_inside": {"floor_y": 0.77, "rim": (248, 113, 113), "rim_alpha": 0.40, "light_dir": 0.2,  "fg_ring": (127, 29, 29)},
+    "stomach_interior":  {"floor_y": 0.77, "rim": (163, 230, 53),  "rim_alpha": 0.45, "light_dir": 0.0,  "fg_ring": (136, 19, 55)},
+    "lungs_airway":      {"floor_y": 0.76, "rim": (251, 146, 160), "rim_alpha": 0.36, "light_dir": -0.2, "fg_ring": (159, 18, 57)},
+    "living_room":       {"floor_y": 0.76, "rim": (250, 204, 21),  "rim_alpha": 0.20, "light_dir": 0.3,  "fg_ring": None},
+    "cellular_micro":    {"floor_y": 0.79, "rim": (45, 212, 191),  "rim_alpha": 0.45, "light_dir": 0.1,  "fg_ring": (19, 78, 74)},
+    "volcano_lava":      {"floor_y": 0.76, "rim": (251, 146, 60),  "rim_alpha": 0.48, "light_dir": 0.0,  "fg_ring": (124, 45, 18)},
+    "underwater_ocean":  {"floor_y": 0.76, "rim": (56, 189, 248),  "rim_alpha": 0.42, "light_dir": 0.0,  "fg_ring": (12, 74, 110)},
+    "cyberpunk_alley":   {"floor_y": 0.76, "rim": (236, 72, 153),  "rim_alpha": 0.44, "light_dir": -0.5, "fg_ring": (49, 16, 66)},
+    "science_lab":       {"floor_y": 0.75, "rim": (34, 211, 238),  "rim_alpha": 0.34, "light_dir": -0.4, "fg_ring": (15, 23, 42)},
+    "hospital_room":     {"floor_y": 0.75, "rim": (186, 230, 253), "rim_alpha": 0.28, "light_dir": 0.4,  "fg_ring": (15, 23, 42)},
+    "arctic_snow":       {"floor_y": 0.76, "rim": (224, 242, 254), "rim_alpha": 0.36, "light_dir": -0.3, "fg_ring": (14, 116, 144)},
+    "outer_space":       {"floor_y": 0.74, "rim": (125, 211, 252), "rim_alpha": 0.40, "light_dir": -0.6, "fg_ring": (6, 9, 25)},
+    "haunted_mansion":   {"floor_y": 0.75, "rim": (147, 197, 253), "rim_alpha": 0.32, "light_dir": 0.4,  "fg_ring": (12, 16, 34)},
+    "pitch_black_void":  {"floor_y": 0.76, "rim": (186, 230, 253), "rim_alpha": 0.38, "light_dir": 0.0,  "fg_ring": (2, 3, 8)},
+}
+
+SCENE_VFX_LABELS = {
+    "auto": "Tự động theo bối cảnh",
+    "none": "Không phủ VFX",
+    "god_rays": "Luồng nắng / Ánh trăng xiên",
+    "rain_splashes": "Mưa rơi + Nước bắn sàn",
+    "snow_frost": "Tuyết xoáy + Sương băng viền",
+    "fire_embers": "Tàn lửa bay + Quầng nhiệt đỏ",
+    "smoke_mist": "Sương mù / Khói trôi sàn",
+    "underwater_rays": "Tia sáng dưới nước + Bọt khí",
+    "confetti_party": "Pháo giấy ăn mừng tung bay",
+    "cyber_matrix": "Dải dữ liệu số Cyberpunk",
+    "danger_pulse": "Viền đỏ báo động nhịp tim",
+    "bokeh_dream": "Đốm sáng Bokeh tiền cảnh",
+    "lightning_flash": "Tia chớp lóe sáng bầu trời",
+    "comic_pops": "Ký hiệu hoạt hình bật nảy",
+}
+
+INK = (20, 23, 36)
+_GRAD_CACHE: dict[tuple, Image.Image] = {}
+
+
+def _draw_potted_plant(d: ImageDraw.ImageDraw, cx: float, bottom_y: float, s: float, lw: int, pot_col=(188, 92, 58)):
+    _draw_outlined_box(d, cx, bottom_y - 24 * s, 54 * s, 46 * s, pot_col, 0.0, lw, highlight=(224, 128, 88))
+    _draw_outlined_box(d, cx, bottom_y - 49 * s, 64 * s, 14 * s, pot_col, 0.0, max(2, lw - 1))
+    leaves = [(-22, -74, 24, 18, -0.5), (22, -74, 24, 18, 0.5), (0, -92, 20, 32, 0.0)]
+    for lx, ly, rx, ry, ang in leaves:
+        pts = _rot_poly(
+            [(cx + (lx - rx) * s, bottom_y + ly * s), (cx + lx * s, bottom_y + (ly - ry) * s),
+             (cx + (lx + rx) * s, bottom_y + ly * s), (cx + lx * s, bottom_y + (ly + ry * 0.6) * s)],
+            cx + lx * s, bottom_y + ly * s, ang,
+        )
+        d.polygon(pts, fill=(56, 174, 88), outline=INK)
+        d.line(pts + [pts[0]], fill=INK, width=max(2, int(3 * s)))
+
+
+def _draw_bookshelf(d: ImageDraw.ImageDraw, cx: float, cy: float, w: float, h: float, s: float, lw: int, wood=(114, 72, 46)):
+    _draw_outlined_box(d, cx, cy, w, h, wood, 0.0, lw, highlight=(146, 98, 66), shadow=(82, 48, 30))
+    rows = 3
+    row_h = h / rows
+    book_cols = [(228, 68, 82), (68, 152, 238), (242, 186, 48), (62, 186, 138), (178, 98, 228)]
+    for r in range(rows):
+        sy = cy - h / 2 + (r + 1) * row_h
+        d.rectangle([cx - w / 2 + 8 * s, sy - row_h + 8 * s, cx + w / 2 - 8 * s, sy - 6 * s], fill=(64, 38, 24))
+        d.line([(cx - w / 2, sy), (cx + w / 2, sy)], fill=INK, width=lw)
+        if r < 2:
+            bx = cx - w / 2 + 22 * s
+            for b in range(5):
+                bw = (16 + (b % 2) * 6) * s
+                bh = (row_h * 0.62 + (b % 3) * 6 * s)
+                _draw_outlined_box(d, bx + bw / 2, sy - bh / 2 - 4 * s, bw, bh, book_cols[(b + r) % len(book_cols)], 0.0, max(2, int(2.5 * s)))
+                bx += bw + 3 * s
+
+
+def _draw_curtained_window(d: ImageDraw.ImageDraw, wx: float, wy: float, ww: float, wh: float, s: float, lw: int, sky_col=(18, 28, 64), curtain_col=(136, 48, 68)):
+    _draw_outlined_box(d, wx, wy, ww, wh, sky_col, 0.0, lw, highlight=(sky_col[0] + 22, sky_col[1] + 32, min(255, sky_col[2] + 44)))
+    d.line([(wx - ww / 2, wy), (wx + ww / 2, wy)], fill=INK, width=lw)
+    d.line([(wx, wy - wh / 2), (wx, wy + wh / 2)], fill=INK, width=lw)
+    # Curtain rod & side drapes
+    d.line([(wx - ww * 0.62, wy - wh * 0.56), (wx + ww * 0.62, wy - wh * 0.56)], fill=(76, 52, 38), width=max(3, lw))
+    cw = ww * 0.22
+    _draw_outlined_box(d, wx - ww * 0.46, wy, cw, wh * 1.06, curtain_col, 0.0, max(2, lw - 1), shadow=(max(10, curtain_col[0] - 32), max(10, curtain_col[1] - 20), max(10, curtain_col[2] - 20)))
+    _draw_outlined_box(d, wx + ww * 0.46, wy, cw, wh * 1.06, curtain_col, 0.0, max(2, lw - 1), shadow=(max(10, curtain_col[0] - 32), max(10, curtain_col[1] - 20), max(10, curtain_col[2] - 20)))
+
+
+def _draw_floor_rug(d: ImageDraw.ImageDraw, cx: float, cy: float, rw: float, rh: float, s: float, lw: int, col=(148, 52, 68), border_col=(226, 178, 86)):
+    d.ellipse([cx - rw, cy - rh, cx + rw, cy + rh], fill=col, outline=INK, width=lw)
+    d.ellipse([cx - rw * 0.80, cy - rh * 0.78, cx + rw * 0.80, cy + rh * 0.78], outline=border_col, width=max(2, int(4 * s)))
+
+
+def _extract_context_tags(scene: Optional[dict]) -> dict:
+    """Parse scene narration + bg_description + title for deterministic contextual props (whole-word safe)."""
+    if not scene:
+        return {}
+    from modules.foreground_rig import has_kw
+    text = f"{scene.get('bg_description', '')} {scene.get('title', '')} {scene.get('narration', '')}".lower()
+    m_day = re.search(r"\b(?:day|ngày|hour|giờ)\s*#?\s*(\d+)\b", text)
+    day_num = int(m_day.group(1)) if m_day else None
+    return {
+        "day_num": day_num,
+        "has_calendar": bool(day_num or has_kw(text, ("calendar", "week", "day", "days", "lịch", "tuần", "ngày"))),
+        "has_food": has_kw(text, ("pizza", "burger", "food", "hungry", "eat", "eating", "meal", "bread", "steak", "thức ăn", "đồ ăn", "đói", "bánh", "ăn thịt")),
+        "is_empty_plate": has_kw(text, ("empty plate", "starve", "starving", "no food", "fasting", "nhịn ăn", "bụng trống", "không ăn")),
+        "has_energy": has_kw(text, ("energy", "battery", "tired", "exhausted", "exhaustion", "weak", "fatigue", "năng lượng", "kiệt sức", "mệt mỏi", "pin")),
+        "has_heart": has_kw(text, ("heart", "pulse", "heartbeat", "blood", "doctor", "icu", "bpm", "tim", "nhịp tim", "máu")),
+        "has_money": has_kw(text, ("money", "cash", "dollar", "dollars", "rich", "billion", "bank", "coin", "tiền", "tỷ", "ngân hàng")),
+        "has_ice": has_kw(text, ("ice", "freeze", "freezing", "frozen", "cold", "snow", "winter", "hypothermia", "băng", "đóng băng", "lạnh", "tuyết", "hạ thân nhiệt")),
+        "has_fire": has_kw(text, ("fire", "flame", "flames", "burn", "burning", "lava", "lửa", "cháy", "dung nham")),
+        "has_storm": has_kw(text, ("storm", "rain", "raining", "rainstorm", "thunder", "lightning", "tornado", "bão", "mưa", "sấm", "sét")),
+        "has_tech": has_kw(text, ("phone", "screen", "code", "computer", "ai", "robot", "signal", "điện thoại", "màn hình")),
+    }
+
+
+def _draw_context_props(
+    stage: Image.Image,
+    tags: dict,
+    physics: str,
+    t: float,
+    theme: str,
+) -> Image.Image:
+    """Overlay crisp, non-obstructive contextual 2D vector props matching scene semantics."""
+    if not tags:
+        return stage
+    W, H = stage.size
+    s = W / 1080.0
+    lw = max(3, int(5 * s))
+    eff_t = 0.35 if physics == "time_freeze" else t
+    floor_y = int(H * 0.76)
+
+    d = ImageDraw.Draw(stage)
+
+    # 1) Wall Calendar with day tally X marks (indoor non-anatomical scenes only)
+    outdoor_themes = {
+        "outer_space", "sky_clouds", "desert_heat", "underwater_ocean",
+        "nature_park", "arctic_snow", "volcano_lava", "city_street",
+        "rooftop_skyline", "cyberpunk_alley", "swimming_pool",
+        "human_body_inside", "inside_brain", "bloodstream", "stomach_interior",
+        "lungs_airway", "cellular_micro",
+    }
+    if tags.get("has_calendar") and theme not in outdoor_themes and str(scene.get("lighting_mood") or "").lower() != "backlit_nightmare":
+        cx, cy = W * 0.14, H * 0.21
+        _draw_outlined_box(d, cx, cy, 118 * s, 126 * s, (246, 248, 252), 0.0, lw, shadow=(214, 220, 232))
+        _draw_outlined_box(d, cx, cy - 46 * s, 118 * s, 32 * s, (224, 52, 68), 0.0, lw, highlight=(246, 86, 102))
+        day_marks = min(7, max(1, tags.get("day_num") or 3))
+        for k in range(7):
+            gx = cx - 36 * s + (k % 4) * 24 * s
+            gy = cy - 10 * s + (k // 4) * 28 * s
+            d.rectangle([gx - 8 * s, gy - 8 * s, gx + 8 * s, gy + 8 * s], fill=(224, 230, 242), outline=INK, width=max(1, int(2 * s)))
+            if k < day_marks:
+                d.line([(gx - 6 * s, gy - 6 * s), (gx + 6 * s, gy + 6 * s)], fill=(224, 42, 58), width=max(2, int(3 * s)))
+                d.line([(gx + 6 * s, gy - 6 * s), (gx - 6 * s, gy + 6 * s)], fill=(224, 42, 58), width=max(2, int(3 * s)))
+
+    # 2) Energy / Battery Gauge corner icon
+    if tags.get("has_energy"):
+        dx, dy, ang = _prop_offset(physics, t, 6)
+        bx, by = W * 0.87 + dx * 0.35 * s, H * 0.20 + dy * 0.25 * s
+        _draw_outlined_box(d, bx, by, 76 * s, 42 * s, (30, 36, 52), ang, lw)
+        _draw_outlined_box(d, bx + 42 * s, by, 12 * s, 20 * s, (164, 174, 194), ang, max(2, lw - 1))
+        bar_col = (238, 62, 74) if tags.get("is_empty_plate") else (62, 218, 124)
+        bar_w = 18 * s if tags.get("is_empty_plate") else 52 * s
+        _draw_outlined_box(d, bx - 22 * s + bar_w / 2, by, bar_w, 24 * s, bar_col, ang, max(2, int(2 * s)))
+
+    # 3) Floating / side food prop (only when food is mentioned and NOT starved/empty)
+    if tags.get("has_food") and not tags.get("is_empty_plate"):
+        dx, dy, ang = _prop_offset(physics, t, 7)
+        px, py = W * 0.84 + dx * 0.5 * s, floor_y - 36 * s + dy * 0.5 * s
+        # Pizza slice or layered burger silhouette
+        tri = _rot_poly([(px - 36 * s, py + 24 * s), (px + 38 * s, py - 18 * s), (px - 22 * s, py - 32 * s)], px, py, ang)
+        d.polygon(tri, fill=(252, 204, 74), outline=INK)
+        d.line(tri + [tri[0]], fill=INK, width=lw)
+        d.ellipse([px - 10 * s, py - 14 * s, px + 8 * s, py + 4 * s], fill=(224, 58, 62), outline=INK, width=max(2, int(2 * s)))
+
+    # 4) Money banknotes & gold coin stack on side
+    if tags.get("has_money"):
+        dx, dy, ang = _prop_offset(physics, t, 8)
+        mx, my = W * 0.16 + dx * 0.4 * s, floor_y - 24 * s + dy * 0.4 * s
+        _draw_outlined_box(d, mx, my, 84 * s, 42 * s, (68, 186, 98), ang - 0.12, lw, highlight=(118, 224, 142))
+        _draw_outlined_box(d, mx + 12 * s, my - 12 * s, 84 * s, 42 * s, (82, 204, 114), ang + 0.08, lw, highlight=(142, 240, 164))
+        for k in range(3):
+            d.ellipse([mx + 44 * s - 16 * s, my + (4 - k * 9) * s - 7 * s, mx + 44 * s + 16 * s, my + (4 - k * 9) * s + 7 * s], fill=(252, 208, 56), outline=INK, width=max(2, int(3 * s)))
+
+    # 5) Heartbeat ECG panel
+    if tags.get("has_heart") and theme != "hospital_room":
+        hx, hy = W * 0.83, H * 0.34
+        _draw_outlined_box(d, hx, hy, 146 * s, 82 * s, (16, 26, 40), 0.0, lw, highlight=(28, 46, 72))
+        wave_pts = [
+            (hx - 58 * s, hy + 8 * s),
+            (hx - 24 * s, hy + 8 * s),
+            (hx - 12 * s, hy - 22 * s),
+            (hx + 2 * s, hy + 26 * s),
+            (hx + 16 * s, hy - 8 * s),
+            (hx + 58 * s, hy + 8 * s),
+        ]
+        d.line(wave_pts, fill=(56, 242, 162), width=max(2, int(4 * s)))
+
+    # 6) Ice crystals / Fire glow / Storm lightning atmospheric accents
+    if tags.get("has_ice") and physics != "time_freeze":
+        ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        od = ImageDraw.Draw(ov)
+        for ix, iy, ir in ((0.10, 0.14, 24), (0.90, 0.18, 20), (0.12, 0.66, 18)):
+            cx, cy, r = W * ix, H * iy, ir * s
+            od.polygon([(cx, cy - r), (cx + r * 0.7, cy), (cx, cy + r), (cx - r * 0.7, cy)], fill=(182, 242, 255, 195), outline=(255, 255, 255, 230))
+        stage = Image.alpha_composite(stage, ov)
+    if tags.get("has_storm"):
+        ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        od = ImageDraw.Draw(ov)
+        for k in range(14):
+            rx = ((k * 163 + int(eff_t * 210)) % 1040 + 20) * s
+            ry = ((k * 271 + int(eff_t * 620)) % 1420 + 40) * s
+            od.line([(rx, ry), (rx - 14 * s, ry + 38 * s)], fill=(185, 224, 255, 145), width=max(2, int(3 * s)))
+        if int(eff_t * 4) % 5 == 0:
+            od.polygon([(W * 0.80, H * 0.06), (W * 0.74, H * 0.22), (W * 0.81, H * 0.22), (W * 0.73, H * 0.38)], fill=(255, 244, 128, 220))
+        stage = Image.alpha_composite(stage, ov)
+
+    return stage
+
+
+def _make_vgrad(W: int, H: int, top_rgb: tuple, mid_rgb: tuple, bot_rgb: tuple, split: float = 0.55) -> Image.Image:
+    key = (W, H, top_rgb, mid_rgb, bot_rgb, split)
+    if key in _GRAD_CACHE:
+        return _GRAD_CACHE[key].copy()
+    y = np.linspace(0.0, 1.0, H, dtype=np.float32)[:, None]
+    c_top = np.array(top_rgb, dtype=np.float32)
+    c_mid = np.array(mid_rgb, dtype=np.float32)
+    c_bot = np.array(bot_rgb, dtype=np.float32)
+
+    t1 = np.clip(y / split, 0.0, 1.0)
+    t2 = np.clip((y - split) / (1.0 - split), 0.0, 1.0)
+    col = np.where(y <= split, c_top + (c_mid - c_top) * t1, c_mid + (c_bot - c_mid) * t2)
+    arr = np.broadcast_to(col[:, None, :], (H, W, 3)).astype(np.uint8)
+    im = Image.fromarray(arr, mode="RGB").convert("RGBA")
+    _GRAD_CACHE[key] = im
+    return im.copy()
+
+
+def _prop_offset(physics: str, t: float, seed_idx: int) -> tuple[float, float, float]:
+    eff_t = 0.35 if physics == "time_freeze" else t
+    phase = seed_idx * 1.37
+
+    if physics == "zero_gravity":
+        rise = min(1.0, eff_t / 2.2)
+        dy = -55 * rise - (75 + 35 * (seed_idx % 3)) * rise + 18 * math.sin(eff_t * 2.3 + phase)
+        dx = 26 * math.sin(eff_t * 1.5 + phase)
+        ang = (0.35 + 0.12 * (seed_idx % 3)) * math.sin(eff_t * 1.8 + phase) * (1 if seed_idx % 2 == 0 else -1)
+        return dx, dy, ang
+
+    if physics == "heavy_crash":
+        if eff_t < 1.15:
+            p = eff_t / 1.15
+            return 12 * math.sin(phase), -340 * (1.0 - p * p), 0.28 * (1.0 - p) * (1 if seed_idx % 2 == 0 else -1)
+        age = eff_t - 1.15
+        bounce = -abs(math.sin(age * 13.0)) * 38.0 * math.exp(-age * 4.5)
+        return 0.0, bounce, 0.06 * math.exp(-age * 4.0) * (1 if seed_idx % 2 == 0 else -1)
+
+    if physics == "time_freeze":
+        return 14 * math.sin(phase), -65 - 25 * (seed_idx % 3), 0.25 * math.cos(phase)
+
+    if physics == "chaos_storm":
+        return 22 * math.sin(eff_t * 11.0 + phase), -16 * abs(math.sin(eff_t * 9.0 + phase)), 0.16 * math.sin(eff_t * 12.0 + phase)
+
+    return 0.0, 0.0, 0.0
+
+
+def _rot_poly(pts: list[tuple[float, float]], cx: float, cy: float, ang: float) -> list[tuple[float, float]]:
+    if abs(ang) < 1e-4:
+        return pts
+    ca, sa = math.cos(ang), math.sin(ang)
+    return [(cx + (x - cx) * ca - (y - cy) * sa, cy + (x - cx) * sa + (y - cy) * ca) for x, y in pts]
+
+
+def _draw_outlined_box(
+    d: ImageDraw.ImageDraw,
+    cx: float,
+    cy: float,
+    w: float,
+    h: float,
+    fill: tuple,
+    ang: float = 0.0,
+    outline_w: int = 5,
+    highlight: tuple = None,
+    shadow: tuple = None,
+):
+    hw, hh = w / 2.0, h / 2.0
+    pts = _rot_poly([(cx - hw, cy - hh), (cx + hw, cy - hh), (cx + hw, cy + hh), (cx - hw, cy + hh)], cx, cy, ang)
+    d.polygon(pts, fill=fill)
+    if highlight:
+        h_pts = _rot_poly(
+            [(cx - hw, cy - hh), (cx + hw, cy - hh), (cx + hw, cy - hh + h * 0.24), (cx - hw, cy - hh + h * 0.24)],
+            cx, cy, ang,
+        )
+        d.polygon(h_pts, fill=highlight)
+    if shadow:
+        s_pts = _rot_poly(
+            [(cx - hw, cy + hh - h * 0.22), (cx + hw, cy + hh - h * 0.22), (cx + hw, cy + hh), (cx - hw, cy + hh)],
+            cx, cy, ang,
+        )
+        d.polygon(s_pts, fill=shadow)
+    d.line(pts + [pts[0]], fill=INK, width=outline_w, joint="curve")
+
+
+def _draw_cartoon_car(d: ImageDraw.ImageDraw, cx: float, cy: float, s: float, body_col: tuple, hi_col: tuple, sh_col: tuple, ang: float = 0.0):
+    lw = max(3, int(5 * s))
+    _draw_outlined_box(d, cx, cy, 224 * s, 54 * s, body_col, ang, lw, highlight=hi_col, shadow=sh_col)
+    rcx, rcy = _rot_poly([(cx - 12 * s, cy - 44 * s)], cx, cy, ang)[0]
+    _draw_outlined_box(d, rcx, rcy, 128 * s, 42 * s, (165, 226, 255), ang, lw, highlight=(225, 248, 255))
+    hx, hy = _rot_poly([(cx + 105 * s, cy - 5 * s)], cx, cy, ang)[0]
+    r_hl = 11 * s
+    d.ellipse([hx - r_hl, hy - r_hl, hx + r_hl, hy + r_hl], fill=(255, 242, 130), outline=INK, width=max(2, int(3 * s)))
+    tx, ty = _rot_poly([(cx - 106 * s, cy - 6 * s)], cx, cy, ang)[0]
+    d.ellipse([tx - 7 * s, ty - 7 * s, tx + 7 * s, ty + 7 * s], fill=(238, 52, 70), outline=INK, width=max(2, int(3 * s)))
+    for wx_off in (-65 * s, 65 * s):
+        wx, wy = _rot_poly([(cx + wx_off, cy + 28 * s)], cx, cy, ang)[0]
+        wr = 25 * s
+        d.ellipse([wx - wr, wy - wr, wx + wr, wy + wr], fill=(28, 32, 44), outline=INK, width=lw)
+        ir = 11 * s
+        d.ellipse([wx - ir, wy - ir, wx + ir, wy + ir], fill=(225, 232, 245), outline=INK, width=max(2, int(3 * s)))
+
+
+def _draw_cartoon_cloud(d: ImageDraw.ImageDraw, cx: float, cy: float, s: float, col=(248, 251, 255), shade=(214, 228, 248)):
+    blobs = [(-58, 10, 42), (-16, -15, 56), (36, -7, 48), (74, 12, 37), (10, 16, 45)]
+    for bx, by, br in blobs:
+        r = (br + 5.5) * s
+        d.ellipse([cx + bx * s - r, cy + by * s - r, cx + bx * s + r, cy + by * s + r], fill=INK)
+    for bx, by, br in blobs:
+        r = br * s
+        d.ellipse([cx + bx * s - r, cy + by * s - r, cx + bx * s + r, cy + by * s + r], fill=shade)
+    for bx, by, br in blobs:
+        r = br * 0.90 * s
+        d.ellipse([cx + bx * s - r, cy + (by - 5) * s - r, cx + bx * s + r, cy + (by - 5) * s + r], fill=col)
+
+
+def _draw_particles_and_vignette(img: Image.Image, eff_t: float, particle_col: tuple, count: int = 16) -> Image.Image:
+    W, H = img.size
+    s = W / 1080.0
+    ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    od = ImageDraw.Draw(ov)
+
+    for i in range(count):
+        px = (((i * 173 + int(eff_t * 24 * (1 + i % 3))) % 1040) + 20) * s
+        py = (((i * 293 - int(eff_t * 32 * (1 + i % 2))) % 1820) + 50) * s
+        pr = (3.5 + (i % 4) * 2.5) * s
+        alpha = int(85 + 75 * abs(math.sin(eff_t * 2.5 + i)))
+        od.ellipse([px - pr, py - pr, px + pr, py + pr], fill=(*particle_col, alpha))
+
+    for band in range(8):
+        a = int(52 * ((8 - band) / 8.0) ** 1.7)
+        bh = int(28 * s)
+        od.rectangle([0, band * bh, W, (band + 1) * bh], fill=(6, 8, 16, a))
+        od.rectangle([0, H - (band + 1) * bh, W, H - band * bh], fill=(6, 8, 16, a))
+
+    base = img.convert("RGBA") if img.mode != "RGBA" else img
+    return Image.alpha_composite(base, ov)
+
+
+def _draw_world_stage(
+    img: Image.Image,
+    theme: str,
+    physics: str,
+    t: float,
+    actor_xy: tuple[float, float],
+    scene: Optional[dict] = None,
+) -> Image.Image:
+    W, H = img.size
+    s = W / 1080.0
+    lw = max(3, int(6 * s))
+    eff_t = 0.35 if physics == "time_freeze" else t
+    floor_y = int(H * 0.76)
+
+    if theme == "bedroom_night":
+        stage = _make_vgrad(W, H, (16, 20, 48), (30, 38, 82), (48, 34, 42), 0.74)
+        d = ImageDraw.Draw(stage)
+
+        for x in range(int(90 * s), W, int(180 * s)):
+            d.line([(x, 0), (x, floor_y)], fill=(26, 32, 68), width=max(2, int(4 * s)))
+        # Wall posters & shelf with books
+        _draw_outlined_box(d, W * 0.22, H * 0.24, 155 * s, 195 * s, (42, 56, 104), 0.0, lw, highlight=(78, 108, 182))
+        _draw_outlined_box(d, W * 0.22, H * 0.24, 118 * s, 148 * s, (64, 92, 152), 0.0, max(2, lw - 2))
+        _draw_outlined_box(d, W * 0.42, H * 0.18, 118 * s, 96 * s, (218, 82, 92), 0.0, lw, highlight=(248, 126, 134))
+        _draw_bookshelf(d, W * 0.14, floor_y - 245 * s, 170 * s, 210 * s, s, max(2, lw - 1))
+
+        # Baseboard & wooden plank floor + bedside rug
+        d.rectangle([0, floor_y - int(24 * s), W, floor_y], fill=(22, 26, 52), outline=INK, width=lw)
+        d.rectangle([0, floor_y, W, H], fill=(78, 48, 38), outline=INK, width=lw)
+        for py in range(floor_y + int(68 * s), H, int(82 * s)):
+            d.line([(0, py), (W, py)], fill=(54, 32, 26), width=max(2, int(4 * s)))
+        _draw_floor_rug(d, W * 0.52, floor_y + 115 * s, 240 * s, 52 * s, s, lw, col=(64, 78, 128), border_col=(142, 178, 232))
+
+        # Curtained night window with twinkling stars & crescent moon
+        wx, wy, ww, wh = int(W * 0.72), int(H * 0.28), int(255 * s), int(335 * s)
+        _draw_curtained_window(d, wx, wy, ww, wh, s, lw, sky_col=(14, 20, 48), curtain_col=(72, 58, 114))
+        mx, my = wx + int(36 * s), wy - int(76 * s)
+        d.ellipse([mx - 44 * s, my - 44 * s, mx + 44 * s, my + 44 * s], fill=(64, 92, 168))
+        d.ellipse([mx - 32 * s, my - 32 * s, mx + 32 * s, my + 32 * s], fill=(255, 246, 178))
+        d.ellipse([mx - 14 * s, my - 40 * s, mx + 38 * s, my + 14 * s], fill=(14, 20, 48))
+        for sx_off, sy_off in ((-55, -88), (-42, 48), (48, 66)):
+            d.ellipse([wx + sx_off * s - 4 * s, wy + sy_off * s - 4 * s, wx + sx_off * s + 4 * s, wy + sy_off * s + 4 * s], fill=(255, 248, 198))
+
+        ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        od = ImageDraw.Draw(ov)
+        beam = [(wx - ww * 0.44, wy + wh * 0.48), (wx + ww * 0.44, wy + wh * 0.48), (W * 0.36, floor_y + 180 * s), (W * 0.02, floor_y + 180 * s)]
+        od.polygon(beam, fill=(145, 195, 255, 36))
+        stage = Image.alpha_composite(stage, ov)
+        d = ImageDraw.Draw(stage)
+
+        bx, by = W * 0.29, floor_y - 46 * s
+        _draw_outlined_box(d, bx - 138 * s, by - 50 * s, 38 * s, 170 * s, (122, 72, 48), 0.0, lw, highlight=(158, 98, 68))
+        _draw_outlined_box(d, bx, by, 296 * s, 74 * s, (238, 242, 252), 0.0, lw, shadow=(202, 210, 228))
+        _draw_outlined_box(d, bx + 34 * s, by + 4 * s, 218 * s, 76 * s, (218, 46, 68), 0.0, lw, highlight=(248, 86, 106), shadow=(164, 26, 46))
+
+        nx, ny = W * 0.82, floor_y - 68 * s
+        dx_n, dy_n, ang_n = _prop_offset(physics, t, 1)
+        _draw_outlined_box(d, nx + dx_n * 0.3 * s, ny + dy_n * 0.25 * s, 154 * s, 138 * s, (112, 66, 44), ang_n * 0.3, lw, highlight=(148, 92, 64))
+        _draw_outlined_box(d, nx + dx_n * 0.3 * s, ny - 32 * s + dy_n * 0.25 * s, 126 * s, 44 * s, (94, 54, 36), ang_n * 0.3, max(2, lw - 2))
+        d.ellipse([nx - 8 * s, ny - 38 * s, nx + 8 * s, ny - 26 * s], fill=(225, 196, 98), outline=INK, width=2)
+
+        dx_c, dy_c, ang_c = _prop_offset(physics, t, 2)
+        ccx, ccy = nx - 22 * s + dx_c * s, ny - 94 * s + dy_c * s
+        _draw_outlined_box(d, ccx, ccy, 98 * s, 54 * s, (28, 34, 50), ang_c, lw)
+        _draw_outlined_box(d, ccx, ccy, 74 * s, 30 * s, (36, 238, 206), ang_c, max(2, int(3 * s)))
+        # Bedside lamp
+        _draw_outlined_box(d, nx + 42 * s, ny - 86 * s, 14 * s, 44 * s, (210, 180, 110), 0.0, max(2, lw - 2))
+        _draw_outlined_box(d, nx + 42 * s, ny - 122 * s, 68 * s, 40 * s, (252, 224, 128), 0.0, lw, highlight=(255, 246, 188))
+
+        dx_p, dy_p, ang_p = _prop_offset(physics, t, 3)
+        _draw_outlined_box(d, bx - 78 * s + dx_p * s, by - 54 * s + dy_p * s, 96 * s, 40 * s, (246, 249, 255), ang_p, lw, shadow=(212, 220, 238))
+        stage = _draw_particles_and_vignette(stage, eff_t, (185, 220, 255), 18)
+
+    elif theme == "kitchen_fridge":
+        stage = _make_vgrad(W, H, (226, 236, 246), (206, 220, 236), (176, 188, 206), 0.74)
+        d = ImageDraw.Draw(stage)
+
+        # Kitchen wall ceramic tile grid
+        for x in range(0, W, int(90 * s)):
+            d.line([(x, int(H * 0.44)), (x, floor_y)], fill=(184, 198, 218), width=max(2, int(3 * s)))
+        for y in range(int(H * 0.44), floor_y, int(68 * s)):
+            d.line([(0, y), (W, y)], fill=(184, 198, 218), width=max(2, int(3 * s)))
+
+        # Checkered floor
+        d.rectangle([0, floor_y, W, H], fill=(238, 242, 248), outline=INK, width=lw)
+        tile_w = int(120 * s)
+        for r_i, ty in enumerate(range(floor_y, H, int(76 * s))):
+            for c_i, tx in enumerate(range(0, W, tile_w)):
+                if (r_i + c_i) % 2 == 0:
+                    d.rectangle([tx, ty, tx + tile_w, min(H, ty + int(76 * s))], fill=(182, 194, 214))
+        d.line([(0, floor_y), (W, floor_y)], fill=INK, width=lw)
+
+        # Upper wooden cabinets
+        for kx in (0.18, 0.42):
+            _draw_outlined_box(d, W * kx, H * 0.19, 220 * s, 210 * s, (176, 118, 76), 0.0, lw, highlight=(208, 148, 102), shadow=(138, 88, 54))
+            d.line([(W * kx, H * 0.19 - 102 * s), (W * kx, H * 0.19 + 102 * s)], fill=INK, width=max(2, lw - 2))
+
+        # Kitchen counter + stove/sink & appliances on left
+        _draw_outlined_box(d, W * 0.30, floor_y - 125 * s, 560 * s, 245 * s, (186, 126, 82), 0.0, lw, shadow=(142, 92, 56))
+        _draw_outlined_box(d, W * 0.30, floor_y - 252 * s, 586 * s, 32 * s, (238, 244, 252), 0.0, lw, highlight=(255, 255, 255))
+        _draw_outlined_box(d, W * 0.16, floor_y - 308 * s, 110 * s, 80 * s, (218, 68, 78), 0.0, lw, highlight=(246, 116, 124)) # Toaster/kettle
+        _draw_outlined_box(d, W * 0.38, floor_y - 315 * s, 175 * s, 96 * s, (54, 62, 78), 0.0, lw, highlight=(88, 98, 118)) # Microwave
+        _draw_outlined_box(d, W * 0.36, floor_y - 315 * s, 104 * s, 62 * s, (132, 224, 238), 0.0, max(2, lw - 2))
+
+        # Large glowing Refrigerator on right (hero kitchen prop)
+        fx, fy = W * 0.78, floor_y - 285 * s
+        _draw_outlined_box(d, fx, fy, 290 * s, 565 * s, (238, 244, 252), 0.0, lw, highlight=(255, 255, 255), shadow=(196, 208, 224))
+        _draw_outlined_box(d, fx, fy - 40 * s, 234 * s, 310 * s, (192, 236, 255), 0.0, max(2, lw - 1), highlight=(228, 248, 255))
+        # Fridge shelves with colorful food/milk cartons
+        for sy_off in (-110, -25, 60):
+            d.line([(fx - 112 * s, fy + sy_off * s), (fx + 112 * s, fy + sy_off * s)], fill=INK, width=max(2, lw - 2))
+            for k, col in enumerate(((242, 78, 86), (252, 204, 64), (78, 196, 128))):
+                _draw_outlined_box(d, fx + (-66 + k * 66) * s, fy + (sy_off - 28) * s, 40 * s, 46 * s, col, 0.0, max(2, int(2.5 * s)))
+        d.line([(fx - 145 * s, fy + 135 * s), (fx + 145 * s, fy + 135 * s)], fill=INK, width=lw)
+        _draw_outlined_box(d, fx - 108 * s, fy - 120 * s, 16 * s, 94 * s, (148, 162, 184), 0.0, max(2, lw - 2))
+        stage = _draw_particles_and_vignette(stage, eff_t, (220, 248, 255), 12)
+
+    elif theme == "hospital_room":
+        stage = _make_vgrad(W, H, (224, 242, 248), (204, 230, 240), (168, 200, 214), 0.74)
+        d = ImageDraw.Draw(stage)
+
+        # Clean teal hospital wainscoting + tiled floor
+        d.rectangle([0, floor_y - int(220 * s), W, floor_y], fill=(176, 218, 226), outline=INK, width=lw)
+        d.rectangle([0, floor_y, W, H], fill=(196, 214, 224), outline=INK, width=lw)
+        for tx in range(int(180 * s), W, int(180 * s)):
+            d.line([(tx, floor_y), (tx, H)], fill=(166, 186, 198), width=max(2, int(3 * s)))
+
+        # Red cross medical wall plaque + window blinds
+        _draw_outlined_box(d, W * 0.16, H * 0.24, 130 * s, 130 * s, (248, 252, 255), 0.0, lw)
+        _draw_outlined_box(d, W * 0.16, H * 0.24, 72 * s, 26 * s, (232, 52, 68), 0.0, max(2, int(2.5 * s)))
+        _draw_outlined_box(d, W * 0.16, H * 0.24, 26 * s, 72 * s, (232, 52, 68), 0.0, max(2, int(2.5 * s)))
+        _draw_curtained_window(d, W * 0.54, H * 0.25, 270 * s, 260 * s, s, lw, sky_col=(148, 212, 248), curtain_col=(96, 168, 192))
+
+        # Hospital bed & IV drip pole
+        _draw_outlined_box(d, W * 0.28, floor_y - 110 * s, 310 * s, 96 * s, (242, 248, 255), 0.0, lw, shadow=(208, 222, 236))
+        _draw_outlined_box(d, W * 0.28, floor_y - 48 * s, 324 * s, 44 * s, (132, 152, 174), 0.0, lw)
+        _draw_outlined_box(d, W * 0.14, floor_y - 160 * s, 24 * s, 190 * s, (152, 168, 188), 0.0, lw)
+        d.line([(W * 0.72, floor_y), (W * 0.72, floor_y - 460 * s)], fill=INK, width=lw)
+        d.line([(W * 0.68, floor_y - 460 * s), (W * 0.76, floor_y - 460 * s)], fill=INK, width=lw)
+        _draw_outlined_box(d, W * 0.69, floor_y - 400 * s, 46 * s, 72 * s, (172, 232, 255), 0.0, max(2, lw - 2), highlight=(224, 248, 255))
+
+        # Live ECG Heart-rate Monitor on right stand
+        mx, my = W * 0.84, floor_y - 245 * s
+        _draw_outlined_box(d, mx, floor_y - 110 * s, 24 * s, 220 * s, (118, 132, 150), 0.0, lw)
+        _draw_outlined_box(d, mx, my, 210 * s, 150 * s, (38, 46, 62), 0.0, lw, highlight=(68, 82, 108))
+        _draw_outlined_box(d, mx, my, 174 * s, 114 * s, (12, 24, 34), 0.0, max(2, lw - 2))
+        sweep = ((eff_t * 140) % 150) - 75
+        d.line([(mx - 76 * s, my + 12 * s), (mx - 30 * s, my + 12 * s), (mx - 14 * s, my - 34 * s),
+                (mx + 2 * s, my + 38 * s), (mx + 18 * s, my - 12 * s), (mx + 76 * s, my + 12 * s)],
+               fill=(52, 244, 152), width=max(2, int(4 * s)))
+        d.ellipse([mx + sweep * s - 6 * s, my + 6 * s, mx + sweep * s + 6 * s, my + 18 * s], fill=(168, 255, 214))
+        stage = _draw_particles_and_vignette(stage, eff_t, (215, 248, 255), 10)
+
+    elif theme == "school_classroom":
+        stage = _make_vgrad(W, H, (236, 226, 204), (222, 208, 182), (168, 122, 82), 0.75)
+        d = ImageDraw.Draw(stage)
+
+        d.rectangle([0, floor_y, W, H], fill=(176, 128, 86), outline=INK, width=lw)
+        for py in range(floor_y + int(68 * s), H, int(82 * s)):
+            d.line([(0, py), (W, py)], fill=(142, 98, 62), width=max(2, int(4 * s)))
+
+        # Giant green chalkboard with wood trim & chalk tray
+        cbx, cby = W * 0.50, H * 0.28
+        _draw_outlined_box(d, cbx, cby, 760 * s, 340 * s, (152, 98, 56), 0.0, lw, highlight=(186, 128, 82))
+        _draw_outlined_box(d, cbx, cby, 710 * s, 294 * s, (34, 92, 68), 0.0, max(2, lw - 2), highlight=(44, 114, 84))
+        # Chalk geometry sketches (triangle + wave + bars)
+        d.polygon([(cbx - 240 * s, cby + 55 * s), (cbx - 165 * s, cby - 75 * s), (cbx - 90 * s, cby + 55 * s)], outline=(232, 242, 236), width=max(2, int(3 * s)))
+        d.line([(cbx + 40 * s, cby + 30 * s), (cbx + 120 * s, cby - 40 * s), (cbx + 190 * s, cby + 20 * s), (cbx + 265 * s, cby - 65 * s)], fill=(252, 232, 148), width=max(2, int(4 * s)))
+        _draw_outlined_box(d, cbx, cby + 168 * s, 740 * s, 20 * s, (186, 130, 82), 0.0, max(2, lw - 2))
+
+        # Wall clock & bookshelves + wooden school desks
+        ckx, cky = W * 0.85, H * 0.11
+        d.ellipse([ckx - 48 * s, cky - 48 * s, ckx + 48 * s, cky + 48 * s], fill=(252, 252, 255), outline=INK, width=lw)
+        d.line([(ckx, cky), (ckx + 24 * s, cky - 18 * s)], fill=INK, width=max(2, int(4 * s)))
+        d.line([(ckx, cky), (ckx, cky - 34 * s)], fill=(224, 48, 62), width=max(2, int(3 * s)))
+        _draw_bookshelf(d, W * 0.13, floor_y - 160 * s, 155 * s, 280 * s, s, max(2, lw - 1))
+        _draw_outlined_box(d, W * 0.80, floor_y - 84 * s, 230 * s, 28 * s, (198, 138, 84), 0.0, lw, highlight=(228, 168, 112))
+        _draw_outlined_box(d, W * 0.72, floor_y - 36 * s, 22 * s, 82 * s, (86, 94, 112), 0.0, lw)
+        _draw_outlined_box(d, W * 0.88, floor_y - 36 * s, 22 * s, 82 * s, (86, 94, 112), 0.0, lw)
+        # Red apple on desk
+        d.ellipse([W * 0.83 - 22 * s, floor_y - 134 * s, W * 0.83 + 22 * s, floor_y - 96 * s], fill=(228, 48, 64), outline=INK, width=max(2, lw - 2))
+        stage = _draw_particles_and_vignette(stage, eff_t, (255, 246, 210), 12)
+
+    elif theme == "bathroom_mirror":
+        stage = _make_vgrad(W, H, (206, 232, 244), (186, 218, 236), (146, 184, 206), 0.74)
+        d = ImageDraw.Draw(stage)
+        for x in range(0, W, int(110 * s)):
+            d.line([(x, 0), (x, floor_y)], fill=(168, 204, 224), width=max(2, int(3 * s)))
+        for y in range(0, floor_y, int(84 * s)):
+            d.line([(0, y), (W, y)], fill=(168, 204, 224), width=max(2, int(3 * s)))
+        d.rectangle([0, floor_y, W, H], fill=(214, 228, 238), outline=INK, width=lw)
+
+        # Vanity mirror with diagonal specular shine
+        mx, my = W * 0.50, H * 0.30
+        d.ellipse([mx - 190 * s, my - 230 * s, mx + 190 * s, my + 230 * s], fill=(138, 154, 174), outline=INK, width=lw)
+        d.ellipse([mx - 170 * s, my - 210 * s, mx + 170 * s, my + 210 * s], fill=(196, 238, 255), outline=INK, width=max(2, lw - 1))
+        d.line([(mx - 95 * s, my - 95 * s), (mx - 15 * s, my - 175 * s)], fill=(255, 255, 255), width=max(3, int(10 * s)))
+        d.line([(mx - 70 * s, my - 35 * s), (mx + 35 * s, my - 140 * s)], fill=(255, 255, 255), width=max(2, int(6 * s)))
+
+        # Sink counter + faucet + towel + frosted shower partition
+        _draw_outlined_box(d, W * 0.50, floor_y - 108 * s, 420 * s, 212 * s, (238, 244, 252), 0.0, lw, shadow=(204, 216, 232))
+        _draw_outlined_box(d, W * 0.50, floor_y - 218 * s, 444 * s, 28 * s, (248, 252, 255), 0.0, lw)
+        _draw_outlined_box(d, W * 0.50, floor_y - 246 * s, 26 * s, 38 * s, (164, 178, 196), 0.0, max(2, lw - 2))
+        _draw_outlined_box(d, W * 0.16, floor_y - 240 * s, 110 * s, 165 * s, (236, 98, 112), 0.0, lw, highlight=(252, 138, 148))
+        _draw_outlined_box(d, W * 0.85, floor_y - 260 * s, 195 * s, 510 * s, (176, 224, 242), 0.0, lw, highlight=(218, 246, 255))
+        stage = _draw_particles_and_vignette(stage, eff_t, (235, 250, 255), 14)
+
+    elif theme == "city_street":
+        stage = _make_vgrad(W, H, (38, 134, 236), (118, 196, 252), (228, 240, 252), 0.68)
+        d = ImageDraw.Draw(stage)
+
+        for fx_r, fh, fw in [(0.08, 720, 165), (0.26, 860, 190), (0.48, 760, 180), (0.68, 890, 200), (0.90, 740, 175)]:
+            fcx = W * fx_r
+            d.rectangle([fcx - fw * 0.5 * s, floor_y - fh * s, fcx + fw * 0.5 * s, floor_y], fill=(142, 188, 230))
+
+        _draw_cartoon_cloud(d, W * 0.22 + ((eff_t * 22) % 180) * s, H * 0.12, s * 0.92)
+        _draw_cartoon_cloud(d, W * 0.78 - ((eff_t * 16) % 160) * s, H * 0.18, s * 0.76)
+
+        bldg_specs = [
+            (0.09, 470, 195, (118, 142, 196), (148, 172, 222)),
+            (0.29, 600, 215, (232, 146, 96), (252, 178, 132)),
+            (0.53, 520, 220, (88, 168, 176), (124, 202, 208)),
+            (0.77, 640, 225, (124, 136, 188), (156, 168, 218)),
+            (0.96, 495, 185, (212, 118, 148), (238, 152, 178)),
+        ]
+        shake_x = 12 * math.sin(eff_t * 28) * s if physics == "chaos_storm" else 0
+        for bx_r, bh, bw, bcol, hicol in bldg_specs:
+            bcx = W * bx_r + shake_x
+            bcy = floor_y - (bh * s) / 2.0 - 42 * s
+            _draw_outlined_box(d, bcx, bcy, bw * s, bh * s, bcol, 0.0, lw, highlight=hicol)
+            # Rooftop antenna/AC + storefront awning
+            _draw_outlined_box(d, bcx - bw * 0.2 * s, bcy - (bh * s) / 2 - 18 * s, 44 * s, 32 * s, (168, 178, 196), 0.0, max(2, lw - 2))
+            for wy_off in range(-int(bh * 0.34), int(bh * 0.28), 76):
+                for wx_off in (-46, 46):
+                    wcol = (255, 240, 165) if (wx_off + wy_off) % 3 == 0 else (196, 234, 255)
+                    _draw_outlined_box(d, bcx + wx_off * s, bcy + wy_off * s, 42 * s, 48 * s, wcol, 0.0, max(2, int(3 * s)))
+
+        # Streetlight posts & sidewalk planters
+        for slx in (W * 0.14, W * 0.86):
+            d.line([(slx, floor_y - 44 * s), (slx, floor_y - 310 * s)], fill=INK, width=lw)
+            _draw_outlined_box(d, slx + (24 * s if slx < W * 0.5 else -24 * s), floor_y - 312 * s, 56 * s, 20 * s, (255, 238, 142), 0.0, max(2, lw - 2))
+
+        sidewalk_y = floor_y - int(46 * s)
+        _draw_outlined_box(d, W / 2, sidewalk_y + 30 * s, W + 20, 62 * s, (216, 222, 234), 0.0, lw, highlight=(240, 244, 252), shadow=(176, 184, 202))
+        d.rectangle([0, floor_y + int(16 * s), W, H], fill=(46, 52, 68), outline=INK, width=lw)
+
+        lane_y = floor_y + int(155 * s)
+        scroll = int((eff_t * 180) % 180) if physics == "normal" else 0
+        for lx in range(-180, W + 180, int(180 * s)):
+            _draw_outlined_box(d, lx - int(scroll * s), lane_y, 92 * s, 16 * s, (245, 248, 252), 0.0, max(2, int(3 * s)))
+
+        if physics == "heavy_crash" and eff_t >= 1.15:
+            ax = actor_xy[0] * W
+            ay = floor_y + 42 * s
+            for ang_deg in (-155, -115, -65, -25, 20, 160):
+                ar = math.radians(ang_deg)
+                p_mid = (ax + math.cos(ar) * 78 * s, ay + math.sin(ar) * 25 * s)
+                p_end = (ax + math.cos(ar + 0.2) * 155 * s, ay + math.sin(ar + 0.2) * 48 * s)
+                d.line([(ax, ay), p_mid, p_end], fill=INK, width=lw)
+
+        car1_dx, car1_dy, car1_ang = _prop_offset(physics, t, 1)
+        car1_drive = ((eff_t * 140) % (W + 320) - 160) if physics == "normal" else W * 0.22
+        _draw_cartoon_car(d, car1_drive + car1_dx * s, floor_y + 38 * s + car1_dy * 1.35 * s, s * 0.92, (248, 184, 38), (255, 218, 96), (204, 138, 18), car1_ang)
+
+        car2_dx, car2_dy, car2_ang = _prop_offset(physics, t, 2)
+        car2_x = W - ((eff_t * 110 + 400) % (W + 320) - 160) if physics == "normal" else W * 0.80
+        _draw_cartoon_car(d, car2_x + car2_dx * s, floor_y + 98 * s + car2_dy * 1.15 * s, s * 0.88, (48, 186, 148), (104, 222, 188), (28, 138, 108), car2_ang)
+
+        cdx, cdy, cang = _prop_offset(physics, t, 5)
+        _draw_outlined_box(d, W * 0.16 + cdx * 1.4 * s, sidewalk_y - 22 * s + cdy * 1.6 * s, 34 * s, 46 * s, (248, 250, 252), cang, max(2, int(4 * s)), highlight=(185, 122, 86))
+
+        stage = _draw_particles_and_vignette(stage, eff_t, (255, 248, 210), 12)
+
+    elif theme == "sky_clouds":
+        stage = _make_vgrad(W, H, (28, 106, 224), (88, 178, 252), (255, 226, 182), 0.64)
+        d = ImageDraw.Draw(stage)
+
+        sx, sy = int(W * 0.80), int(H * 0.16)
+        for rad, col in ((165, (135, 202, 255)), (116, (255, 236, 158)), (74, (255, 249, 208))):
+            r = rad * s
+            d.ellipse([sx - r, sy - r, sx + r, sy + r], fill=col)
+        d.ellipse([sx - 74 * s, sy - 74 * s, sx + 74 * s, sy + 74 * s], outline=INK, width=lw)
+
+        v_scroll = (eff_t * 260) if physics != "time_freeze" else 80
+        for cx_r, cy_r, cs in [(0.18, 0.15, 1.05), (0.78, 0.34, 0.9), (0.26, 0.56, 1.2), (0.82, 0.76, 1.0), (0.45, 0.92, 0.85)]:
+            cy_pos = ((cy_r * H + v_scroll * cs * s) % (H + 260 * s)) - 130 * s
+            _draw_cartoon_cloud(d, W * cx_r, cy_pos, s * cs)
+
+        # Distant mountain range & tiny city below
+        for i in range(8):
+            rx = (i + 0.5) * (W / 8.0)
+            rh = (70 + (i * 37) % 85) * s
+            _draw_outlined_box(d, rx, H - rh / 2 + 10 * s, (W / 7.2), rh, (62, 84, 134), 0.0, max(2, int(4 * s)), highlight=(96, 124, 178))
+
+        stage = _draw_particles_and_vignette(stage, eff_t, (255, 255, 255), 14)
+
+    elif theme == "outer_space":
+        stage = _make_vgrad(W, H, (8, 10, 26), (18, 22, 54), (24, 58, 108), 0.72)
+        d = ImageDraw.Draw(stage)
+
+        # Soft cosmic nebula glow & distant ringed planet
+        ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        od = ImageDraw.Draw(ov)
+        od.ellipse([W * 0.06, H * 0.10, W * 0.65, H * 0.45], fill=(132, 68, 218, 36))
+        od.ellipse([W * 0.35, H * 0.25, W * 0.95, H * 0.62], fill=(42, 162, 238, 28))
+        stage = Image.alpha_composite(stage, ov)
+        d = ImageDraw.Draw(stage)
+
+        for i in range(42):
+            st_x = ((i * 197) % 1040 + 20) * s
+            st_y = ((i * 313) % 1840 + 40) * s
+            tw = (2.5 + 3.5 * abs(math.sin(eff_t * 4.0 + i))) * s
+            d.ellipse([st_x - tw, st_y - tw, st_x + tw, st_y + tw], fill=(255, 248, 210))
+
+        # Ringed planet top right + crescent moon top left
+        px, py = W * 0.80, H * 0.22
+        d.ellipse([px - 58 * s, py - 58 * s, px + 58 * s, py + 58 * s], fill=(238, 146, 84), outline=INK, width=lw)
+        d.arc([px - 104 * s, py - 24 * s, px + 104 * s, py + 28 * s], 0, 360, fill=(252, 224, 152), width=max(3, int(6 * s)))
+
+        ex, ey, er = W * 0.5, H * 1.02, 540 * s
+        for h_extra, h_col in ((58, (32, 112, 218)), (28, (76, 172, 255))):
+            hr = er + h_extra * s
+            d.ellipse([ex - hr, ey - hr, ex + hr, ey + hr], fill=h_col)
+        d.ellipse([ex - er, ey - er, ex + er, ey + er], fill=(32, 126, 236), outline=INK, width=max(4, int(8 * s)))
+
+        spin_off = ((eff_t * 55) % 360 - 180) * s if physics != "time_freeze" else 0
+        for ox, oy, rw, rh in [(-160, -340, 145, 95), (95, -280, 175, 115), (-40, -170, 130, 80)]:
+            cx_c, cy_c = ex + ox * s + spin_off, ey + oy * s
+            d.ellipse([cx_c - rw * s, cy_c - rh * s, cx_c + rw * s, cy_c + rh * s], fill=(68, 206, 116), outline=INK, width=lw)
+
+        adx, ady, aang = _prop_offset("zero_gravity" if physics == "normal" else physics, t, 2)
+        sat_x, sat_y = W * 0.20 + adx * s, H * 0.24 + ady * 0.4 * s
+        _draw_outlined_box(d, sat_x - 62 * s, sat_y, 44 * s, 26 * s, (52, 142, 232), aang, max(2, lw - 2))
+        _draw_outlined_box(d, sat_x + 62 * s, sat_y, 44 * s, 26 * s, (52, 142, 232), aang, max(2, lw - 2))
+        _draw_outlined_box(d, sat_x, sat_y, 68 * s, 44 * s, (196, 206, 226), aang, lw, highlight=(92, 178, 255))
+        stage = _draw_particles_and_vignette(stage, eff_t, (145, 215, 255), 18)
+
+    elif theme == "work_office":
+        stage = _make_vgrad(W, H, (204, 218, 238), (228, 236, 248), (142, 102, 74), 0.76)
+        d = ImageDraw.Draw(stage)
+        d.rectangle([0, floor_y, W, H], fill=(148, 106, 78), outline=INK, width=lw)
+        for py in range(floor_y + int(68 * s), H, int(82 * s)):
+            d.line([(0, py), (W, py)], fill=(116, 78, 54), width=max(2, int(4 * s)))
+
+        _draw_curtained_window(d, W * 0.24, H * 0.27, 240 * s, 260 * s, s, lw, sky_col=(142, 206, 252), curtain_col=(82, 98, 132))
+        _draw_bookshelf(d, W * 0.87, floor_y - 205 * s, 140 * s, 390 * s, s, max(2, lw - 1))
+
+        ck_x, ck_y, ck_r = W * 0.56, H * 0.19, 64 * s
+        d.ellipse([ck_x - ck_r, ck_y - ck_r, ck_x + ck_r, ck_y + ck_r], fill=(255, 255, 255), outline=INK, width=lw)
+        hand_ang = eff_t * (14.0 if physics == "chaos_storm" else 3.0)
+        d.line([(ck_x, ck_y), (ck_x + math.cos(hand_ang) * 42 * s, ck_y + math.sin(hand_ang) * 42 * s)], fill=INK, width=lw)
+        d.line([(ck_x, ck_y), (ck_x + math.cos(hand_ang * 0.2) * 28 * s, ck_y + math.sin(hand_ang * 0.2) * 28 * s)], fill=(228, 36, 58), width=lw)
+
+        ddx, ddy, dang = _prop_offset(physics, t, 1)
+        desk_y = floor_y - 52 * s + ddy * 0.35 * s
+        _draw_outlined_box(d, W * 0.48 + ddx * 0.3 * s, desk_y, 560 * s, 34 * s, (196, 138, 88), dang * 0.2, lw, highlight=(226, 172, 122))
+        _draw_outlined_box(d, W * 0.26, floor_y - 6 * s, 28 * s, 115 * s, (86, 92, 112), 0.0, lw)
+        _draw_outlined_box(d, W * 0.70, floor_y - 6 * s, 28 * s, 115 * s, (86, 92, 112), 0.0, lw)
+
+        mdx, mdy, mang = _prop_offset(physics, t, 2)
+        scr_col = (242, 68, 82) if physics == "chaos_storm" else (72, 212, 255)
+        mx_c, my_c = W * 0.64 + mdx * s, desk_y - 90 * s + mdy * s
+        _draw_outlined_box(d, mx_c, my_c, 182 * s, 124 * s, (34, 40, 58), mang, lw)
+        _draw_outlined_box(d, mx_c, my_c, 150 * s, 94 * s, scr_col, mang, max(2, int(3 * s)))
+        # Chart line on monitor + coffee mug & potted plant
+        d.line([(mx_c - 54 * s, my_c + 24 * s), (mx_c - 18 * s, my_c - 4 * s), (mx_c + 16 * s, my_c + 12 * s), (mx_c + 56 * s, my_c - 26 * s)], fill=(255, 255, 255), width=max(2, int(3 * s)))
+        _draw_outlined_box(d, W * 0.36, desk_y - 34 * s, 36 * s, 40 * s, (238, 92, 68), 0.0, max(2, lw - 2))
+        _draw_potted_plant(d, W * 0.13, floor_y, s, max(2, lw - 1))
+        stage = _draw_particles_and_vignette(stage, eff_t, (255, 255, 255), 10)
+
+    elif theme == "science_lab":
+        stage = _make_vgrad(W, H, (14, 26, 44), (24, 48, 76), (34, 52, 74), 0.75)
+        d = ImageDraw.Draw(stage)
+        for x in range(int(120 * s), W, int(180 * s)):
+            d.line([(x, 0), (x, floor_y)], fill=(20, 38, 62), width=max(2, int(3 * s)))
+        d.rectangle([0, floor_y, W, H], fill=(40, 56, 78), outline=INK, width=lw)
+
+        # Ceiling pipes + giant wall holo-screen with live sine/DNA waveform
+        _draw_outlined_box(d, W * 0.5, H * 0.07, W + 20, 28 * s, (64, 84, 108), 0.0, lw)
+        pulse = int(12 * math.sin(eff_t * 5.0))
+        _draw_outlined_box(d, W * 0.5, H * 0.28, 630 * s, 330 * s, (18, 92 + pulse, 132 + pulse), 0.0, lw, highlight=(56, 198, 236))
+        wave = []
+        for wx_i in range(-250, 260, 25):
+            wy_v = H * 0.28 + math.sin(wx_i * 0.03 + eff_t * 4.5) * 65 * s
+            wave.append((W * 0.5 + wx_i * s, wy_v))
+        d.line(wave, fill=(148, 252, 232), width=max(3, int(5 * s)))
+
+        # Side bio-tanks + steel lab bench with glowing flasks
+        for side_x, col in ((0.14, (68, 236, 138)), (0.86, (196, 92, 255))):
+            tx = W * side_x
+            _draw_outlined_box(d, tx, floor_y - 160 * s, 94 * s, 310 * s, col, 0.0, lw, highlight=(196, 255, 224))
+            for b in range(5):
+                by = floor_y - ((eff_t * 95 + b * 62) % 260 + 25) * s
+                br = (9 + (b % 3) * 4) * s
+                d.ellipse([tx - br, by - br, tx + br, by + br], fill=(240, 255, 250), outline=INK, width=max(2, int(3 * s)))
+        _draw_outlined_box(d, W * 0.30, floor_y - 44 * s, 190 * s, 84 * s, (68, 84, 104), 0.0, lw, highlight=(104, 124, 148))
+        _draw_outlined_box(d, W * 0.26, floor_y - 110 * s, 38 * s, 52 * s, (72, 236, 206), 0.0, max(2, lw - 2))
+        _draw_outlined_box(d, W * 0.34, floor_y - 104 * s, 34 * s, 40 * s, (252, 186, 68), 0.0, max(2, lw - 2))
+        stage = _draw_particles_and_vignette(stage, eff_t, (92, 238, 212), 18)
+
+    elif theme == "nature_park":
+        top_c = (48, 56, 84) if physics == "chaos_storm" else (58, 158, 248)
+        mid_c = (86, 96, 126) if physics == "chaos_storm" else (156, 222, 255)
+        stage = _make_vgrad(W, H, top_c, mid_c, (96, 198, 96), 0.74)
+        d = ImageDraw.Draw(stage)
+
+        _draw_cartoon_cloud(d, W * 0.25 + ((eff_t * 18) % 140) * s, H * 0.15, s)
+        _draw_cartoon_cloud(d, W * 0.75 - ((eff_t * 14) % 120) * s, H * 0.21, s * 0.85)
+        d.ellipse([-int(220 * s), floor_y - int(190 * s), int(W * 0.75), floor_y + int(220 * s)], fill=(88, 196, 94), outline=INK, width=lw)
+        d.ellipse([int(W * 0.32), floor_y - int(165 * s), int(W + 220 * s), floor_y + int(220 * s)], fill=(70, 178, 80), outline=INK, width=lw)
+        d.rectangle([0, floor_y, W, H], fill=(102, 206, 98), outline=INK, width=lw)
+        # Park bench & path + leafy trees + flowers
+        _draw_outlined_box(d, W * 0.50, floor_y + 135 * s, 290 * s, 320 * s, (218, 194, 152), 0.0, max(2, lw - 2))
+        _draw_outlined_box(d, W * 0.26, floor_y - 38 * s, 180 * s, 24 * s, (156, 98, 58), 0.0, lw, highlight=(192, 128, 82))
+        for tx_r in (0.14, 0.86):
+            tx = W * tx_r
+            _draw_outlined_box(d, tx, floor_y - 75 * s, 38 * s, 150 * s, (122, 74, 46), 0.0, lw)
+            for ox, oy, rr in [(0, -175, 78), (-42, -145, 58), (42, -145, 58)]:
+                r = rr * s
+                d.ellipse([tx + ox * s - r, floor_y + oy * s - r, tx + ox * s + r, floor_y + oy * s + r], fill=(54, 174, 76), outline=INK, width=lw)
+        for fx, fy, fcol in ((0.18, 0.84, (252, 224, 68)), (0.82, 0.86, (248, 108, 138)), (0.28, 0.90, (255, 255, 255))):
+            d.ellipse([W * fx - 11 * s, H * fy - 11 * s, W * fx + 11 * s, H * fy + 11 * s], fill=fcol, outline=INK, width=2)
+        stage = _draw_particles_and_vignette(stage, eff_t, (245, 255, 195), 14)
+
+    elif theme == "dining_room":
+        stage = _make_vgrad(W, H, (56, 36, 48), (98, 62, 62), (124, 84, 58), 0.74)
+        d = ImageDraw.Draw(stage)
+
+        for x in range(int(120 * s), W, int(180 * s)):
+            d.line([(x, 0), (x, floor_y)], fill=(74, 46, 52), width=max(2, int(4 * s)))
+        d.rectangle([0, floor_y - int(125 * s), W, floor_y], fill=(78, 52, 42), outline=INK, width=lw)
+        d.rectangle([0, floor_y, W, H], fill=(138, 92, 62), outline=INK, width=lw)
+        _draw_floor_rug(d, W * 0.50, floor_y + 110 * s, 300 * s, 58 * s, s, lw, col=(142, 54, 62), border_col=(236, 186, 94))
+        _draw_outlined_box(d, W * 0.22, H * 0.26, 175 * s, 135 * s, (238, 224, 198), 0.0, lw, highlight=(255, 246, 224))
+        _draw_curtained_window(d, W * 0.80, H * 0.27, 210 * s, 230 * s, s, lw, sky_col=(24, 34, 68), curtain_col=(138, 54, 66))
+
+        d.line([(W * 0.5, 0), (W * 0.5, H * 0.14)], fill=INK, width=lw)
+        _draw_outlined_box(d, W * 0.5, H * 0.16, 165 * s, 52 * s, (238, 178, 68), 0.0, lw, highlight=(255, 218, 122))
+        ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        od = ImageDraw.Draw(ov)
+        od.polygon([(W * 0.43, H * 0.18), (W * 0.57, H * 0.18), (W * 0.86, floor_y + 120 * s), (W * 0.14, floor_y + 120 * s)], fill=(255, 226, 148, 34))
+        stage = Image.alpha_composite(stage, ov)
+        d = ImageDraw.Draw(stage)
+
+        # Dining chairs + table + empty plate, fork/knife & cup
+        _draw_outlined_box(d, W * 0.18, floor_y - 96 * s, 68 * s, 160 * s, (124, 72, 42), 0.0, lw)
+        _draw_outlined_box(d, W * 0.82, floor_y - 96 * s, 68 * s, 160 * s, (124, 72, 42), 0.0, lw)
+        tdx, tdy, tang = _prop_offset(physics, t, 1)
+        table_y = floor_y - 68 * s + tdy * 0.35 * s
+        _draw_outlined_box(d, W * 0.25, floor_y - 8 * s, 32 * s, 128 * s, (96, 58, 36), 0.0, lw)
+        _draw_outlined_box(d, W * 0.75, floor_y - 8 * s, 32 * s, 128 * s, (96, 58, 36), 0.0, lw)
+        _draw_outlined_box(d, W * 0.5 + tdx * 0.2 * s, table_y, 640 * s, 38 * s, (168, 102, 58), tang * 0.15, lw, highlight=(202, 132, 82))
+
+        pdx, pdy, _ = _prop_offset(physics, t, 2)
+        px_c, py_c = W * 0.5 + pdx * s, table_y - 26 * s + pdy * s
+        d.ellipse([px_c - 86 * s, py_c - 18 * s, px_c + 86 * s, py_c + 18 * s], fill=(246, 249, 255), outline=INK, width=lw)
+        d.ellipse([px_c - 56 * s, py_c - 10 * s, px_c + 56 * s, py_c + 10 * s], outline=(204, 214, 232), width=max(2, int(3 * s)))
+
+        gdx, gdy, gang = _prop_offset(physics, t, 3)
+        _draw_outlined_box(d, W * 0.74 + gdx * s, table_y - 44 * s + gdy * s, 36 * s, 54 * s, (165, 226, 255), gang, max(2, int(4 * s)), highlight=(228, 248, 255))
+        stage = _draw_particles_and_vignette(stage, eff_t, (255, 228, 165), 14)
+
+    elif theme == "supermarket_pizza":
+        stage = _make_vgrad(W, H, (232, 240, 252), (212, 224, 242), (186, 198, 218), 0.72)
+        d = ImageDraw.Draw(stage)
+
+        d.rectangle([0, floor_y, W, H], fill=(240, 244, 250), outline=INK, width=lw)
+        tile_w = int(108 * s)
+        for row_idx, ty in enumerate(range(floor_y, H, int(74 * s))):
+            for col_idx, tx in enumerate(range(0, W, tile_w)):
+                if (row_idx + col_idx) % 2 == 0:
+                    d.rectangle([tx, ty, tx + tile_w, min(H, ty + int(74 * s))], fill=(52, 58, 76))
+        d.line([(0, floor_y), (W, floor_y)], fill=INK, width=lw)
+
+        _draw_outlined_box(d, W * 0.22, floor_y - 230 * s, 320 * s, 430 * s, (96, 108, 134), 0.0, lw, highlight=(134, 148, 178))
+        for sy_off in (-130, -35, 60):
+            d.line([(W * 0.22 - 150 * s, floor_y - (230 - sy_off) * s), (W * 0.22 + 150 * s, floor_y - (230 - sy_off) * s)], fill=INK, width=lw)
+            for k, bcol in enumerate(((238, 68, 82), (248, 196, 48), (62, 188, 138), (74, 166, 248))):
+                _draw_outlined_box(d, W * 0.22 + (-105 + k * 70) * s, floor_y - (230 - sy_off + 28) * s, 46 * s, 52 * s, bcol, 0.0, max(2, int(3 * s)))
+
+        _draw_outlined_box(d, W * 0.72, H * 0.22, 340 * s, 96 * s, (28, 34, 54), 0.0, lw, highlight=(48, 58, 88))
+        _draw_outlined_box(d, W * 0.72, H * 0.22, 296 * s, 58 * s, (255, 198, 52), 0.0, max(2, int(4 * s)))
+        awn_y = H * 0.34
+        for idx_s, sx_r in enumerate(range(int(W * 0.44), int(W * 0.98), int(64 * s))):
+            acol = (228, 46, 62) if idx_s % 2 == 0 else (248, 250, 255)
+            _draw_outlined_box(d, sx_r + 32 * s, awn_y, 64 * s, 72 * s, acol, 0.0, max(2, int(4 * s)))
+
+        _draw_outlined_box(d, W * 0.72, floor_y - 96 * s, 430 * s, 188 * s, (218, 146, 86), 0.0, lw, highlight=(242, 178, 118))
+        pdx, pdy, pang = _prop_offset(physics, t, 2)
+        _draw_outlined_box(d, W * 0.72 + pdx * s, floor_y - 204 * s + pdy * s, 155 * s, 32 * s, (248, 246, 238), pang, lw, highlight=(255, 255, 255))
+        stage = _draw_particles_and_vignette(stage, eff_t, (255, 238, 175), 14)
+
+    elif theme == "desert_heat":
+        stage = _make_vgrad(W, H, (248, 108, 44), (255, 182, 82), (248, 222, 148), 0.62)
+        d = ImageDraw.Draw(stage)
+
+        sx, sy = int(W * 0.76), int(H * 0.19)
+        for rad, col in ((175, (255, 198, 108)), (122, (255, 226, 142)), (82, (255, 248, 198))):
+            r = rad * s
+            d.ellipse([sx - r, sy - r, sx + r, sy + r], fill=col)
+        d.ellipse([sx - 82 * s, sy - 82 * s, sx + 82 * s, sy + 82 * s], outline=INK, width=lw)
+
+        d.polygon([(W * 0.04, floor_y), (W * 0.10, floor_y - 280 * s), (W * 0.28, floor_y - 280 * s), (W * 0.36, floor_y)], fill=(214, 134, 86))
+        d.polygon([(W * 0.56, floor_y), (W * 0.64, floor_y - 340 * s), (W * 0.86, floor_y - 340 * s), (W * 0.94, floor_y)], fill=(204, 124, 78))
+
+        d.ellipse([-int(180 * s), floor_y - int(135 * s), int(W * 0.78), floor_y + int(190 * s)], fill=(236, 176, 88), outline=INK, width=lw)
+        d.ellipse([int(W * 0.28), floor_y - int(115 * s), int(W + 180 * s), floor_y + int(190 * s)], fill=(222, 158, 72), outline=INK, width=lw)
+        d.rectangle([0, floor_y, W, H], fill=(238, 178, 86), outline=INK, width=lw)
+
+        for cx_r, ch_s in ((0.16, 1.0), (0.85, 0.85)):
+            cx = W * cx_r
+            _draw_outlined_box(d, cx, floor_y - 125 * s * ch_s, 46 * s * ch_s, 245 * s * ch_s, (74, 172, 84), 0.0, lw, highlight=(108, 208, 114))
+            _draw_outlined_box(d, cx - 44 * s * ch_s, floor_y - 140 * s * ch_s, 30 * s * ch_s, 84 * s * ch_s, (74, 172, 84), 0.0, lw)
+            _draw_outlined_box(d, cx + 44 * s * ch_s, floor_y - 160 * s * ch_s, 30 * s * ch_s, 96 * s * ch_s, (74, 172, 84), 0.0, lw)
+
+        rdx, rdy, rang = _prop_offset(physics, t, 4)
+        _draw_outlined_box(d, W * 0.30 + rdx * s, floor_y - 22 * s + rdy * s, 68 * s, 44 * s, (186, 128, 72), rang, lw, shadow=(142, 92, 48))
+        stage = _draw_particles_and_vignette(stage, eff_t, (255, 224, 148), 16)
+
+    elif theme == "underground_bunker":
+        stage = _make_vgrad(W, H, (28, 34, 42), (44, 52, 64), (34, 38, 46), 0.75)
+        d = ImageDraw.Draw(stage)
+
+        for x in range(int(180 * s), W, int(220 * s)):
+            d.line([(x, 0), (x, floor_y)], fill=(24, 28, 36), width=max(2, int(4 * s)))
+        d.rectangle([0, floor_y, W, H], fill=(48, 54, 64), outline=INK, width=lw)
+
+        _draw_outlined_box(d, W * 0.5, floor_y - 245 * s, 390 * s, 470 * s, (68, 76, 90), 0.0, lw, highlight=(96, 108, 126), shadow=(48, 54, 66))
+        d.line([(W * 0.5, floor_y - 475 * s), (W * 0.5, floor_y - 10 * s)], fill=INK, width=lw)
+        d.ellipse([W * 0.5 - 52 * s, floor_y - 265 * s, W * 0.5 + 52 * s, floor_y - 161 * s], fill=(92, 104, 122), outline=INK, width=lw)
+        for idx_h, hx_r in enumerate(range(0, W, int(90 * s))):
+            hcol = (242, 192, 36) if idx_h % 2 == 0 else (28, 32, 42)
+            _draw_outlined_box(d, hx_r + 45 * s, floor_y + 14 * s, 90 * s, 26 * s, hcol, 0.0, max(2, int(3 * s)))
+
+        _draw_outlined_box(d, W * 0.5, H * 0.09, W + 20, 36 * s, (72, 80, 96), 0.0, lw, highlight=(108, 118, 138))
+        pulse_a = int(32 + 26 * abs(math.sin(eff_t * 4.0)))
+        bx_l, by_l = W * 0.20, H * 0.14
+        d.ellipse([bx_l - 28 * s, by_l - 28 * s, bx_l + 28 * s, by_l + 28 * s], fill=(248, 56, 68), outline=INK, width=lw)
+        ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        od = ImageDraw.Draw(ov)
+        od.polygon([(bx_l - 20 * s, by_l + 18 * s), (bx_l + 20 * s, by_l + 18 * s), (W * 0.65, floor_y + 160 * s), (0, floor_y + 160 * s)], fill=(255, 64, 72, pulse_a))
+        stage = Image.alpha_composite(stage, ov)
+        d = ImageDraw.Draw(stage)
+
+        cdx, cdy, cang = _prop_offset(physics, t, 1)
+        _draw_outlined_box(d, W * 0.18 + cdx * s, floor_y - 68 * s + cdy * s, 146 * s, 128 * s, (78, 96, 74), cang, lw, highlight=(106, 128, 100))
+        _draw_outlined_box(d, W * 0.82 - cdx * 0.5 * s, floor_y - 54 * s + cdy * 0.8 * s, 118 * s, 102 * s, (86, 94, 110), -cang * 0.5, lw)
+        stage = _draw_particles_and_vignette(stage, eff_t, (255, 165, 120), 14)
+
+    else:
+        # dramatic_void: Rich studio stage with acoustic panels, rim pillars & overhead truss spotlight
+        stage = _make_vgrad(W, H, (10, 12, 22), (18, 22, 38), (26, 30, 50), 0.75)
+        d = ImageDraw.Draw(stage)
+        for px in range(int(90 * s), W, int(180 * s)):
+            _draw_outlined_box(d, px, H * 0.38, 115 * s, 680 * s, (16, 20, 34), 0.0, max(2, lw - 2), highlight=(24, 30, 50))
+        _draw_outlined_box(d, W * 0.07, floor_y - 260 * s, 26 * s, 520 * s, (38, 132, 224), 0.0, max(2, lw - 2), highlight=(106, 198, 255))
+        _draw_outlined_box(d, W * 0.93, floor_y - 260 * s, 26 * s, 520 * s, (218, 62, 102), 0.0, max(2, lw - 2), highlight=(255, 128, 158))
+        d.rectangle([0, floor_y, W, H], fill=(24, 28, 46), outline=INK, width=lw)
+        ax = actor_xy[0] * W
+        _draw_outlined_box(d, ax, H * 0.03, 180 * s, 32 * s, (48, 54, 72), 0.0, max(2, lw - 2))
+        ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        od = ImageDraw.Draw(ov)
+        cone = [(ax - 75 * s, 0), (ax + 75 * s, 0), (ax + 310 * s, floor_y + 70 * s), (ax - 310 * s, floor_y + 70 * s)]
+        od.polygon(cone, fill=(255, 232, 120, 56))
+        od.ellipse([ax - 300 * s, floor_y + 20 * s, ax + 300 * s, floor_y + 115 * s], fill=(255, 232, 120, 74))
+        stage = Image.alpha_composite(stage, ov)
+        stage = _draw_particles_and_vignette(stage, eff_t, (255, 232, 140), 16)
+
+    if scene is not None:
+        stage = _draw_context_props(stage, _extract_context_tags(scene), physics, t, theme)
+
+    if img.mode == stage.mode and img.size == stage.size:
+        img.paste(stage)
+    return stage
+
+
+def _resolve_scene_vfx(scene: dict) -> str:
+    from modules.foreground_rig import has_kw
+
+    explicit = str(scene.get("scene_vfx") or "auto").strip().lower()
+    if explicit in SCENE_VFX_LABELS and explicit != "auto":
+        return explicit
+    theme = str(scene.get("world_theme") or "").lower()
+    text = f"{scene.get('bg_description', '')} {scene.get('narration', '')}".lower()
+    if has_kw(text, ("raining", "rainfall", "thunderstorm", "downpour", "mưa rào", "giông bão")) and theme not in INDOOR_THEMES:
+        return "rain_splashes"
+    if has_kw(text, ("snowing", "blizzard", "frostbite", "tuyết rơi", "bão tuyết")) and theme not in INDOOR_THEMES:
+        return "snow_frost"
+    if has_kw(text, ("flames", "lava", "burning", "magma", "lửa cháy", "dung nham")):
+        return "fire_embers"
+    if has_kw(text, ("red alert", "emergency", "critical danger", "báo động đỏ", "nguy kịch")):
+        return "danger_pulse"
+    if theme == "underwater_ocean":
+        return "underwater_rays"
+    if theme in ("cyberpunk_alley", "science_lab"):
+        return "cyber_matrix"
+    if theme in ("city_street", "rooftop_skyline", "bedroom_night"):
+        return "bokeh_dream"
+    if theme in ("nature_park", "sky_clouds", "ancient_ruins", "work_office", "swimming_pool"):
+        return "god_rays"
+    return "none"
+
+
+def _apply_scene_vfx(stage: Image.Image, scene: dict, t: float) -> Image.Image:
+    vfx = _resolve_scene_vfx(scene)
+    if vfx == "none":
+        return stage
+    base = stage.convert("RGBA") if stage.mode != "RGBA" else stage
+    W, H = base.size
+    s = W / 1080.0
+    ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    od = ImageDraw.Draw(ov)
+
+    if vfx == "god_rays":
+        for rx0, rx1 in ((120, 340), (540, 780)):
+            od.polygon([(rx0 * s, 0), (rx1 * s, 0), ((rx1 + 260) * s, H * 0.8), ((rx0 + 140) * s, H * 0.8)], fill=(255, 248, 200, 26))
+    elif vfx == "rain_splashes":
+        for k in range(18):
+            rx = ((k * 167 + int(t * 240)) % 1060 + 10) * s
+            ry = ((k * 283 + int(t * 920)) % 1460 + 20) * s
+            od.line([(rx, ry), (rx - 14 * s, ry + 44 * s)], fill=(186, 230, 253, 155), width=max(2, int(3 * s)))
+        for k in range(6):
+            sx = ((k * 191 + 90) % 960 + 60) * s
+            sy = (1465 + (k % 3) * 45) * s
+            rw = (10 + ((t * 40 + k * 9) % 24)) * s
+            od.ellipse([sx - rw, sy - rw * 0.3, sx + rw, sy + rw * 0.3], outline=(224, 242, 254, 150), width=max(1, int(2 * s)))
+    elif vfx == "snow_frost":
+        for k in range(18):
+            fx = ((k * 157 + int(math.sin(t * 2 + k) * 40)) % 1040 + 20) * s
+            fy = ((k * 269 + int(t * 190)) % 1840 + 20) * s
+            rr = (4 + (k % 3) * 2.5) * s
+            od.ellipse([fx - rr, fy - rr, fx + rr, fy + rr], fill=(240, 249, 255, 195))
+        od.rectangle([0, 0, W, int(36 * s)], fill=(186, 230, 253, 55))
+    elif vfx == "fire_embers":
+        for k in range(16):
+            ex = ((k * 173 + int(math.sin(t * 3 + k) * 35)) % 1040 + 20) * s
+            ey = H - ((k * 241 + int(t * 280)) % 1650) * s
+            rr = (4 + (k % 3) * 2.5) * s
+            od.ellipse([ex - rr, ey - rr, ex + rr, ey + rr], fill=(251, 146, 60, 215))
+    elif vfx == "smoke_mist":
+        for k in range(4):
+            mx = ((k * 310 + int(t * 45)) % 1280 - 150) * s
+            my = (1420 + (k % 2) * 80) * s
+            od.ellipse([mx, my, mx + 460 * s, my + 120 * s], fill=(226, 232, 240, 42))
+    elif vfx == "underwater_rays":
+        for k in range(14):
+            bx = ((k * 149 + int(math.sin(t * 2.4 + k) * 18)) % 1020 + 30) * s
+            by = H - ((k * 233 + int(t * 210)) % 1800) * s
+            rr = (6 + (k % 4) * 3) * s
+            od.ellipse([bx - rr, by - rr, bx + rr, by + rr], outline=(224, 242, 254, 175), width=max(1, int(2.5 * s)))
+    elif vfx == "confetti_party":
+        cols = [(250, 204, 21, 220), (56, 189, 248, 220), (244, 63, 94, 220), (74, 222, 128, 220)]
+        for k in range(18):
+            cx = ((k * 163 + int(math.sin(t * 3 + k) * 30)) % 1040 + 20) * s
+            cy = ((k * 271 + int(t * 310)) % 1860 + 20) * s
+            od.rectangle([cx - 7 * s, cy - 4 * s, cx + 7 * s, cy + 4 * s], fill=cols[k % 4])
+    elif vfx == "cyber_matrix":
+        for k in range(12):
+            mx = (60 + k * 88) * s
+            my = ((k * 211 + int(t * 380)) % 1750) * s
+            od.rectangle([mx, my, mx + 5 * s, my + 65 * s], fill=(34, 211, 238, 125))
+    elif vfx == "danger_pulse":
+        al = int(28 + 38 * abs(math.sin(t * 5.2)))
+        b = int(34 * s)
+        od.rectangle([0, 0, W, b], fill=(239, 68, 68, al))
+        od.rectangle([0, H - b, W, H], fill=(239, 68, 68, al))
+        od.rectangle([0, 0, b, H], fill=(239, 68, 68, al))
+        od.rectangle([W - b, 0, W, H], fill=(239, 68, 68, al))
+    elif vfx == "bokeh_dream":
+        for k in range(10):
+            bx = ((k * 217 + int(t * 18)) % 1020 + 30) * s
+            by = ((k * 313 - int(t * 14)) % 1780 + 60) * s
+            rr = (18 + (k % 4) * 10) * s
+            col = (253, 224, 71, 38) if k % 2 == 0 else (56, 189, 248, 34)
+            od.ellipse([bx - rr, by - rr, bx + rr, by + rr], fill=col)
+    elif vfx == "lightning_flash":
+        if int(t * 3.5) % 7 == 0:
+            od.rectangle([0, 0, W, H], fill=(224, 242, 254, 95))
+            od.polygon([(W * 0.72, 0), (W * 0.62, H * 0.22), (W * 0.70, H * 0.22), (W * 0.58, H * 0.45)], fill=(254, 240, 138, 220))
+    elif vfx == "comic_pops":
+        for k in range(4):
+            px = (140 + (k % 2) * 800) * s
+            py = (260 + (k // 2) * 900 + math.sin(t * 5 + k) * 14) * s
+            rr = 14 * s
+            od.polygon([(px, py - rr), (px + rr, py), (px, py + rr), (px - rr, py)], fill=(250, 204, 21, 185))
+
+    return Image.alpha_composite(base, ov)
+
+
+def _apply_world_physics_overlay(
+    stage: Image.Image,
+    theme: str,
+    physics: str,
+    t: float,
+    actor_xy: tuple[float, float],
+    is_custom_bg: bool = False,
+) -> Image.Image:
+    """Apply world_physics atmospheric/visual overlays uniformly on both vector_2d and static bg_image."""
+    base = stage.convert("RGBA") if stage.mode != "RGBA" else stage
+    W, H = base.size
+    s = W / 1080.0
+
+    if physics == "time_freeze":
+        ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        od = ImageDraw.Draw(ov)
+        od.rectangle([0, 0, W, H], fill=(56, 208, 255, 36))
+        for k in range(9):
+            fx = ((k * 137 + 80) % 960 + 60) * s
+            fy = ((k * 229 + 140) % 1300 + 120) * s
+            r = 14 * s
+            od.polygon([(fx, fy - r), (fx + r * 0.7, fy), (fx, fy + r), (fx - r * 0.7, fy)], fill=(200, 248, 255, 190), outline=(255, 255, 255, 235))
+        return Image.alpha_composite(base, ov)
+
+    if physics == "spotlight_twist" and (is_custom_bg or theme != "dramatic_void"):
+        ov = Image.new("RGBA", (W, H), (8, 10, 22, 58))
+        od = ImageDraw.Draw(ov)
+        ax = actor_xy[0] * W
+        od.polygon([(ax - 95 * s, 0), (ax + 95 * s, 0), (ax + 310 * s, H), (ax - 310 * s, H)], fill=(255, 242, 165, 34))
+        return Image.alpha_composite(base, ov)
+
+    if physics == "chaos_storm" and is_custom_bg:
+        ov = Image.new("RGBA", (W, H), (22, 26, 46, 42))
+        od = ImageDraw.Draw(ov)
+        for k in range(6):
+            y_pos = ((k * 290 + int(t * 140)) % H)
+            od.line([(0, y_pos), (W, y_pos - 45 * s)], fill=(220, 236, 255, 72), width=max(2, int(3 * s)))
+        return Image.alpha_composite(base, ov)
+
+    if physics == "zero_gravity" and is_custom_bg:
+        ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        od = ImageDraw.Draw(ov)
+        for k in range(12):
+            px = ((k * 179 + int(t * 20)) % 1020 + 30) * s
+            py = ((k * 263 - int(t * 55)) % 1840 + 40) * s
+            pr = (5 + (k % 3) * 3) * s
+            od.ellipse([px - pr, py - pr, px + pr, py + pr], fill=(165, 232, 255, 120))
+        return Image.alpha_composite(base, ov)
+
+    if physics == "heavy_crash" and is_custom_bg and t >= 1.15:
+        ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        od = ImageDraw.Draw(ov)
+        ax = actor_xy[0] * W
+        ay = H * 0.78
+        lw = max(3, int(5 * s))
+        for ang_deg in (-155, -115, -65, -25, 20, 160):
+            ar = math.radians(ang_deg)
+            p_mid = (ax + math.cos(ar) * 78 * s, ay + math.sin(ar) * 25 * s)
+            p_end = (ax + math.cos(ar + 0.2) * 155 * s, ay + math.sin(ar + 0.2) * 48 * s)
+            od.line([(ax, ay), p_mid, p_end], fill=(*INK, 210), width=lw)
+        return Image.alpha_composite(base, ov)
+
+    return base
+
+
+def _draw_bio_world_fx(stage: Image.Image, theme: str, t: float, cam_dx_norm: float = 0.0) -> Image.Image:
+    """Render live animated biological/microscopic motion for inside_brain, bloodstream, stomach_interior, lungs_airway, cellular_micro."""
+    if theme not in ("inside_brain", "bloodstream", "human_body_inside", "stomach_interior", "lungs_airway", "cellular_micro"):
+        return stage
+    base = stage.convert("RGBA") if stage.mode != "RGBA" else stage
+    W, H = base.size
+    s = W / 1080.0
+    ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    od = ImageDraw.Draw(ov)
+    px_par = cam_dx_norm * W * 0.35
+
+    if theme == "inside_brain":
+        # Traveling bright synaptic sparks along diagonal neural curves
+        nodes = [(190, 340), (860, 300), (540, 520), (240, 760), (820, 720), (540, 960), (210, 1240), (840, 1180)]
+        for k in range(len(nodes) - 1):
+            x1, y1 = nodes[k]
+            x2, y2 = nodes[k + 1]
+            p = (t * 1.65 + k * 0.27) % 1.0
+            sx = (x1 + (x2 - x1) * p) * s - px_par
+            sy = (y1 + (y2 - y1) * p - math.sin(p * math.pi) * 32) * s
+            rr = 14 * s
+            od.ellipse([sx - rr * 2.1, sy - rr * 2.1, sx + rr * 2.1, sy + rr * 2.1], fill=(167, 139, 250, 95))
+            od.ellipse([sx - rr, sy - rr, sx + rr, sy + rr], fill=(253, 224, 71, 235))
+    elif theme in ("bloodstream", "human_body_inside"):
+        for k in range(12):
+            prog = (t * (0.26 + (k % 3) * 0.08) + k * 0.13) % 1.0
+            cx = ((k * 193) % 920 + 80 + math.sin(t * 2.2 + k) * 28) * s - px_par * (1.2 if k % 2 else 0.7)
+            cy = (prog * 1980 - 60) * s
+            rx = (28 + (k % 3) * 10) * s
+            ry = rx * 0.65
+            if k % 5 == 0:
+                # Golden cholesterol / lipid globule
+                od.ellipse([cx - rx * 0.8, cy - ry * 0.8, cx + rx * 0.8, cy + ry * 0.8], fill=(250, 204, 21, 200), outline=(20, 23, 36, 200), width=max(2, int(3 * s)))
+            else:
+                col = (239, 68, 68, 195) if k % 4 != 0 else (248, 250, 252, 175)
+                od.ellipse([cx - rx, cy - ry, cx + rx, cy + ry], fill=col, outline=(20, 23, 36, 210), width=max(2, int(3.5 * s)))
+                od.ellipse([cx - rx * 0.45, cy - ry * 0.45, cx + rx * 0.45, cy + ry * 0.45], fill=(127, 29, 29, 130) if k % 4 != 0 else (186, 230, 253, 180))
+    elif theme == "stomach_interior":
+        for k in range(12):
+            bp = (t * 0.55 + k * 0.19) % 1.0
+            bx = (130 + (k * 83) % 820 + math.sin(t * 3.0 + k) * 18) * s - px_par
+            by = (1760 - bp * 440) * s
+            rr = (10 + (k % 4) * 6) * s
+            col = (250, 204, 21, 195) if k % 4 == 0 else (190, 242, 100, 185)
+            od.ellipse([bx - rr, by - rr, bx + rr, by + rr], fill=col, outline=(20, 23, 36, 175), width=max(1, int(2.5 * s)))
+    elif theme == "lungs_airway":
+        for k in range(12):
+            bp = (t * 0.42 + k * 0.17) % 1.0
+            bx = (140 + (k * 83) % 800 + math.sin(t * 2.5 + k) * 24) * s - px_par
+            by = (1480 - bp * 1160) * s
+            rr = (14 + (k % 3) * 8) * s
+            od.ellipse([bx - rr, by - rr, bx + rr, by + rr], fill=(186, 230, 253, 145), outline=(224, 242, 254, 210), width=max(2, int(3 * s)))
+    elif theme == "cellular_micro":
+        for k in range(9):
+            ang = t * 1.1 + k * 0.72
+            cx = (540 + math.cos(ang) * (160 + (k % 3) * 115)) * s - px_par
+            cy = (840 + math.sin(ang * 0.85) * (240 + (k % 4) * 90)) * s
+            rr = (18 + (k % 3) * 8) * s
+            od.ellipse([cx - rr, cy - rr, cx + rr, cy + rr], fill=(94, 234, 212, 165), outline=(20, 23, 36, 200), width=max(2, int(3 * s)))
+
+    return Image.alpha_composite(base, ov)
+
+
+def _draw_scene_props_layer(stage: Image.Image, scene: dict, layer_name: str, t: float, cam_dx_norm: float = 0.0) -> Image.Image:
+    """Render AI/Script-driven open-vocabulary props (`scene_props`) at specific depth layers (`bg`, `mid`, `fg`)."""
+    props = scene.get("scene_props")
+    if not isinstance(props, list) or not props:
+        return stage
+    base = stage.convert("RGBA") if stage.mode != "RGBA" else stage
+    W, H = base.size
+    s = W / 1080.0
+    par_mult = 0.35 if layer_name == "bg" else (0.75 if layer_name == "mid" else 1.35)
+    try:
+        from modules.iconify_engine import is_iconify_id, resolve_iconify_id, rasterize_iconify_sprite
+        from modules.vector_assets import VECTOR_ASSET_CATALOG, rasterize_asset_sprite
+    except Exception:
+        return base
+
+    for idx, pr in enumerate(props):
+        if not isinstance(pr, dict):
+            continue
+        p_layer = str(pr.get("layer") or "mid").lower()
+        if p_layer != layer_name:
+            continue
+        q = str(pr.get("query") or "").strip()
+        if not q:
+            continue
+        px_norm = float(pr.get("x", 0.5))
+        py_norm = float(pr.get("y", 0.45))
+        psc = float(pr.get("scale", 1.0))
+        motion = str(pr.get("motion") or "float").lower()
+
+        dx, dy, ang = 0.0, 0.0, 0.0
+        if motion == "float":
+            dy = math.sin(t * 2.4 + idx) * 18.0 * s
+            ang = math.sin(t * 1.6 + idx) * 6.0
+        elif motion == "pulse":
+            psc *= (1.0 + 0.12 * abs(math.sin(t * 4.0 + idx)))
+        elif motion == "stream_flow":
+            px_norm = (px_norm + t * 0.22) % 1.2 - 0.1
+            dy = math.sin(t * 3.0 + idx) * 14.0 * s
+        elif motion == "orbit":
+            dx = math.cos(t * 2.0 + idx) * 42.0 * s
+            dy = math.sin(t * 2.0 + idx) * 28.0 * s
+        elif motion == "shake":
+            dx = math.sin(t * 28.0 + idx) * 8.0 * s
+
+        base_w = 380 if any(k in q.lower() for k in ("trex", "dino", "raptor", "dragon", "whale", "elephant", "shark", "mammoth", "rocket", "submarine", "castle", "pyramid")) else 135
+        base_h = base_w
+        if q in VECTOR_ASSET_CATALOG:
+            meta_q = VECTOR_ASSET_CATALOG[q]
+            base_w = float(meta_q.get("w_px") or base_w)
+            base_h = float(meta_q.get("h_px") or base_h)
+        w_sz = max(32, int(round(base_w * psc * s)))
+        h_sz = max(32, int(round(base_h * psc * s)))
+        sp = None
+        if q in VECTOR_ASSET_CATALOG:
+            sp = rasterize_asset_sprite(q, w_sz, h_sz)
+        else:
+            ico = q if is_iconify_id(q) else resolve_iconify_id(q)
+            if ico:
+                sp = rasterize_iconify_sprite(ico, w_sz, h_sz)
+        if sp is None:
+            continue
+        if abs(ang) > 0.4:
+            sp = sp.rotate(-ang, resample=Image.Resampling.BILINEAR, expand=True)
+        cx = int(round(px_norm * W + dx - cam_dx_norm * W * par_mult))
+        cy = int(round(py_norm * H + dy))
+        px0, py0 = cx - sp.width // 2, cy - sp.height // 2
+        sx0, sy0 = max(0, -px0), max(0, -py0)
+        sx1, sy1 = min(sp.width, W - px0), min(sp.height, H - py0)
+        if sx1 > sx0 and sy1 > sy0:
+            base.alpha_composite(sp.crop((sx0, sy0, sx1, sy1)), dest=(px0 + sx0, py0 + sy0))
+    return base
+
+
+_CROWD_THEMES = {
+    "supermarket_pizza": [(0.16, "idle_breathe", "side_right", "#16a34a", 0.52, "apron", "cap", "none"), (0.86, "walk_casual", "side_left", "#38bdf8", 0.50, "casual_tee", "none", "none")],
+    "city_street":       [(0.15, "walk_casual", "side_right", "#334155", 0.50, "suit_tie", "glasses", "book_doc"), (0.85, "walk_casual", "side_left", "#f59e0b", 0.50, "casual_tee", "cap", "none")],
+    "cyberpunk_alley":   [(0.16, "walk_sneak", "side_right", "#7c3aed", 0.50, "casual_tee", "glasses", "none"), (0.84, "idle_breathe", "side_left", "#06b6d4", 0.50, "hoodie", "none", "smartphone")],
+    "nature_park":       [(0.16, "walk_casual", "side_right", "#10b981", 0.50, "casual_tee", "cap", "none"), (0.84, "run_fast", "side_left", "#f59e0b", 0.48, "casual_tee", "headband", "none")],
+    "work_office":       [(0.14, "walk_casual", "side_right", "#334155", 0.50, "suit_tie", "glasses", "book_doc"), (0.88, "idle_breathe", "side_left", "#1e3a8a", 0.50, "suit_tie", "none", "coffee_mug")],
+    "science_lab":       [(0.86, "idle_breathe", "side_left", "#f8fafc", 0.50, "lab_coat", "glasses", "book_doc")],
+    "hospital_room":     [(0.86, "walk_casual", "side_left", "#f8fafc", 0.50, "lab_coat", "none", "book_doc")],
+    "school_classroom":  [(0.16, "sit_think", "side_right", "#3b82f6", 0.52, "casual_tee", "glasses", "book_doc"), (0.86, "idle_breathe", "side_left", "#10b981", 0.50, "casual_tee", "none", "none")],
+    "dining_room":       [(0.84, "idle_breathe", "side_left", "#1e293b", 0.52, "apron", "none", "coffee_mug")],
+    "gym_fitness":       [(0.16, "lift_heavy", "front", "#38bdf8", 0.52, "casual_tee", "headband", "none"), (0.84, "run_fast", "side_left", "#10b981", 0.50, "casual_tee", "headband", "none")],
+    "rooftop_skyline":   [(0.18, "idle_breathe", "side_right", "#475569", 0.48, "suit_tie", "none", "none")],
+    "subway_train":      [(0.15, "scroll_phone", "side_right", "#334155", 0.52, "suit_tie", "glasses", "smartphone"), (0.85, "idle_breathe", "side_left", "#0ea5e9", 0.50, "casual_tee", "cap", "none")],
+    "swimming_pool":     [(0.16, "swim_tread", "side_right", "#38bdf8", 0.50, "casual_tee", "none", "none"), (0.84, "idle_breathe", "side_left", "#f59e0b", 0.50, "casual_tee", "cap", "none")],
+}
+
+
+def _draw_bg_crowd_npcs(
+    stage: Image.Image,
+    scene: dict,
+    draw_stickman_fn,
+    t: float,
+    shot_type: str,
+    theme: str,
+    actor_x: float = 0.5,
+) -> Image.Image:
+    """Render 1-2 varied-outfit background NPC stickmen safely away from the protagonist."""
+    npcs = _CROWD_THEMES.get(theme)
+    mood = str(scene.get("lighting_mood") or "auto").lower()
+    txt_low = f"{scene.get('narration') or ''} {scene.get('director_cue') or ''}".lower()
+    is_lonely = any(k in txt_low for k in ("trống trải", "trống rỗng", "cô đơn", "một mình", "empty", "alone", "lonely", "abandoned", "desolate"))
+    if not npcs or is_lonely or shot_type in ("extreme_closeup", "closeup", "over_the_shoulder", "silhouette_backlit") or mood in ("3am_dark", "backlit_nightmare"):
+        return stage
+    floor_y = float((WORLD_STAGE_PROFILES.get(theme) or {}).get("floor_y", 0.74))
+    out = stage
+    for idx, (nx, nanim, nface, ncol, nsc, noutfit, nacc, nprop) in enumerate(npcs):
+        drift = math.sin(t * 0.45 + idx * 1.7) * 0.03 if "walk" in nanim else 0.0
+        eff_x = max(0.10, min(0.90, nx + drift))
+        if abs(eff_x - actor_x) < 0.28:
+            continue
+        npc_char = {
+            "archetype": "stickman", "species": "human", "hoodie_color": ncol,
+            "outfit": noutfit, "accessory": nacc, "eye_style": "dot", "facing": nface, "scale": nsc,
+        }
+        try:
+            out = draw_stickman_fn(out, nanim, t + idx * 0.9, eff_x, floor_y - 0.04, nsc, character=npc_char, hand_prop=nprop)
+        except Exception:
+            pass
+    return out
+
+
+def _apply_25d_rim_and_fg(
+    stage: Image.Image,
+    theme: str,
+    W: int,
+    H: int,
+    ax: float,
+    ay: float,
+    hx: float,
+    hy: float,
+    s_scale: float,
+    actor_mode: str,
+    dive_prog: float,
+    dive_type: str,
+    is_horiz_anim: bool = False,
+) -> Image.Image:
+    """Apply 2.5D Environment Rim Light + Foreground Depth Framing + X-Ray Anatomy Pulse during dives."""
+    prof = WORLD_STAGE_PROFILES.get(theme)
+    base = stage.convert("RGBA") if stage.mode != "RGBA" else stage
+    s = W / 1080.0
+    ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    od = ImageDraw.Draw(ov)
+
+    # 1. X-Ray Anatomy Pulse when diving into head/chest/stomach OR explicit xray_silhouette actor_mode
+    xray_str = 0.0
+    if actor_mode == "xray_silhouette":
+        xray_str = 0.85
+    elif dive_type in ("dive_head", "dive_chest", "dive_stomach", "dive_skin_micro") and dive_prog > 0.25:
+        xray_str = min(0.92, (dive_prog - 0.25) / 0.65)
+    if xray_str > 0.05:
+        sc_p = s * s_scale
+        if dive_type == "dive_head" or actor_mode == "xray_silhouette":
+            r_br = 46 * sc_p
+            od.ellipse([hx - r_br, hy - r_br * 0.9, hx + r_br, hy + r_br * 0.7], fill=(167, 139, 250, int(135 * xray_str)), outline=(56, 189, 248, int(230 * xray_str)), width=max(2, int(4 * s)))
+        if dive_type in ("dive_chest", "dive_stomach") or actor_mode == "xray_silhouette":
+            cy_o = ay - (64 if dive_type == "dive_chest" else 14) * sc_p
+            r_or = 38 * sc_p
+            col_o = (248, 113, 113, int(155 * xray_str)) if dive_type == "dive_chest" else (163, 230, 53, int(155 * xray_str))
+            od.ellipse([ax - r_or, cy_o - r_or, ax + r_or, cy_o + r_or], fill=col_o, outline=(255, 255, 255, int(210 * xray_str)), width=max(2, int(4 * s)))
+
+    # 2. Subtle 2.5D Environment Rim / Ambient Bounce & Foreground Depth Border
+    if prof:
+        rr, rg, rb = prof["rim"]
+        al = int(prof["rim_alpha"] * 120)
+        if actor_mode != "hidden" and not is_horiz_anim:
+            r_halo = 155 * s * s_scale
+            od.ellipse([ax - r_halo, ay - 220 * s * s_scale, ax + r_halo, ay + 120 * s * s_scale], outline=(rr, rg, rb, al), width=max(4, int(14 * s)))
+        fr, fg_c, fb = prof.get("fg_ring") or (12, 16, 30)
+        bw = int(34 * s)
+        od.rectangle([0, 0, W, bw], fill=(fr, fg_c, fb, 78))
+        od.rectangle([0, H - bw, W, H], fill=(fr, fg_c, fb, 96))
+
+    return Image.alpha_composite(base, ov)
+
+
+def render_bg_layer(
+    scene: dict,
+    t: float,
+    dur: float,
+    canvas_size: tuple[int, int] = (1188, 2112),
+    bg_image: Optional[Union[Image.Image, str, Path]] = None,
+    project_dir: Optional[Union[str, Path]] = None,
+    include_animated: bool = True,
+    cam_dx_norm: float = 0.0,
+) -> Image.Image:
+    """
+    Stage 1 of the 3-Stage Compositor:
+    Render high-detail SVG Vector 2D stage (custom AI SVG or 1-point perspective procedural SVG + context props)
+    OR fit static bg_image (ai_flat_2d / uploaded_image), then apply animated atmosphere & world_physics overlays.
+    """
+    theme = scene.get("world_theme") or "city_street"
+    physics = scene.get("world_physics") or "normal"
+    sx = float(scene.get("stickman_x", 0.5))
+    sy = float(scene.get("stickman_y", 0.67))
+
+    if bg_image is not None:
+        if isinstance(bg_image, (str, Path)):
+            with Image.open(bg_image) as src:
+                fitted = ImageOps.fit(src.convert("RGBA"), canvas_size, Image.Resampling.LANCZOS)
+        else:
+            if bg_image.size != canvas_size:
+                fitted = ImageOps.fit(bg_image.convert("RGBA"), canvas_size, Image.Resampling.LANCZOS)
+            else:
+                fitted = bg_image.convert("RGBA") if bg_image.mode != "RGBA" else bg_image.copy()
+        return _apply_world_physics_overlay(fitted, theme, physics, t, (sx, sy), is_custom_bg=True)
+
+    eff_t = 0.35 if physics == "time_freeze" else t
+    try:
+        from modules.svg_vector_engine import rasterize_scene_vector_base
+        from modules.vector_assets import composite_animated_assets, infer_animated_assets
+
+        anim_assets = scene.get("animated_assets")
+        if anim_assets is None:
+            anim_assets = infer_animated_assets(scene)
+
+        pdir = Path(project_dir) if project_dir else None
+        stage = rasterize_scene_vector_base({**scene, "animated_assets": anim_assets}, project_dir=pdir, canvas_size=canvas_size)
+        if include_animated:
+            stage = _draw_scene_props_layer(stage, scene, "bg", eff_t, cam_dx_norm=cam_dx_norm)
+            stage = composite_animated_assets(stage, anim_assets, "behind", t, dur, physics, cam_dx_norm=cam_dx_norm)
+            stage = _draw_bio_world_fx(stage, theme, eff_t, cam_dx_norm=cam_dx_norm)
+        pcol = {
+            "bedroom_night": (185, 220, 255),
+            "outer_space": (155, 220, 255),
+            "science_lab": (92, 240, 215),
+            "underground_bunker": (255, 160, 120),
+            "desert_heat": (255, 224, 148),
+            "inside_brain": (196, 181, 253),
+            "bloodstream": (252, 165, 165),
+            "stomach_interior": (190, 242, 100),
+            "lungs_airway": (253, 164, 175),
+            "cellular_micro": (94, 234, 212),
+        }.get(theme, (255, 248, 220))
+        stage = _draw_particles_and_vignette(stage, eff_t, pcol, 10)
+        if include_animated:
+            stage = composite_animated_assets(stage, anim_assets, "front", t, dur, physics, cam_dx_norm=cam_dx_norm)
+            stage = _draw_scene_props_layer(stage, scene, "mid", eff_t, cam_dx_norm=cam_dx_norm)
+        stage = _apply_scene_vfx(stage, scene, eff_t)
+    except Exception:
+        stage = Image.new("RGBA", canvas_size, (18, 22, 38, 255))
+        stage = _draw_world_stage(stage, theme, physics, t, (sx, sy), scene=scene)
+
+    return _apply_world_physics_overlay(stage, theme, physics, t, (sx, sy), is_custom_bg=False)
+
+
+def _ease_out_cubic(x: float) -> float:
+    x = max(0.0, min(1.0, x))
+    return 1.0 - (1.0 - x) ** 3
+
+
+def _ease_out_back(x: float, s: float = 1.70158) -> float:
+    x = max(0.0, min(1.0, x))
+    return 1.0 + (s + 1.0) * ((x - 1.0) ** 3) + s * ((x - 1.0) ** 2)
+
+
+def _ease_in_out_quint(x: float) -> float:
+    x = max(0.0, min(1.0, x))
+    return 16.0 * (x ** 5) if x < 0.5 else 1.0 - ((-2.0 * x + 2.0) ** 5) / 2.0
+
+
+def _resolve_dive_anchor(tr_name: str, W: int, H: int, ax: float, ay: float, hx: float, hy: float, s_scale: float) -> tuple[float, float]:
+    sc = (W / 1080.0) * s_scale
+    if tr_name == "dive_head":
+        return hx, hy
+    if tr_name == "dive_chest":
+        return ax, ay - 62.0 * sc
+    if tr_name == "dive_stomach":
+        return ax, ay - 10.0 * sc
+    if tr_name == "dive_skin_micro":
+        return ax + 24.0 * sc, ay - 46.0 * sc
+    return W * 0.5, H * 0.5
+
+
+def _compute_face_anchor(
+    anim: str,
+    t: float,
+    actor_xy: tuple[float, float],
+    s_scale: float,
+    W: int,
+    H: int,
+) -> tuple[float, float, float]:
+    """Compute live (head_x, head_y, stickman_dy_px) using compute_pose so closeups lock on the face."""
+    s = (W / 1080.0) * s_scale
+    base_x = actor_xy[0] * W
+    base_y = actor_xy[1] * H
+    if not anim or anim == "none":
+        return base_x, base_y - 187.0 * s, 0.0
+    from modules.stickman_rig import compute_pose
+    pose = compute_pose(anim, t)
+    hip_x = base_x + pose["dx"] * s
+    hip_y = base_y + pose["dy"] * s
+    lx = 0.0 * pose.get("sx_mod", 1.0) * s
+    ly = -187.0 * pose.get("sy_mod", 1.0) * s
+    ca, sa = math.cos(pose["rot"]), math.sin(pose["rot"])
+    head_x = hip_x + lx * ca - ly * sa
+    head_y = hip_y + lx * sa + ly * ca
+    return head_x, head_y, pose["dy"] * s
+
+
+def _apply_lens_fx(
+    framed: Image.Image,
+    fx: str,
+    t: float,
+    dur: float,
+    shot_type: str,
+    camera_motion: str,
+    is_snap_moment: bool = False,
+) -> Image.Image:
+    out_w, out_h = framed.size
+    eff_fx = fx or "auto"
+    if eff_fx == "auto":
+        if shot_type == "dutch_zoom" or camera_motion == "face_snap_zoom":
+            eff_fx = "radial_burst"
+        elif camera_motion == "shake":
+            eff_fx = "rgb_glitch"
+        elif camera_motion == "freeze_punch":
+            eff_fx = "vignette_focus"
+        else:
+            eff_fx = "none"
+
+    if eff_fx == "rgb_glitch":
+        arr = np.asarray(framed.convert("RGB"), dtype=np.uint8)
+        decay = math.exp(-t * 2.4) if camera_motion == "shake" else (0.55 + 0.45 * abs(math.sin(t * 7.0)))
+        shift = max(2, int(round(7 * (out_w / 1080.0) * decay)))
+        out = arr.copy()
+        out[:, shift:, 0] = arr[:, :-shift, 0]
+        out[:, :-shift, 2] = arr[:, shift:, 2]
+        framed = Image.fromarray(out, mode="RGB")
+
+    elif eff_fx == "impact_flash" and t < 0.16:
+        alpha = max(0.0, (1.0 - t / 0.16) * 0.72)
+        arr = np.asarray(framed.convert("RGB"), dtype=np.float32)
+        arr = arr * (1.0 - alpha) + 255.0 * alpha
+        framed = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
+
+    elif eff_fx == "vignette_focus":
+        ov = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0))
+        od = ImageDraw.Draw(ov)
+        s_out = out_w / 1080.0
+        for ring in range(6):
+            pad = int(ring * 42 * s_out)
+            al = int(28 * (6 - ring))
+            od.rectangle([0, 0, out_w, pad], fill=(5, 7, 14, al // 3))
+            od.rectangle([0, out_h - pad, out_w, out_h], fill=(5, 7, 14, al // 3))
+        framed = Image.alpha_composite(framed.convert("RGBA"), ov).convert("RGB")
+
+    if eff_fx == "radial_burst" or shot_type == "dutch_zoom" or is_snap_moment:
+        ov = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0))
+        od = ImageDraw.Draw(ov)
+        cx, cy = out_w / 2.0, out_h / 2.0
+        s_out = out_w / 1080.0
+        n_rays = 22
+        for i in range(n_rays):
+            ang = (i / float(n_rays)) * math.pi * 2 + (0.06 if int(t * 14) % 2 == 0 else 0.0)
+            r_in = (440 + (i % 3) * 55) * s_out
+            r_out = 1150 * s_out
+            p1 = (cx + math.cos(ang) * r_in, cy + math.sin(ang) * r_in)
+            p2 = (cx + math.cos(ang + 0.015) * r_out, cy + math.sin(ang + 0.015) * r_out)
+            p3 = (cx + math.cos(ang - 0.015) * r_out, cy + math.sin(ang - 0.015) * r_out)
+            od.polygon([p1, p2, p3], fill=(255, 255, 255, 165 if is_snap_moment else 125))
+        framed = Image.alpha_composite(framed.convert("RGBA"), ov).convert("RGB")
+
+    if eff_fx == "cinema_bars":
+        bar_h = int(out_h * 0.09 * _ease_out_cubic(min(1.0, t / 0.30)))
+        if bar_h > 0:
+            d = ImageDraw.Draw(framed)
+            d.rectangle([0, 0, out_w, bar_h], fill=(6, 7, 11))
+            d.rectangle([0, out_h - bar_h, out_w, out_h], fill=(6, 7, 11))
+
+    return framed
+
+
+def _apply_shot_camera(
+    stage: Image.Image,
+    shot_type: str,
+    camera_motion: str,
+    t: float,
+    dur: float,
+    actor_xy: tuple[float, float],
+    face_xy: tuple[float, float],
+    out_size: tuple[int, int] = (1080, 1920),
+    camera_fx: str = "auto",
+    transition_in: str = "cut_clean",
+    transition_out: str = "cut_clean",
+    s_scale: float = 1.0,
+    actor_visible: bool = True,
+) -> Image.Image:
+    W, H = stage.size
+    out_w, out_h = out_size
+    prog = min(1.0, max(0.0, t / max(dur, 0.25)))
+    s_w = W / 1080.0
+
+    ax = actor_xy[0] * W
+    ay = actor_xy[1] * H
+    hx, hy = face_xy
+
+    # 1. Base framing & Live Face-Lock focus (True Pixel-Calibrated Multi-Angle Zoom)
+    tilt_deg = 0.0
+    if shot_type == "extreme_closeup":
+        base_zoom = 3.55
+        focus_x, focus_y = hx, hy - 2 * s_w
+    elif shot_type == "closeup":
+        base_zoom = 2.35
+        focus_x, focus_y = hx, hy + 18 * s_w
+    elif shot_type == "wide":
+        base_zoom = 1.00
+        focus_x, focus_y = W * 0.5, H * 0.50
+    elif shot_type == "over_the_shoulder":
+        base_zoom = 1.10
+        focus_x, focus_y = W * 0.52, H * 0.50
+    elif shot_type == "silhouette_backlit":
+        base_zoom = 1.18
+        focus_x, focus_y = ax, hy + 70 * s_w
+    elif shot_type == "low_angle":
+        base_zoom = 1.22
+        focus_x, focus_y = ax, hy + 135 * s_w
+        tilt_deg = 4.5
+    elif shot_type == "worm_eye_up":
+        base_zoom = 1.34
+        focus_x, focus_y = ax, hy + 180 * s_w
+        tilt_deg = 4.5
+    elif shot_type == "high_angle":
+        base_zoom = 1.08
+        focus_x, focus_y = W * 0.5, hy + 10 * s_w
+        tilt_deg = -3.5
+    elif shot_type == "bird_eye_down":
+        base_zoom = 1.24
+        focus_x, focus_y = ax, hy - 35 * s_w
+        tilt_deg = -4.5
+    elif shot_type == "rule_thirds_left":
+        base_zoom = 1.24
+        focus_x, focus_y = min(W * 0.78, ax + W * 0.14), hy + 72 * s_w
+    elif shot_type == "rule_thirds_right":
+        base_zoom = 1.24
+        focus_x, focus_y = max(W * 0.22, ax - W * 0.14), hy + 72 * s_w
+    elif shot_type == "tracking":
+        base_zoom = 1.24
+        focus_x = ax
+        focus_y = hy + 85 * s_w
+    elif shot_type == "dutch_zoom":
+        base_zoom = 1.44
+        focus_x, focus_y = hx, hy + 36 * s_w
+        tilt_deg = -10.5
+    else:
+        base_zoom = 1.18
+        focus_x, focus_y = ax, hy + 95 * s_w
+
+    # 2. Spring-eased & Multi-Beat camera motions (12 options)
+    motion_mult = 1.0
+    is_snap_moment = False
+    if camera_motion == "zoom_in":
+        motion_mult = 1.0 + 0.28 * _ease_out_cubic(prog)
+    elif camera_motion == "zoom_in_fast":
+        motion_mult = 1.0 + 0.40 * _ease_out_back(min(1.0, t / 0.36))
+    elif camera_motion == "zoom_out":
+        motion_mult = 1.34 - 0.34 * _ease_out_cubic(prog)
+    elif camera_motion == "zoom_out_fast":
+        motion_mult = 1.46 - 0.46 * _ease_out_cubic(min(1.0, t / 0.38))
+    elif camera_motion == "zoom_pulse":
+        motion_mult = 1.06 + 0.16 * abs(math.sin(t * 3.4))
+    elif camera_motion == "shake":
+        decay = math.exp(-t * 2.2)
+        motion_mult = 1.14 + 0.10 * decay
+        focus_x += 34 * math.sin(t * 46.0) * decay * s_w
+        focus_y += 26 * math.cos(t * 54.0) * decay * s_w
+    elif camera_motion == "pan_left":
+        motion_mult = 1.12
+        focus_x += (0.5 - _ease_out_cubic(prog)) * 190 * s_w
+    elif camera_motion == "pan_right":
+        motion_mult = 1.12
+        focus_x += (_ease_out_cubic(prog) - 0.5) * 190 * s_w
+    elif camera_motion == "face_snap_zoom":
+        # 2-beat OverSimplified style: steady medium -> spring snap onto face!
+        if prog < 0.36:
+            motion_mult = 1.0 + 0.04 * (prog / 0.36)
+        elif prog < 0.45:
+            sp = _ease_out_back((prog - 0.36) / 0.09)
+            motion_mult = 1.04 + 0.58 * sp
+            focus_x = focus_x * (1.0 - sp) + hx * sp
+            focus_y = focus_y * (1.0 - sp) + (hy + 12 * s_w) * sp
+            tilt_deg += -2.8 * sp
+            is_snap_moment = True
+        else:
+            motion_mult = 1.62 + 0.08 * ((prog - 0.45) / 0.55)
+            focus_x, focus_y = hx, hy + 12 * s_w
+            tilt_deg += -2.8
+    elif camera_motion == "double_punch":
+        # 3-beat stepped punch-in (0%, 35%, 70%)
+        if prog < 0.35:
+            motion_mult = 1.0 + 0.06 * (prog / 0.35)
+        elif prog < 0.70:
+            sp = _ease_out_back(min(1.0, (prog - 0.35) / 0.08))
+            motion_mult = 1.06 + 0.22 * sp
+            focus_x = focus_x * (1.0 - 0.5 * sp) + hx * (0.5 * sp)
+            focus_y = focus_y * (1.0 - 0.5 * sp) + (hy + 30 * s_w) * (0.5 * sp)
+            is_snap_moment = (prog - 0.35) < 0.08
+        else:
+            sp = _ease_out_back(min(1.0, (prog - 0.70) / 0.08))
+            motion_mult = 1.28 + 0.26 * sp
+            focus_x, focus_y = hx, hy + 20 * s_w
+            is_snap_moment = (prog - 0.70) < 0.08
+    elif camera_motion == "freeze_punch":
+        if prog >= 0.35 and prog <= 0.55:
+            sp = _ease_out_back(min(1.0, (prog - 0.35) / 0.06))
+            motion_mult = 1.0 + 0.52 * sp
+            focus_x, focus_y = hx, hy + 15 * s_w
+            is_snap_moment = True
+        elif prog > 0.55:
+            sp = 1.0 - _ease_out_cubic(min(1.0, (prog - 0.55) / 0.10))
+            motion_mult = 1.0 + 0.52 * sp
+    elif camera_motion == "handheld_cinematic":
+        motion_mult = 1.06 + 0.14 * _ease_out_cubic(prog)
+        focus_x += (18 * math.sin(t * 1.9) + 9 * math.sin(t * 4.3)) * s_w
+        focus_y += (14 * math.cos(t * 2.3) + 6 * math.sin(t * 5.1)) * s_w
+
+    # 3. Zero-Desync Matched-Momentum & Targeted Anatomical Dive Transitions
+    _DIVE_IN_TYPES = ("dive_head", "dive_chest", "dive_stomach", "dive_skin_micro", "zoom_out_reveal")
+    _DIVE_OUT_TYPES = ("dive_head", "dive_chest", "dive_stomach", "dive_skin_micro")
+    tr_win = 0.34 if transition_in in (*_DIVE_IN_TYPES, "pull_out_body") else 0.18
+    tr_out_win = 0.36 if transition_out in (*_DIVE_OUT_TYPES, "pull_out_body") else 0.18
+    tr_pan_dx = 0.0
+    iris_r_frac = None
+    flash_tr_alpha = 0.0
+    glitch_tr = False
+    dive_zoom_cap = 1.0
+
+    if t < tr_win and transition_in not in ("cut_clean", "auto", ""):
+        p_in = 1.0 - _ease_out_cubic(t / tr_win)
+        if transition_in in _DIVE_IN_TYPES:
+            motion_mult *= (1.0 + 0.92 * (p_in ** 1.4))
+            flash_tr_alpha = 0.28 * p_in
+            dive_zoom_cap = max(dive_zoom_cap, 3.2)
+        elif transition_in == "pull_out_body":
+            motion_mult *= (1.0 + 1.85 * (p_in ** 1.5))
+            dive_zoom_cap = max(dive_zoom_cap, 4.2)
+        elif transition_in == "zoom_through":
+            motion_mult *= (1.0 + 0.55 * p_in)
+        elif transition_in == "whip_pan_left":
+            tr_pan_dx = 420 * p_in * s_w
+        elif transition_in == "whip_pan_right":
+            tr_pan_dx = -420 * p_in * s_w
+        elif transition_in == "flash_cut":
+            flash_tr_alpha = 0.85 * p_in
+        elif transition_in == "glitch_cut":
+            glitch_tr = True
+        elif transition_in == "iris_wipe":
+            iris_r_frac = 1.0 - p_in
+
+    rem = dur - t
+    if rem < tr_out_win and transition_out not in ("cut_clean", "auto", ""):
+        p_out = _ease_in_out_quint(1.0 - max(0.0, rem) / tr_out_win)
+        if transition_out in _DIVE_OUT_TYPES:
+            tx, ty = _resolve_dive_anchor(transition_out, W, H, ax, ay, hx, hy, s_scale)
+            focus_x = focus_x * (1.0 - p_out) + tx * p_out
+            focus_y = focus_y * (1.0 - p_out) + ty * p_out
+            motion_mult *= (1.0 + 4.2 * (p_out ** 1.65))
+            dive_zoom_cap = 6.2 if transition_out == "dive_skin_micro" else 5.6
+            is_snap_moment = is_snap_moment or (p_out > 0.32)
+            if p_out > 0.78:
+                flash_tr_alpha = max(flash_tr_alpha, 0.22 * ((p_out - 0.78) / 0.22))
+        elif transition_out == "pull_out_body":
+            iris_r_frac = max(0.05, 1.0 - 0.88 * p_out)
+            motion_mult *= max(0.65, 1.0 - 0.28 * p_out)
+        elif transition_out == "zoom_through":
+            motion_mult *= (1.0 + 0.65 * p_out)
+        elif transition_out == "whip_pan_left":
+            tr_pan_dx -= 420 * p_out * s_w
+        elif transition_out == "whip_pan_right":
+            tr_pan_dx += 420 * p_out * s_w
+        elif transition_out == "flash_cut":
+            flash_tr_alpha = max(flash_tr_alpha, 0.78 * p_out)
+        elif transition_out == "glitch_cut":
+            glitch_tr = True
+        elif transition_out == "iris_wipe":
+            iris_r_frac = max(0.02, 1.0 - p_out)
+
+    focus_x += tr_pan_dx
+    if not actor_visible:
+        base_zoom = min(base_zoom, 1.16)
+        focus_x = focus_x * 0.2 + (W * 0.50) * 0.8
+        focus_y = focus_y * 0.2 + (H * 0.48) * 0.8
+        max_zoom = max(1.24, dive_zoom_cap)
+    elif dive_zoom_cap > 3.5:
+        max_zoom = dive_zoom_cap
+    elif shot_type == "extreme_closeup":
+        max_zoom = max(4.20, dive_zoom_cap)
+    elif shot_type == "closeup":
+        max_zoom = max(2.85, dive_zoom_cap)
+    elif camera_motion in ("face_snap_zoom", "freeze_punch", "double_punch"):
+        max_zoom = max(2.25, dive_zoom_cap)
+    else:
+        max_zoom = max(1.95, dive_zoom_cap)
+    zoom = max(1.0, min(max_zoom, base_zoom * motion_mult))
+
+    working = stage
+    if abs(tilt_deg) > 0.1:
+        working = stage.rotate(tilt_deg, resample=Image.Resampling.BILINEAR, expand=False)
+        zoom = max(zoom, 1.32)
+
+    cw = min(W, W / zoom)
+    ch = min(H, H / zoom)
+    x1 = max(0.0, min(W - cw, focus_x - cw / 2.0))
+    y1 = max(0.0, min(H - ch, focus_y - ch / 2.0))
+
+    framed = working.crop((int(x1), int(y1), int(x1 + cw), int(y1 + ch)))
+    if framed.size != (out_w, out_h):
+        framed = framed.resize((out_w, out_h), Image.Resampling.BILINEAR)
+
+    framed = _apply_lens_fx(framed, camera_fx, t, dur, shot_type, camera_motion, is_snap_moment=is_snap_moment)
+
+    if glitch_tr:
+        arr = np.asarray(framed.convert("RGB"), dtype=np.uint8)
+        sh = max(6, int(14 * (out_w / 1080.0)))
+        out = arr.copy()
+        out[:, sh:, 0] = arr[:, :-sh, 0]
+        out[:, :-sh, 2] = arr[:, sh:, 2]
+        framed = Image.fromarray(out, mode="RGB")
+
+    if flash_tr_alpha > 0.02:
+        arr = np.asarray(framed.convert("RGB"), dtype=np.float32)
+        arr = arr * (1.0 - flash_tr_alpha) + 255.0 * flash_tr_alpha
+        framed = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
+
+    if iris_r_frac is not None:
+        mask = Image.new("L", (out_w, out_h), 0)
+        md = ImageDraw.Draw(mask)
+        max_r = math.hypot(out_w / 2.0, out_h / 2.0)
+        r = max(12.0, max_r * iris_r_frac)
+        md.ellipse([out_w / 2.0 - r, out_h / 2.0 - r, out_w / 2.0 + r, out_h / 2.0 + r], fill=255)
+        black_bg = Image.new("RGB", (out_w, out_h), (6, 7, 11))
+        framed = Image.composite(framed.convert("RGB"), black_bg, mask)
+
+    if framed.mode != "RGB":
+        framed = framed.convert("RGB")
+    return framed
+
+
+def render_unified_2d_frame(
+    scene: dict,
+    t: float,
+    dur: float,
+    draw_stickman_fn,
+    canvas_size: tuple[int, int] = (1188, 2112),
+    out_size: tuple[int, int] = (900, 1600),
+    bg_image: Optional[Union[Image.Image, str, Path]] = None,
+    character_cfg: Optional[dict] = None,
+    project_dir: Optional[Union[str, Path]] = None,
+) -> Image.Image:
+    """
+    3-Stage Compositor for all static background modes (vector_2d, ai_flat_2d, uploaded_image):
+      1. render_bg_layer (BG + world_physics -> RGBA)
+      2. draw_stickman_fn (Character Actor + character_cfg -> RGBA)
+      3. _apply_shot_camera (Live Face-Lock + 12 Spring/Multi-Beat Motions + 6 Lens FX + Transitions -> RGB)
+    """
+    shot_type = scene.get("shot_type") or "medium"
+    cam_motion = scene.get("camera_motion") or "zoom_in"
+    cam_fx = scene.get("camera_fx") or "auto"
+    tr_in = scene.get("transition_in") or "cut_clean"
+    tr_out = scene.get("transition_out") or "cut_clean"
+    anim = scene.get("stickman_anim") or "idle_breathe"
+    theme = scene.get("world_theme") or "city_street"
+    start_x = float(scene.get("stickman_x", 0.5))
+    start_y = float(scene.get("stickman_y", 0.67))
+    end_x = float(scene.get("stickman_end_x") if scene.get("stickman_end_x") is not None else start_x)
+    end_y = float(scene.get("stickman_end_y") if scene.get("stickman_end_y") is not None else start_y)
+    char_scale = float((character_cfg or {}).get("scale", 1.05))
+    raw_scale = float(scene.get("stickman_scale", char_scale))
+    s_scale = get_scene_actor_scale(theme, raw_scale)
+
+    prog = min(1.0, max(0.0, t / max(dur, 0.25)))
+    path_prog = _ease_out_cubic(prog)
+    sx = start_x + (end_x - start_x) * path_prog
+    sy = start_y + (end_y - start_y) * path_prog
+
+    # Apply True Multi-Angle Stage Perspective & Facing (Calibrated for 1080x1920 head=118px)
+    facing = str(scene.get("facing") or "auto").lower()
+    has_fg_lock = scene.get("fg_container") not in (None, "none", "auto")
+    if shot_type == "extreme_closeup":
+        s_scale *= 1.15
+    elif shot_type == "closeup":
+        s_scale *= 1.08
+    elif shot_type == "medium" and scene.get("scale_mode") not in ("giant", "tiny"):
+        s_scale *= 1.16
+    elif shot_type == "wide" and scene.get("scale_mode") not in ("giant", "tiny"):
+        s_scale = max(s_scale * 0.68, 0.58)
+        if not has_fg_lock and anim not in ("freefall", "fly_sky"):
+            sy = max(sy, 0.75)
+    elif shot_type == "over_the_shoulder" and not has_fg_lock:
+        if anim == "slump_desk":
+            sx, sy = 0.48, 0.72
+            s_scale *= 1.45
+            facing = "back_ots"
+        else:
+            sx, sy = 0.28, 0.84
+            s_scale = max(s_scale * 1.95, 1.75)
+            facing = "back_ots"
+    elif shot_type == "silhouette_backlit":
+        s_scale *= 1.32
+        facing = "silhouette"
+    elif shot_type in ("worm_eye_up", "low_angle") and scene.get("scale_mode") != "tiny":
+        s_scale *= (1.72 if shot_type == "worm_eye_up" else 1.38)
+        if not has_fg_lock and anim not in ("freefall", "fly_sky"):
+            sy = max(sy, 0.82 if shot_type == "worm_eye_up" else 0.77)
+    elif shot_type in ("bird_eye_down", "high_angle") and scene.get("scale_mode") != "giant":
+        s_scale *= (0.72 if shot_type == "bird_eye_down" else 0.80)
+        if not has_fg_lock and anim not in ("freefall", "fall_tumble", "fly_sky", "float_panic"):
+            # Anchor onto the raised perspective floor (floor_y=0.54 -> feet rest around 0.62-0.74)
+            sy = max(0.60, min(0.72, sy))
+    elif shot_type == "rule_thirds_left" and not has_fg_lock:
+        sx = min(sx, 0.34)
+        s_scale *= 1.18
+        if facing == "auto":
+            facing = "side_right"
+    elif shot_type == "rule_thirds_right" and not has_fg_lock:
+        sx = max(sx, 0.66)
+        s_scale *= 1.18
+        if facing == "auto":
+            facing = "side_left"
+
+    if facing == "auto":
+        if abs(end_x - start_x) > 0.08:
+            facing = "side_right" if end_x > start_x else "side_left"
+        else:
+            facing = str((character_cfg or {}).get("facing") or "front").lower()
+
+    eff_t = (dur * 0.35) if (cam_motion == "freeze_punch" and 0.35 <= prog <= 0.55) else t
+
+    cam_dx_norm = 0.0
+    if cam_motion == "pan_left":
+        cam_dx_norm = (0.5 - _ease_out_cubic(prog)) * 0.175
+    elif cam_motion == "pan_right":
+        cam_dx_norm = (_ease_out_cubic(prog) - 0.5) * 0.175
+    elif shot_type == "tracking":
+        cam_dx_norm = 0.055 * math.sin(eff_t * 2.2)
+
+    stage = render_bg_layer(
+        scene, eff_t, dur, canvas_size, bg_image=bg_image, project_dir=project_dir,
+        include_animated=True, cam_dx_norm=cam_dx_norm,
+    )
+
+    from modules.foreground_rig import draw_back_container, draw_foreground_occlusion, draw_visual_callout
+
+    stage = draw_back_container(stage, scene, (sx, sy), s_scale)
+    # 2.5D Auto-Grounding: snap standing actor cleanly onto floor_y of stage profile
+    stage_prof = WORLD_STAGE_PROFILES.get(theme)
+    if (
+        stage_prof
+        and not has_fg_lock
+        and shot_type not in ("over_the_shoulder", "bird_eye_down", "high_angle", "wide")
+        and anim not in ("freefall", "fly_sky", "float_panic", "none")
+        and abs(end_y - start_y) < 0.04
+    ):
+        tgt_sy = max(0.56, stage_prof["floor_y"] - 0.16 * s_scale)
+        sy = sy * 0.35 + tgt_sy * 0.65
+
+    actor_mode = str(scene.get("actor_mode") or "auto").lower()
+    if actor_mode == "auto" and theme in ("inside_brain", "bloodstream", "stomach_interior", "lungs_airway", "cellular_micro") and str(scene.get("stickman_anim") or "") == "none":
+        actor_mode = "hidden"
+    show_actor = bool(anim and anim != "none" and actor_mode != "hidden")
+
+    face_x, face_y, _ = _compute_face_anchor(anim, eff_t, (sx, sy), s_scale, canvas_size[0], canvas_size[1])
+    if show_actor:
+        stage = _draw_bg_crowd_npcs(stage, scene, draw_stickman_fn, eff_t, shot_type, theme, actor_x=sx)
+        hand_prop = scene.get("hand_prop") or "auto"
+        sc_txt = f"{scene.get('title', '')} {scene.get('action_description', '')} {scene.get('narration', '')}"
+        eff_char = dict(character_cfg) if isinstance(character_cfg, dict) else {}
+        if isinstance(scene.get("character_override"), dict):
+            eff_char.update(scene["character_override"])
+        if scene.get("body_state"):
+            eff_char["body_state"] = scene["body_state"]
+        if scene.get("eye_state"):
+            eff_char["eye_state"] = scene["eye_state"]
+        if scene.get("phone_glow") is not None:
+            eff_char["phone_glow"] = scene["phone_glow"]
+        if scene.get("rig_attachments"):
+            eff_char["rig_attachments"] = scene["rig_attachments"]
+        if scene.get("story_fx"):
+            eff_char["story_fx"] = scene["story_fx"]
+        eff_char["lighting_mood"] = scene.get("lighting_mood") or "auto"
+        eff_char["world_theme"] = theme
+        eff_char["facing"] = "silhouette" if actor_mode == "xray_silhouette" else facing
+        try:
+            stage = draw_stickman_fn(stage, anim, eff_t, sx, sy, s_scale, character=eff_char, hand_prop=hand_prop, scene_text=sc_txt)
+        except TypeError:
+            try:
+                stage = draw_stickman_fn(stage, anim, eff_t, sx, sy, s_scale, character=eff_char)
+            except TypeError:
+                stage = draw_stickman_fn(stage, anim, eff_t, sx, sy, s_scale)
+
+    rem_out = dur - t
+    dive_p_out = _ease_in_out_quint(1.0 - max(0.0, rem_out) / 0.36) if (rem_out < 0.36 and tr_out in ("dive_head", "dive_chest", "dive_stomach", "dive_skin_micro")) else 0.0
+    stage = _apply_25d_rim_and_fg(
+        stage, theme, canvas_size[0], canvas_size[1],
+        sx * canvas_size[0], sy * canvas_size[1], face_x, face_y,
+        s_scale, actor_mode, dive_p_out, tr_out,
+        is_horiz_anim=(anim in ("lie_flat_floor", "faint_flat", "crawl_ground")),
+    )
+    stage = _draw_scene_props_layer(stage, scene, "fg", eff_t, cam_dx_norm=cam_dx_norm)
+    stage = draw_foreground_occlusion(stage, scene, eff_t, (sx, sy), s_scale)
+    stage = draw_visual_callout(stage, scene, eff_t, (sx, sy), s_scale)
+
+    return _apply_shot_camera(
+        stage, shot_type, cam_motion, t, dur, (sx, sy), (face_x, face_y),
+        out_size=out_size, camera_fx=cam_fx, transition_in=tr_in, transition_out=tr_out,
+        s_scale=s_scale, actor_visible=show_actor,
+    )
+
+
+def render_theme_thumbnail(theme: str, out_path: Union[str, Path]) -> str:
+    """Render a crisp 360x640 JPEG thumbnail for /api/backgrounds/preview/{theme}."""
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    scene = {
+        "world_theme": theme if theme in WORLD_THEMES else "dramatic_void",
+        "world_physics": "normal",
+        "stickman_x": 0.5,
+        "stickman_y": 0.67,
+    }
+    stage = render_bg_layer(scene, t=0.7, dur=3.0, canvas_size=(540, 960), bg_image=None)
+    thumb = stage.convert("RGB").resize((360, 640), Image.Resampling.LANCZOS)
+    thumb.save(out, format="JPEG", quality=88)
+    return str(out)

@@ -1,0 +1,2358 @@
+"""
+script_gen.py (v5.0 — Layered 8-Node 2D Cartoon Director)
+Directs complete 2D Cartoon Shorts episodes with separated Character + Clean Background +
+Cinematography + Relative SFX Cues:
+  - 12 world_themes, 6 world_physics, 5 shot_types, 14 stickman_anims, 10 SFX
+  - Strictly character-free bg_description & bg_prompt
+  - Defaults to 0s vector_2d background mode
+  - Fast-fails invalid Gemini API keys (HTTP 400/401/403) directly to Pollinations Free
+"""
+
+import json
+import os
+import re
+import socket
+import time
+from typing import Optional
+
+import requests
+from dotenv import load_dotenv
+from requests.adapters import HTTPAdapter
+import urllib3.util.connection as urllib3_cn
+
+from modules.image_gen import generate_bg_prompt
+from modules.vector_assets import VECTOR_ASSET_CATALOG, infer_animated_assets
+
+load_dotenv()
+
+GEMINI_FALLBACK_MODELS = [
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-flash-lite-latest",
+    "gemini-3.8-flash",
+]
+
+WORLD_THEMES = (
+    "bedroom_night",
+    "living_room",
+    "kitchen_fridge",
+    "dining_room",
+    "city_street",
+    "sky_clouds",
+    "outer_space",
+    "work_office",
+    "science_lab",
+    "hospital_room",
+    "school_classroom",
+    "bathroom_mirror",
+    "nature_park",
+    "dramatic_void",
+    "supermarket_pizza",
+    "desert_heat",
+    "underground_bunker",
+    "cyberpunk_alley",
+    "underwater_ocean",
+    "volcano_lava",
+    "arctic_snow",
+    "ancient_ruins",
+    "gym_fitness",
+    "subway_train",
+    "rooftop_skyline",
+    "bathroom_bathtub",
+    "swimming_pool",
+    "flooded_room",
+    "elevator_cabin",
+    "human_body_inside",
+    "inside_brain",
+    "bloodstream",
+    "stomach_interior",
+    "lungs_airway",
+    "cellular_micro",
+    "forest_jungle",
+    "bank_vault",
+    "courtroom_trial",
+    "airplane_cabin",
+    "server_datacenter",
+    "haunted_mansion",
+    "pitch_black_void",
+)
+
+WORLD_PHYSICS = (
+    "normal",
+    "zero_gravity",
+    "heavy_crash",
+    "time_freeze",
+    "chaos_storm",
+    "spotlight_twist",
+)
+
+SHOT_TYPES = (
+    "closeup",
+    "extreme_closeup",
+    "medium",
+    "wide",
+    "low_angle",
+    "high_angle",
+    "tracking",
+    "dutch_zoom",
+    "rule_thirds_left",
+    "rule_thirds_right",
+    "worm_eye_up",
+    "bird_eye_down",
+    "over_the_shoulder",
+    "silhouette_backlit",
+)
+
+from modules.stickman_rig import ANIM_PRESETS
+
+STICKMAN_ANIMS = tuple(k for k in ANIM_PRESETS.keys() if k != "none")
+
+CAMERA_MOTIONS = (
+    "zoom_in",
+    "zoom_in_fast",
+    "zoom_out",
+    "zoom_out_fast",
+    "zoom_pulse",
+    "pan_left",
+    "pan_right",
+    "shake",
+    "face_snap_zoom",
+    "double_punch",
+    "freeze_punch",
+    "handheld_cinematic",
+)
+
+CAMERA_MOTION_LABELS = {
+    "zoom_in": "Zoom Vô Mượt (Slow Push-In)",
+    "zoom_in_fast": "Crash Zoom Vô (Giật Nhanh)",
+    "zoom_out": "Zoom Ra Mở Rộng (Pull-Back)",
+    "zoom_out_fast": "Whip Zoom Ra (Giật Lộ Twist)",
+    "zoom_pulse": "Zoom Nhịp Đập (Pulse In/Out)",
+    "pan_left": "Lia Trái + Zoom (Pan Left)",
+    "pan_right": "Lia Phải + Zoom (Pan Right)",
+    "shake": "Rung Chấn + Zoom (Impact Shake)",
+    "face_snap_zoom": "Giật Cận Mặt 2 Nhịp (Face Snap)",
+    "double_punch": "Zoom Bậc Thang 3 Nhịp (Beat Punch)",
+    "freeze_punch": "Đóng Băng + Cận Mặt (Freeze Punch)",
+    "handheld_cinematic": "Cầm Tay Điện Ảnh (Handheld)",
+}
+
+
+_PROP_HINT_RULES = [
+    (("brain", "neuron", "não", "trí nhớ", "thần kinh"), "ico__twemoji__brain", "mid", 0.50, 0.36, 1.35, "pulse"),
+    (("heart", "pulse", "bpm", "tim", "nhịp tim"), "ico__twemoji__anatomical-heart", "mid", 0.72, 0.38, 1.20, "pulse"),
+    (("virus", "bacteria", "germ", "vi khuẩn", "vi rút"), "ico__twemoji__microbe", "fg", 0.25, 0.32, 1.15, "float"),
+    (("pill", "medicine", "drug", "thuốc", "viên thuốc"), "ico__twemoji__pill", "mid", 0.76, 0.42, 1.10, "float"),
+    (("fire", "burn", "flame", "cháy", "lửa"), "ico__twemoji__fire", "fg", 0.18, 0.72, 1.10, "pulse"),
+    (("clock", "time", "hour", "minute", "đồng hồ", "thời gian"), "ico__twemoji__alarm-clock", "bg", 0.78, 0.26, 1.15, "shake"),
+    (("lightning", "electric", "volt", "sét", "điện"), "ico__twemoji__high-voltage", "mid", 0.24, 0.28, 1.15, "pulse"),
+    (("pizza", "burger", "food", "eat", "đồ ăn", "ăn"), "ico__twemoji__pizza", "mid", 0.74, 0.56, 1.10, "float"),
+    (("rocket", "space", "orbit", "tên lửa", "vũ trụ"), "ico__twemoji__rocket", "bg", 0.74, 0.24, 1.25, "orbit"),
+]
+
+
+def _infer_dynamic_scene_props(scene: dict) -> list[dict]:
+    """Synthesize contextual floating/depth props only when physically coherent (never in organs/barren closeups)."""
+    if isinstance(scene.get("scene_props"), list) and len(scene["scene_props"]) > 0:
+        return scene["scene_props"]
+    theme = str(scene.get("world_theme") or "").lower()
+    if theme in ("human_body_inside", "inside_brain", "bloodstream", "stomach_interior", "lungs_airway", "cellular_micro"):
+        return []
+    if str(scene.get("shot_type") or "") in ("extreme_closeup", "closeup", "over_the_shoulder", "silhouette_backlit"):
+        return []
+    from modules.foreground_rig import has_kw
+    txt = f"{scene.get('narration', '')} {scene.get('bg_description', '')} {scene.get('title', '')}".lower()
+    out: list[dict] = []
+    for kws, query, layer, x, y, sc, motion in _PROP_HINT_RULES:
+        if has_kw(txt, kws):
+            out.append({"query": query, "layer": layer, "x": x, "y": y, "scale": sc, "motion": motion})
+            if len(out) >= 1:
+                break
+    return out
+
+
+_ANATOMY_WORLD_TRIGGERS = (
+    ("inside_brain", "dive_head", ("brain", "neuron", "mind", "memory", "hallucinat", "dream", "dopamine", "bộ não", "nơ-ron", "não bộ", "ký ức", "ảo giác", "suy nghĩ")),
+    ("bloodstream", "dive_chest", ("blood", "vein", "artery", "heart", "pulse", "circulation", "mạch máu", "dòng máu", "hồng cầu", "tim đập", "trái tim")),
+    ("lungs_airway", "dive_chest", ("lung", "oxygen", "airway", "alveoli", "breathe", "phổi", "phế quản", "hít thở", "oxy")),
+    ("stomach_interior", "dive_stomach", ("stomach", "digest", "gastric", "acid", "gut", "intestine", "dạ dày", "tiêu hóa", "bao tử", "axit")),
+    ("cellular_micro", "dive_skin_micro", ("bacteria", "virus", "microscop", "cell", "pore", "germ", "dna", "vi khuẩn", "tế bào", "vi mô", "lỗ chân lông")),
+)
+
+
+_ACTION_CHOREOGRAPHY_RULES = (
+    # Specific multi-word poses & choreography BEFORE generic single-word triggers
+    ("hero_landing", ("superhero landing", "hero landing", "3-point landing", "tiếp đất siêu anh hùng", "đáp đất ngầu")),
+    ("backflip_spin", ("backflip", "somersault", "flip spin", "lộn nhào", "nhào lộn", "lộn vòng trên không")),
+    ("fall_tumble", ("tumble fall", "spinning fall", "rơi lộn vòng", "rơi xoay tròn", "lộn cổ xuống", "ngã lộn nhào")),
+    ("trip_fall", ("trip and fall", "slip and fall", "faceplant", "trượt chân", "vấp ngã", "té đập mặt")),
+    ("freefall", ("freefall", "free fall", "plummet", "hurtling down", "terminal velocity", "rơi tự do", "rơi từ trên cao", "lao xuống vực", "đang rơi")),
+    ("walk_stagger", ("stagger", "stumble", "lảo đảo", "loạng choạng", "chao đảo", "bước đi lảo đảo")),
+    ("walk_sneak", ("tiptoe", "sneak", "sneaking", "creep", "stealth", "rón rén", "lén lút", "lom khom", "bước khẽ")),
+    ("walk_casual", ("walk", "walking", "stroll", "stride", "footstep", "step forward", "đi bộ", "dạo bước", "bước đi", "tản bộ")),
+    ("run_fast", ("sprint", "running", "dash", "chase", "chasing", "flee", "chạy nước rút", "chạy thục mạng", "chạy trốn", "đang chạy", "phi như bay")),
+    ("pose_arms_crossed", ("arms crossed", "cross arms", "cool pose", "khoanh tay", "tạo dáng ngầu", "tư thế tự tin")),
+    ("pose_victory_v", ("victory pose", "peace sign", "strike a pose", "tạo dáng chữ v", "giơ tay chữ v", "pose ăn mừng", "chữ v")),
+    ("jump_leap", ("leap", "jump over", "vault", "high jump", "nhảy vọt", "nhảy qua", "bật nhảy cao", "nhảy lên")),
+    ("celebrate_jump", ("celebrate", "victory jump", "ăn mừng", "nhảy cẫng", "sung sướng")),
+    ("shock_jump", ("startle", "shock jump", "fright", "giật mình", "giật nảy", "hốt hoảng nhảy dựng")),
+    ("climb_ladder", ("climb", "climbing", "scale the wall", "leo trèo", "leo lên", "bám vách", "leo cầu thang")),
+    ("crawl_ground", ("crawl", "crawling", "bò trườn", "bò sát đất", "bò lết", "lết trên sàn", "lết trên nền", "đang bò")),
+    ("slump_desk", ("slump", "face down on desk", "gục mặt xuống bàn", "gục lên bàn", "gục đầu trên bàn")),
+    ("lie_flat_floor", ("lie motionless", "lying on the floor", "nằm bất động", "nằm dưới sàn", "nằm gục dưới sàn", "nằm bệt", "hơi thở cuối")),
+    ("kneel_plead", ("kneel", "on knees", "plead", "begging", "quỳ gối", "quỳ sụp", "quỳ xuống", "van xin", "khuỵu xuống van")),
+    ("sit_think", ("sit down", "sitting", "think", "ponder", "chin rest", "ngồi xuống", "đang ngồi", "ngồi suy tư", "ngồi chống cằm", "suy nghĩ")),
+    ("dodge_lean", ("dodge", "matrix", "lean back", "evade", "né đòn", "ngả người né", "né tránh")),
+    ("kick_attack", ("kick", "high kick", "karate", "martial", "tung cú đá", "đá vung chân", "đá bay")),
+    ("punch_combo", ("punch", "boxing", "fight", "combo", "tung cú đấm", "đấm liên hoàn", "ra đòn đấm")),
+    ("fly_sky", ("fly up", "soar", "levitate", "superman fly", "bay vút", "bay lên trời", "đang bay")),
+    ("float_panic", ("zero gravity", "weightless", "floating panic", "lơ lửng", "không trọng lực")),
+    ("swim_tread", ("swim", "drowning", "treading water", "đang bơi", "đạp nước", "vùng vẫy dưới nước")),
+    ("faint_flat", ("faint", "pass out", "collapse flat", "ngất xỉu", "xỉu ngang", "bất tỉnh", "ngã quỵ")),
+    ("exhausted_collapse", ("exhausted", "collapsed", "fatigue", "kiệt sức", "kiệt quệ", "gục ngã", "mệt lả", "thều thào", "thiếu sức sống", "yếu ớt", "tắt dần")),
+    ("dizzy_stars", ("dizzy", "spinning head", "vertigo", "choáng váng", "chóng mặt", "quay cuồng")),
+    ("mind_blown", ("mind blown", "headache", "explode", "nổ não", "ôm đầu", "đau đầu dữ dội")),
+    ("facepalm", ("facepalm", "hopeless", "bất lực", "vỗ trán")),
+    ("cry_fountain", ("cry", "sobbing", "tears", "khóc lóc", "nước mắt", "òa khóc")),
+    ("laugh_belly", ("laugh", "hilarious", "belly laugh", "cười ngặt nghẽo", "cười lăn")),
+    ("rage_stomp", ("furious", "rage", "angry stomp", "tức giận", "dậm chân", "nổi điên")),
+    ("shiver_freeze", ("shiver", "freezing", "cold", "run rẩy", "rét run", "lạnh cóng")),
+    ("shield_duck", ("duck", "cover head", "shield", "che đầu", "cúi né", "né vật rơi")),
+    ("present_explain", ("explain", "point board", "present", "thuyết trình", "giảng giải", "chỉ tay giải thích")),
+    ("idea_point", ("aha", "eureka", "twist", "phát hiện ra", "bóng đèn lóe sáng")),
+    ("scroll_phone", ("scroll phone", "check phone", "smartphone", "lướt điện thoại", "cầm điện thoại")),
+    ("typing_furious", ("typing", "keyboard", "laptop", "gõ máy tính", "làm việc máy tính")),
+    ("drink_coffee", ("coffee", "sipping", "uống cà phê", "nhâm nhi")),
+    ("lift_heavy", ("lift weight", "dumbbell", "heavy", "nâng tạ", "gồng tạ")),
+    ("sleep_snore", ("sleep", "sleeping", "snore", "ngủ gật", "đang ngủ")),
+    ("make_it_rain", ("cash", "money rain", "rich", "tung tiền", "rải tiền")),
+    ("panic_wave", ("panic", "wave hands", "help me", "vẫy tay hoảng loạn", "kêu cứu")),
+)
+
+_LOCOMOTION_H_ANIMS = {"walk_casual", "walk_stagger", "walk_sneak", "run_fast", "crawl_ground", "swim_tread"}
+_LOCOMOTION_UP_ANIMS = {"fly_sky", "climb_ladder"}
+_LOCOMOTION_DOWN_ANIMS = {"freefall", "fall_tumble", "hero_landing"}
+
+
+def resolve_action_from_description(
+    desc_text: str,
+    current_anim: Optional[str] = None,
+    index: int = 0,
+) -> dict:
+    """
+    Parse Vietnamese or English natural action/pose descriptions into concrete
+    stickman_anim, start->end coordinates (0.15-0.85), and facing angle.
+    """
+    from modules.foreground_rig import has_kw
+
+    txt = str(desc_text or "").strip()
+    low = txt.lower()
+    matched_anim = current_anim if (current_anim in STICKMAN_ANIMS or current_anim == "none") else None
+
+    for anim_key, kws in _ACTION_CHOREOGRAPHY_RULES:
+        if has_kw(low, kws):
+            matched_anim = anim_key
+            break
+
+    if not matched_anim:
+        matched_anim = "idle_breathe"
+
+    out: dict = {"stickman_anim": matched_anim}
+
+    # Facing direction hints
+    if has_kw(low, ("từ sau lưng", "quay lưng", "from behind", "over the shoulder", "ots")):
+        out["facing"] = "back_ots"
+    elif has_kw(low, ("trái sang phải", "từ trái qua phải", "left to right", "heading right", "sang phải")):
+        out["facing"] = "side_right"
+    elif has_kw(low, ("phải sang trái", "từ phải qua trái", "right to left", "heading left", "sang trái")):
+        out["facing"] = "side_left"
+    elif has_kw(low, ("bóng đen", "silhouette", "ngược sáng")):
+        out["facing"] = "silhouette"
+
+    # Explicit A -> B travel path synthesis
+    if has_kw(low, ("trái sang phải", "từ trái qua phải", "left to right")):
+        out["stickman_x"] = 0.22
+        out["stickman_end_x"] = 0.78
+    elif has_kw(low, ("phải sang trái", "từ phải qua trái", "right to left")):
+        out["stickman_x"] = 0.78
+        out["stickman_end_x"] = 0.22
+    elif matched_anim in _LOCOMOTION_H_ANIMS:
+        out["stickman_x"] = 0.24 if index % 2 == 0 else 0.76
+        out["stickman_end_x"] = 0.76 if index % 2 == 0 else 0.24
+        out.setdefault("facing", "side_right" if index % 2 == 0 else "side_left")
+
+    if matched_anim in _LOCOMOTION_DOWN_ANIMS or has_kw(low, ("từ trên rơi xuống", "rơi xuống", "lao xuống", "dropping down", "falling down")):
+        out["stickman_y"] = 0.26
+        out["stickman_end_y"] = 0.74
+        out.setdefault("stickman_x", 0.48 if index % 2 == 0 else 0.52)
+        out.setdefault("stickman_end_x", 0.52 if index % 2 == 0 else 0.48)
+    elif matched_anim in _LOCOMOTION_UP_ANIMS or has_kw(low, ("bay lên", "leo lên", "rising up", "ascending")):
+        out["stickman_y"] = 0.74
+        out["stickman_end_y"] = 0.32
+    elif matched_anim in ("jump_leap", "backflip_spin") and "stickman_x" not in out:
+        out["stickman_x"] = 0.32 if index % 2 == 0 else 0.68
+        out["stickman_end_x"] = 0.68 if index % 2 == 0 else 0.32
+        out["stickman_y"] = 0.67
+        out["stickman_end_y"] = 0.67
+    elif matched_anim in ("sit_think", "slump_desk", "kneel_plead", "crawl_ground", "lie_flat_floor"):
+        out["stickman_y"] = 0.69
+        out["stickman_end_y"] = 0.69
+
+    return out
+
+
+def parse_director_cues_from_script(scene: dict, index: int = 0) -> dict:
+    """
+    Single-Source-of-Truth compiler: extract explicit location, camera angle, lighting mood,
+    actor visibility, transition dive, and physical choreography cues directly from a shot's script.
+    Explicit cues mark _locked_* flags so downstream heuristics never overwrite user/script intent.
+    """
+    from modules.foreground_rig import has_kw
+
+    narr = str(scene.get("narration") or "")
+    act_desc = str(scene.get("action_description") or "")
+    dir_cue = str(scene.get("director_cue") or "")
+    title = str(scene.get("title") or "")
+    txt = f"{title} {dir_cue} {act_desc} {narr}".strip()
+    low = txt.lower()
+
+    # 1. Explicit actor hide / silhouette / facing
+    if has_kw(low, ("ẩn nhân vật", "hide character", "no character", "trống rỗng không có người")):
+        scene["actor_mode"] = "hidden"
+        scene["stickman_anim"] = "none"
+        scene["_locked_actor"] = True
+    elif has_kw(low, ("ngược sáng", "bóng đen", "backlit", "silhouette")):
+        scene["facing"] = "silhouette"
+        scene["shot_type"] = "silhouette_backlit"
+        scene["_locked_shot"] = True
+        scene["_locked_mood"] = True
+        scene["lighting_mood"] = "backlit_nightmare"
+
+    # 2. Explicit world_theme cues (indoor rooms vs organs)
+    if has_kw(low, ("zoom xuyên đầu", "vào não", "bộ não", "tế bào thần kinh", "nơ-ron", "dopamine", "inside brain")):
+        scene["world_theme"] = "inside_brain"
+        scene["_locked_theme"] = True
+        scene.setdefault("actor_mode", "hidden")
+        if scene.get("actor_mode") in ("auto", "hidden"):
+            scene["actor_mode"] = "hidden"
+            scene["stickman_anim"] = "none"
+            scene["_locked_actor"] = True
+    elif has_kw(low, ("zoom xuyên ngực", "vào mạch máu", "mạch máu", "hệ tuần hoàn", "nhịp tim")):
+        scene["world_theme"] = "bloodstream"
+        scene["_locked_theme"] = True
+        if scene.get("actor_mode", "auto") in ("auto", "hidden"):
+            scene["actor_mode"] = "hidden"
+            scene["stickman_anim"] = "none"
+            scene["_locked_actor"] = True
+    elif has_kw(low, ("zoom xuyên bụng", "vào dạ dày", "dạ dày", "tiêu hóa", "axit dâng")):
+        scene["world_theme"] = "stomach_interior"
+        scene["_locked_theme"] = True
+        if scene.get("actor_mode", "auto") in ("auto", "hidden"):
+            scene["actor_mode"] = "hidden"
+            scene["stickman_anim"] = "none"
+            scene["_locked_actor"] = True
+    elif has_kw(low, ("phòng khách", "living room")):
+        scene["world_theme"] = "living_room"
+        scene["_locked_theme"] = True
+    elif has_kw(low, ("phòng ngủ", "bedroom")):
+        scene["world_theme"] = "bedroom_night"
+        scene["_locked_theme"] = True
+    elif has_kw(low, ("bàn làm việc", "văn phòng", "office", "desk")):
+        scene["world_theme"] = "work_office"
+        scene["_locked_theme"] = True
+    elif has_kw(low, ("sa mạc", "nứt nẻ", "desert", "cái nắng gắt")):
+        scene["world_theme"] = "desert_heat"
+        scene["_locked_theme"] = True
+
+    # 3. Explicit camera angle cues (never override with round-robin)
+    if not scene.get("_locked_shot"):
+        if has_kw(low, ("lệch phải 1/3", "rule of thirds right")):
+            scene["shot_type"] = "rule_thirds_right"
+            scene["_locked_shot"] = True
+        elif has_kw(low, ("lệch trái 1/3", "rule of thirds left")):
+            scene["shot_type"] = "rule_thirds_left"
+            scene["_locked_shot"] = True
+        elif has_kw(low, ("qua vai", "ots", "over the shoulder")):
+            scene["shot_type"] = "over_the_shoulder"
+            scene["_locked_shot"] = True
+        elif has_kw(low, ("siêu cận", "extreme closeup", "zoom sát mắt")):
+            scene["shot_type"] = "extreme_closeup"
+            scene["_locked_shot"] = True
+        elif has_kw(low, ("sát đất ngước lên", "worm eye", "góc thấp ngước lên")):
+            scene["shot_type"] = "worm_eye_up"
+            scene["_locked_shot"] = True
+        elif has_kw(low, ("từ trên cao nhìn xuống", "trên cao nhìn xuống", "bird eye", "quay vòng")):
+            scene["shot_type"] = "bird_eye_down"
+            scene["_locked_shot"] = True
+        elif has_kw(low, ("cận mặt", "closeup")):
+            scene["shot_type"] = "closeup"
+            scene["_locked_shot"] = True
+        elif has_kw(low, ("toàn cảnh", "wide shot")):
+            scene["shot_type"] = "wide"
+            scene["_locked_shot"] = True
+
+    # 4. Explicit lighting mood & facial / glow cues
+    if not scene.get("_locked_mood"):
+        if has_kw(low, ("nắng ban mai", "chiếu qua cửa sổ", "morning sunlight", "ban mai")):
+            scene["lighting_mood"] = "morning_sun"
+            scene["_locked_mood"] = True
+        elif has_kw(low, ("3 giờ sáng", "3am", "tối mờ", "âm u", "tĩnh mịch", "màn đêm", "không ngủ", "ảo giác", "ám ảnh", "tuyệt vọng", "lạnh ngắt")):
+            scene["lighting_mood"] = "3am_dark"
+            scene["_locked_mood"] = True
+
+    if has_kw(low, ("đỏ ngầu", "bloodshot")):
+        scene["eye_state"] = "bloodshot"
+    elif has_kw(low, ("thâm quầng", "trũng sâu", "thiếu sức sống", "tuyệt vọng", "mất ngủ", "vô vọng", "thẫn thờ", "exhausted eyes")):
+        scene["eye_state"] = "eye_bags"
+    elif has_kw(low, ("nhắm nghiền", "bất động", "gục mặt", "hơi thở cuối", "tắt dần")):
+        scene["eye_state"] = "closed_tight"
+
+    if scene.get("world_theme") in ("inside_brain", "bloodstream", "stomach_interior", "lungs_airway", "cellular_micro") or scene.get("shot_type") in ("over_the_shoulder", "silhouette_backlit", "bird_eye_down", "closeup", "extreme_closeup"):
+        scene["visual_callout"] = "none"
+
+    if has_kw(low, ("màn hình điện thoại", "ánh sáng xanh")):
+        scene["phone_glow"] = True
+
+    # 5. Explicit dive transitions + camera motion cues
+    if has_kw(low, ("zoom xuyên đầu", "xuyên đầu vào não")):
+        scene["transition_in"] = "dive_head" if scene.get("world_theme") == "inside_brain" else scene.get("transition_in")
+        if scene.get("world_theme") != "inside_brain":
+            scene["transition_out"] = "dive_head"
+    elif has_kw(low, ("zoom xuyên ngực", "xuyên ngực vào mạch máu")):
+        scene["transition_in"] = "dive_chest" if scene.get("world_theme") == "bloodstream" else scene.get("transition_in")
+        if scene.get("world_theme") != "bloodstream":
+            scene["transition_out"] = "dive_chest"
+    elif has_kw(low, ("zoom xuyên bụng", "xuyên bụng vào dạ dày")):
+        scene["transition_in"] = "dive_stomach" if scene.get("world_theme") == "stomach_interior" else scene.get("transition_in")
+        if scene.get("world_theme") != "stomach_interior":
+            scene["transition_out"] = "dive_stomach"
+    elif has_kw(low, ("lùi ra ngoài cơ thể", "lùi ra ngoài")):
+        scene["transition_in"] = "pull_out_body"
+        scene["camera_motion"] = "zoom_out_fast"
+
+    if has_kw(low, ("quay vòng chóng mặt", "quay vòng")):
+        scene["camera_motion"] = "handheld_cinematic"
+    elif has_kw(low, ("zoom chậm", "slow zoom")):
+        scene["camera_motion"] = "zoom_in"
+    elif has_kw(low, ("rung nhẹ", "nhịp thở nặng nề", "nhịp thở yếu", "hơi thở cuối")):
+        scene["camera_motion"] = "shake"
+
+    # 6. Action / Pose matching (when actor is visible)
+    if not scene.get("_locked_actor") and scene.get("stickman_anim") != "none":
+        choreo = resolve_action_from_description(txt, current_anim=scene.get("stickman_anim"), index=index)
+        if choreo.get("stickman_anim") and choreo["stickman_anim"] != "idle_breathe":
+            scene["stickman_anim"] = choreo["stickman_anim"]
+        elif not scene.get("stickman_anim"):
+            scene["stickman_anim"] = "idle_breathe"
+        for k in ("stickman_x", "stickman_y", "stickman_end_x", "stickman_end_y"):
+            if k in choreo:
+                scene[k] = choreo[k]
+        if "facing" in choreo and scene.get("facing") not in ("silhouette", "back_ots"):
+            scene["facing"] = choreo["facing"]
+        if has_kw(low, ("lùi dần", "giật mình hoảng hốt né")):
+            scene["stickman_anim"] = "dodge_lean" if "né" in low else "shock_jump"
+            scene["stickman_x"] = 0.66
+            scene["stickman_end_x"] = 0.34
+            scene["facing"] = "side_left"
+        if scene.get("shot_type") == "over_the_shoulder" and scene.get("stickman_anim") == "kneel_plead" and not has_kw(low, ("van xin", "begging", "plead", "quỳ gối")):
+            scene["stickman_anim"] = "exhausted_collapse"
+        if scene.get("shot_type") in ("closeup", "extreme_closeup") and scene.get("stickman_anim") in ("idle_breathe", "present_explain") and has_kw(low, ("trũng sâu", "tuyệt vọng", "thều thào", "hơi thở cuối", "tắt dần", "nhắm nghiền", "nứt nẻ")):
+            scene["stickman_anim"] = "lie_flat_floor" if has_kw(low, ("hơi thở cuối", "bất động", "tắt dần")) else "exhausted_collapse"
+        if scene.get("stickman_anim") == "typing_furious" and not has_kw(low, ("typing", "keyboard", "laptop", "computer", "work", "code", "gõ", "máy tính", "bàn phím", "làm việc")):
+            scene["stickman_anim"] = "walk_stagger" if has_kw(low, ("awake", "sleepless", "insomnia", "exhausted", "mất ngủ", "không ngủ", "mệt mỏi")) else "idle_breathe"
+
+    return scene
+
+
+def auto_direct_cameras(scenes: list[dict]) -> list[dict]:
+    """Assign diverse non-repeating camera angles, anatomical dive transitions (head/chest/stomach), and dynamic scene props."""
+    from modules.foreground_rig import has_kw
+    shot_rot = [
+        "wide", "over_the_shoulder", "extreme_closeup", "rule_thirds_left",
+        "worm_eye_up", "tracking", "rule_thirds_right", "bird_eye_down",
+        "closeup", "silhouette_backlit",
+    ]
+    mot_rot = ["face_snap_zoom", "pan_right", "double_punch", "zoom_in_fast", "handheld_cinematic", "pan_left", "freeze_punch", "zoom_out_fast"]
+    fx_rot = ["impact_flash", "auto", "radial_burst", "vignette_focus", "rgb_glitch", "cinema_bars"]
+    tr_rot = ["cut_clean", "zoom_through", "whip_pan_left", "flash_cut", "whip_pan_right", "glitch_cut", "iris_wipe"]
+    n = len(scenes)
+    prev_is_anatomy = False
+
+    for i, sc in enumerate(scenes):
+        parse_director_cues_from_script(sc, index=i)
+        narr = str(sc.get("narration") or "")
+        bg_desc = str(sc.get("bg_description") or "")
+        full_txt = f"{narr} {bg_desc}"
+        anim = str(sc.get("stickman_anim") or "")
+        if i > 0 and anim and anim != "none" and anim == scenes[i - 1].get("stickman_anim"):
+            _ANIM_ALTS = {
+                "shock_jump": ("shiver_freeze", "dodge_lean", "panic_wave", "shield_duck", "mind_blown"),
+                "panic_wave": ("shock_jump", "dodge_lean", "shiver_freeze", "shield_duck"),
+                "shiver_freeze": ("exhausted_collapse", "kneel_plead", "shield_duck", "shock_jump"),
+                "run_fast": ("jump_leap", "walk_sneak", "crawl_ground", "dodge_lean"),
+                "walk_casual": ("walk_sneak", "walk_stagger", "present_explain", "sit_think"),
+                "sit_think": ("slump_desk", "facepalm", "kneel_plead", "idle_breathe"),
+                "exhausted_collapse": ("kneel_plead", "lie_flat_floor", "walk_stagger", "slump_desk"),
+            }
+            alts = _ANIM_ALTS.get(anim, ("dodge_lean", "shiver_freeze", "shield_duck", "panic_wave", "kneel_plead", "walk_stagger"))
+            sc["stickman_anim"] = alts[i % len(alts)]
+
+        if not sc.get("_locked_shot"):
+            cand_shot = shot_rot[i % len(shot_rot)] if i > 0 else "dutch_zoom"
+            if i > 0 and cand_shot == scenes[i - 1].get("shot_type"):
+                cand_shot = shot_rot[(i + 1) % len(shot_rot)]
+            sc["shot_type"] = cand_shot
+        if not sc.get("camera_motion") or sc.get("camera_motion") == "auto" or (i > 0 and sc.get("camera_motion") == scenes[i - 1].get("camera_motion")):
+            cand_mot = mot_rot[i % len(mot_rot)] if i > 0 else "face_snap_zoom"
+            if i > 0 and cand_mot == scenes[i - 1].get("camera_motion"):
+                cand_mot = mot_rot[(i + 1) % len(mot_rot)]
+            sc["camera_motion"] = cand_mot
+        sc["camera_fx"] = "cinema_bars" if i == n - 1 else ("vignette_focus" if (sc.get("shot_type") == "bird_eye_down" or sc.get("lighting_mood") in ("3am_dark", "backlit_nightmare")) else fx_rot[i % len(fx_rot)])
+        sc["transition_in"] = "cut_clean" if i == 0 else (sc.get("transition_in") or tr_rot[i % len(tr_rot)])
+        sc["transition_out"] = sc.get("transition_out") or "cut_clean"
+
+        # Wire Dive-In / Pull-Out transitions between real world & anatomical themes cleanly
+        matched_organ, matched_dive = None, None
+        cur_th = str(sc.get("world_theme") or "")
+        theme_dive_map = {
+            "inside_brain": "dive_head",
+            "bloodstream": "dive_chest",
+            "lungs_airway": "dive_chest",
+            "stomach_interior": "dive_stomach",
+            "cellular_micro": "dive_skin_micro",
+        }
+        if cur_th in theme_dive_map:
+            matched_organ, matched_dive = cur_th, theme_dive_map[cur_th]
+        elif not sc.get("_locked_theme") and sc.get("shot_type") not in ("over_the_shoulder", "silhouette_backlit"):
+            for org_theme, dive_tr, kws in _ANATOMY_WORLD_TRIGGERS:
+                if has_kw(full_txt, kws):
+                    matched_organ, matched_dive = org_theme, dive_tr
+                    break
+
+        if matched_organ:
+            sc["world_theme"] = matched_organ
+            sc["actor_mode"] = "hidden" if str(sc.get("actor_mode") or "auto") == "auto" else sc.get("actor_mode")
+            sc["transition_in"] = matched_dive
+            if not sc.get("_locked_shot"):
+                sc["camera_motion"] = "zoom_out" if i % 2 else "handheld_cinematic"
+            if i > 0 and not prev_is_anatomy:
+                scenes[i - 1]["transition_out"] = matched_dive
+                if (
+                    scenes[i - 1].get("actor_mode", "auto") == "auto"
+                    and not scenes[i - 1].get("_locked_actor")
+                    and not scenes[i - 1].get("eye_state")
+                ):
+                    scenes[i - 1]["actor_mode"] = "xray_silhouette"
+            prev_is_anatomy = True
+        else:
+            if prev_is_anatomy and i > 0:
+                scenes[i - 1]["transition_out"] = "pull_out_body"
+                sc["transition_in"] = "pull_out_body"
+                sc["camera_motion"] = "zoom_out_fast"
+            prev_is_anatomy = False
+
+        # Respect anatomical transition cues explicitly declared on a preceding shot
+        if sc.get("transition_out") in ("dive_head", "dive_chest", "dive_stomach", "dive_skin_micro") and i + 1 < n:
+            if not scenes[i + 1].get("transition_in") or scenes[i + 1].get("transition_in") == "cut_clean":
+                scenes[i + 1]["transition_in"] = sc["transition_out"]
+
+        # Dynamic contextual props matched to prompt (suppress clutter on backlit silhouettes)
+        sc["scene_props"] = [] if sc.get("shot_type") == "silhouette_backlit" else _infer_dynamic_scene_props(sc)
+
+        # In-scene A->B movement when action or narration describes locomotion
+        act_desc = str(sc.get("action_description") or sc.get("visual_action") or "")
+        loco_anims = ("run_fast", "walk_casual", "walk_stagger", "walk_sneak", "jump_leap", "backflip_spin", "fly_sky", "swim_tread", "crawl_ground", "climb_ladder", "fall_tumble")
+        if anim in loco_anims or has_kw(f"{act_desc} {narr}", ("walk", "footstep", "step out", "soar", "fly", "running", "sprint", "chase", "cross", "leap", "sneak", "crawl", "climb", "stagger", "đi bộ", "bước", "lảo đảo", "chạy", "bay", "lao", "nhảy", "rón rén", "leo", "bò")):
+            if not sc.get("_locked_shot"):
+                sc["shot_type"] = "tracking"
+            if sc.get("stickman_end_x") is None or abs(float(sc.get("stickman_end_x", 0.5)) - float(sc.get("stickman_x", 0.5))) < 0.02:
+                if i % 2 == 0:
+                    sc["stickman_x"] = 0.24
+                    sc["stickman_end_x"] = 0.76
+                else:
+                    sc["stickman_x"] = 0.76
+                    sc["stickman_end_x"] = 0.24
+            if sc.get("facing") not in ("silhouette", "back_ots"):
+                sx0, sx1 = float(sc.get("stickman_x", 0.5)), float(sc.get("stickman_end_x", 0.5))
+                if sx1 > sx0 + 0.04:
+                    sc["facing"] = "side_right"
+                elif sx1 < sx0 - 0.04:
+                    sc["facing"] = "side_left"
+            if anim in ("fly_sky", "climb_ladder") or has_kw(f"{act_desc} {narr}", ("soar", "fly", "altitude", "bay", "leo lên")):
+                sc["stickman_y"] = 0.70
+                sc["stickman_end_y"] = 0.34
+            elif anim in ("freefall", "fall_tumble"):
+                sc["stickman_y"] = 0.26
+                sc["stickman_end_y"] = 0.76
+            else:
+                sc["stickman_end_y"] = sc.get("stickman_y", 0.67)
+        elif sc["shot_type"] == "rule_thirds_left":
+            sc["stickman_x"] = 0.33
+            sc["stickman_end_x"] = 0.33
+        elif sc["shot_type"] == "rule_thirds_right":
+            sc["stickman_x"] = 0.67
+            sc["stickman_end_x"] = 0.67
+        elif has_kw(narr, ("face", "eye", "sneeze", "gasp", "scream", "tongue", "cận mặt", "hắt xì")) and not matched_organ and not sc.get("_locked_shot"):
+            sc["shot_type"] = "extreme_closeup"
+    return scenes
+
+
+_SHOT_DESC_VI = {
+    "wide": "Toàn cảnh rộng mở bối cảnh",
+    "medium": "Trung cảnh ngang thắt lưng",
+    "closeup": "Cận mặt & vai biểu cảm",
+    "extreme_closeup": "Siêu cận đôi mắt phóng lớn",
+    "over_the_shoulder": "Qua vai từ sau lưng (OTS) nhìn tới trước",
+    "rule_thirds_left": "Nhân vật lệch trái 1/3 nhìn sang phải",
+    "rule_thirds_right": "Nhân vật lệch phải 1/3 nhìn sang trái",
+    "low_angle": "Góc thấp ngước lên",
+    "worm_eye_up": "Sát đất ngước thẳng lên khổng lồ",
+    "high_angle": "Góc cao nhìn xuống",
+    "bird_eye_down": "Từ tít trên cao nhìn xuống nhỏ bé",
+    "tracking": "Camera bám theo nhân vật di chuyển A->B",
+    "dutch_zoom": "Góc nghiêng kịch tính tốc độ",
+    "silhouette_backlit": "Ngược sáng bóng đen mắt phát sáng",
+}
+
+_SHOT_DESC_EN = {
+    "wide": "Wide establishing shot of the whole environment",
+    "medium": "Medium waist-up storytelling shot",
+    "closeup": "Close-up on head and shoulders reaction",
+    "extreme_closeup": "Extreme macro close-up locked onto eyes",
+    "over_the_shoulder": "Over-the-shoulder (OTS back view) looking ahead",
+    "rule_thirds_left": "Character on left 1/3 looking right into scene",
+    "rule_thirds_right": "Character on right 1/3 looking left into scene",
+    "low_angle": "Low-angle heroic tilt upward",
+    "worm_eye_up": "Worm's-eye ground-level angle towering up",
+    "high_angle": "High-angle downward view",
+    "bird_eye_down": "Bird's-eye overhead shot looking down",
+    "tracking": "Tracking camera following A->B movement",
+    "dutch_zoom": "Dramatic Dutch-tilt impact zoom",
+    "silhouette_backlit": "Backlit dark silhouette with glowing white eyes",
+}
+
+_CAM_DESC_VI = {
+    "zoom_in": "zoom mượt vào",
+    "zoom_in_fast": "crash zoom phóng nhanh",
+    "zoom_out": "zoom kéo lùi mở rộng",
+    "zoom_out_fast": "whip zoom lùi gấp",
+    "face_snap_zoom": "giật cận mặt 2 nhịp",
+    "double_punch": "nhấn zoom 2 nhịp liên tiếp",
+    "freeze_punch": "đứng hình nhấn điểm cao trào",
+    "pan_left": "lia máy sang trái",
+    "pan_right": "lia máy sang phải",
+    "shake": "rung chấn va chạm mạnh",
+    "zoom_pulse": "nhịp thở dồn dập",
+    "handheld_cinematic": "máy cầm tay điện ảnh",
+}
+
+_CAM_DESC_EN = {
+    "zoom_in": "smooth push-in zoom",
+    "zoom_in_fast": "fast crash zoom in",
+    "zoom_out": "smooth pull-out reveal",
+    "zoom_out_fast": "fast whip zoom out",
+    "face_snap_zoom": "2-beat snap zoom onto face",
+    "double_punch": "double stepped punch-in",
+    "freeze_punch": "freeze-frame impact punch",
+    "pan_left": "cinematic pan left",
+    "pan_right": "cinematic pan right",
+    "shake": "heavy impact camera shake",
+    "zoom_pulse": "rhythmic pulse zoom",
+    "handheld_cinematic": "handheld cinematic drift",
+}
+
+
+def detect_topic_language(text: str, fallback: str = "English") -> str:
+    """Detect whether the user's Topic input is Vietnamese or English."""
+    t = str(text or "").strip().lower()
+    if not t:
+        return fallback
+    if re.search(r"[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]", t):
+        return "Vietnamese"
+    if re.search(r"\b(neu|chuyen gi|tai sao|nhu the nao|khong|se xay ra|neu chung ta)\b", t):
+        return "Vietnamese"
+    return "English"
+
+
+_SHOT_STORY_VI = {
+    "wide": "Mở khung hình bằng góc toàn cảnh rộng lớn, thu trọn không gian xung quanh khiến nhân vật trông nhỏ bé giữa bối cảnh",
+    "medium": "Giữ khung hình trung cảnh cân đối ngang thắt lưng, bắt trọn biểu cảm và động tác của nhân vật",
+    "closeup": "Đẩy máy sát vào góc cận mặt và bờ vai, ghi rõ từng nét hoảng hốt trên gương mặt nhân vật",
+    "extreme_closeup": "Đột ngột cắt vào góc siêu cận đôi mắt phóng lớn, đôi mắt mở to đầy kịch tính chiếm trọn khung hình",
+    "over_the_shoulder": "Đặt máy ở góc qua vai từ sau lưng (OTS) nhân vật ở tiền cảnh, hướng tầm nhìn thẳng về phía mối nguy trước mặt",
+    "rule_thirds_left": "Đặt nhân vật đứng lệch trái 1/3 khung hình và quay mặt nhìn sang phải, mở rộng khoảng trống kể chuyện bên phải",
+    "rule_thirds_right": "Đặt nhân vật đứng lệch phải 1/3 khung hình và quay mặt nhìn sang trái, nhường không gian cho bối cảnh bên trái",
+    "low_angle": "Hạ thấp góc máy ngước từ dưới lên, tạo cảm giác áp lực và uy thế sừng sững",
+    "worm_eye_up": "Đặt máy sát đất ngước thẳng lên, biến nhân vật và kiến trúc phía sau trở nên khổng lồ áp đảo",
+    "high_angle": "Đưa góc máy lên cao nhìn xuống, nhấn mạnh sự chênh vênh và bất lực của nhân vật",
+    "bird_eye_down": "Chuyển sang góc nhìn từ tít trên cao nhìn xuống (Bird's Eye), nhân vật thu nhỏ lọt thỏm giữa không gian rộng",
+    "tracking": "Camera bám theo chuyển động tốc độ cao của nhân vật xuyên suốt khung hình",
+    "dutch_zoom": "Nghiêng khung hình ở góc nghiêng kịch tính đầy chao đảo và hỗn loạn",
+    "silhouette_backlit": "Chuyển sang góc ngược sáng bóng đen đầy bí ẩn, chỉ còn đôi mắt trắng phát sáng rực giữa bóng tối",
+}
+
+_SHOT_STORY_EN = {
+    "wide": "Open on a sweeping wide establishing shot that captures the entire environment with the character dwarfed inside the frame",
+    "medium": "Frame a balanced waist-up medium shot capturing the character's posture and immediate reaction",
+    "closeup": "Push into a tight close-up on head and shoulders, highlighting every flicker of shock on the character's face",
+    "extreme_closeup": "Snap into an intense extreme close-up locked onto the eyes, filling the screen with raw emotion",
+    "over_the_shoulder": "Position the camera in an over-the-shoulder (OTS back view) behind the character, looking deep into what lies ahead",
+    "rule_thirds_left": "Compose the character on the left 1/3 looking right, leaving two-thirds of the frame open for the unfolding scene",
+    "rule_thirds_right": "Compose the character on the right 1/3 looking left, opening the left side of the frame to reveal the environment",
+    "low_angle": "Drop to a dramatic low-angle tilt looking upward to amplify height and tension",
+    "worm_eye_up": "Place the lens at ground level in a worm's-eye angle towering up, making the figure feel monumental",
+    "high_angle": "Elevate to a high-angle downward view that emphasizes vulnerability and scale",
+    "bird_eye_down": "Soar to a bird's-eye overhead shot looking down, shrinking the character against the vast floor below",
+    "tracking": "Lock onto a dynamic tracking camera following the character's rapid motion across the scene",
+    "dutch_zoom": "Tilt into a disorienting Dutch-angle zoom to heighten chaos and impact",
+    "silhouette_backlit": "Cut to a haunting backlit dark silhouette where only two glowing white eyes pierce the darkness",
+}
+
+_CAM_STORY_VI = {
+    "zoom_in": "máy quay từ từ zoom mượt vào tâm điểm câu chuyện",
+    "zoom_in_fast": "ống kính crash zoom phóng nhanh dồn dập vào nhân vật",
+    "zoom_out": "máy quay kéo lùi mở rộng dần để lộ toàn bộ bối cảnh",
+    "zoom_out_fast": "máy giật whip zoom lùi gấp đầy bất ngờ",
+    "face_snap_zoom": "sau đó giật cận mặt 2 nhịp cực gắt thẳng vào biểu cảm",
+    "double_punch": "kèm nhịp nhấn zoom 2 nhịp liên tiếp theo từng tiết tấu",
+    "freeze_punch": "khung hình đứng hình nhấn điểm cao trào rồi bung ra",
+    "pan_left": "đồng thời lia máy sang trái theo mạch diễn biến",
+    "pan_right": "đồng thời lia máy sang phải quét ngang không gian",
+    "shake": "khung hình rung chấn va chạm mạnh theo từng cú sốc",
+    "zoom_pulse": "ống kính phập phồng theo nhịp thở dồn dập căng thẳng",
+    "handheld_cinematic": "chuyển động máy cầm tay điện ảnh hơi rung nhẹ đầy chân thực",
+}
+
+_CAM_STORY_EN = {
+    "zoom_in": "while the lens performs a smooth push-in zoom toward the focal action",
+    "zoom_in_fast": "as a fast crash zoom slams forward onto the subject",
+    "zoom_out": "before pulling back in a smooth pull-out reveal of the surroundings",
+    "zoom_out_fast": "with a sudden whip zoom out that shocks the viewer",
+    "face_snap_zoom": "followed by a sharp 2-beat snap zoom straight onto the face",
+    "double_punch": "punctuated by a double stepped punch-in synced to the beat",
+    "freeze_punch": "freezing briefly on a freeze-frame impact punch at the climax",
+    "pan_left": "sweeping smoothly with a cinematic pan left across the scene",
+    "pan_right": "gliding across with a cinematic pan right",
+    "shake": "rocked by heavy impact camera shake on every beat",
+    "zoom_pulse": "breathing with a tense rhythmic pulse zoom",
+    "handheld_cinematic": "drifting with raw handheld cinematic energy",
+}
+
+
+def build_camera_motion_plan_text(scenes: list[dict], language: str = "English", topic: str = "") -> str:
+    """Format a vivid, storytelling shot-by-shot Camera & Motion arc in the language of `topic`."""
+    eff_lang = detect_topic_language(topic, language) if topic and topic.strip() else language
+    is_vi = "viet" in str(eff_lang or "").lower() or str(eff_lang or "").lower() == "vi"
+    s_map = _SHOT_STORY_VI if is_vi else _SHOT_STORY_EN
+    c_map = _CAM_STORY_VI if is_vi else _CAM_STORY_EN
+    lines: list[str] = []
+    for i, sc in enumerate(scenes):
+        tag = f"[S{i + 1:02d}]"
+        st = str(sc.get("shot_type") or "medium").lower()
+        cm = str(sc.get("camera_motion") or "zoom_in").lower()
+        sx0 = float(sc.get("stickman_x", 0.5))
+        ex = sc.get("stickman_end_x")
+        sy0 = float(sc.get("stickman_y", 0.67))
+        ey = sc.get("stickman_end_y")
+        move_note = ""
+        if sc.get("stickman_anim") == "none":
+            move_note = "; lúc này ẩn nhân vật để tập trung toàn bộ ánh nhìn vào cận cảnh bên trong" if is_vi else "; hide the character here to focus purely on the internal/macro visual"
+        elif ex is not None and abs(float(ex) - sx0) > 0.12:
+            dir_s = ("trái qua phải" if float(ex) > sx0 else "phải qua trái") if is_vi else ("left-to-right" if float(ex) > sx0 else "right-to-left")
+            move_note = f", trong khi nhân vật lao vút từ {dir_s} ngang qua khung hình" if is_vi else f", while the character streaks {dir_s} across the frame"
+        elif ey is not None and abs(float(ey) - sy0) > 0.12:
+            dir_y = ("trên lao xuống" if float(ey) > sy0 else "dưới bay vút lên") if is_vi else ("plunging top-to-bottom" if float(ey) > sy0 else "launching upward")
+            move_note = f", còn nhân vật di chuyển từ {dir_y}" if is_vi else f", with the character {dir_y}"
+        lines.append(f"{tag} {s_map.get(st, st)}; {c_map.get(cm, cm)}{move_note}.")
+    return "\n\n".join(lines)
+
+
+def apply_camera_plan_to_scenes(plan_text: str, scenes: list[dict]) -> list[dict]:
+    """Parse natural-language [S01]..[S10] Camera & Motion descriptions (VI or EN) onto scene dicts."""
+    if not plan_text or not scenes:
+        return scenes
+    blocks: dict[int, str] = {}
+    for m in re.finditer(r"\[S(\d+)\]\s*([\s\S]*?)(?=\n+\s*\[S\d+\]|$)", str(plan_text), flags=re.IGNORECASE):
+        idx = int(m.group(1)) - 1
+        if idx >= 0:
+            blocks[idx] = m.group(2).strip().lower()
+    if not blocks:
+        raw_lines = [ln.strip().lower() for ln in str(plan_text).splitlines() if ln.strip()]
+        for i, ln in enumerate(raw_lines[:len(scenes)]):
+            blocks[i] = ln
+
+    for idx, sc in enumerate(scenes):
+        b = blocks.get(idx)
+        if not b:
+            continue
+        sc["director_cue"] = b
+        # 1. Parse shot_type
+        if any(k in b for k in ("siêu cận", "extreme close", "macro eye", "đôi mắt")):
+            sc["shot_type"] = "extreme_closeup"
+        elif any(k in b for k in ("qua vai", "sau lưng", "over-the-shoulder", "over the shoulder", "ots")):
+            sc["shot_type"] = "over_the_shoulder"
+        elif any(k in b for k in ("ngược sáng", "bóng đen", "silhouette", "backlit")):
+            sc["shot_type"] = "silhouette_backlit"
+        elif any(k in b for k in ("lệch trái", "bên trái 1/3", "left 1/3", "rule_thirds_left", "thirds left")):
+            sc["shot_type"] = "rule_thirds_left"
+            sc["stickman_x"] = 0.24
+            sc["stickman_end_x"] = 0.24
+        elif any(k in b for k in ("lệch phải", "bên phải 1/3", "right 1/3", "rule_thirds_right", "thirds right")):
+            sc["shot_type"] = "rule_thirds_right"
+            sc["stickman_x"] = 0.76
+            sc["stickman_end_x"] = 0.76
+        elif any(k in b for k in ("sát đất", "worm", "dưới đất ngước")):
+            sc["shot_type"] = "worm_eye_up"
+        elif any(k in b for k in ("góc thấp", "ngước lên", "low angle", "low-angle")):
+            sc["shot_type"] = "low_angle"
+        elif any(k in b for k in ("tít trên cao", "bird", "overhead", "top-down", "từ trên cao nhìn")):
+            sc["shot_type"] = "bird_eye_down"
+        elif any(k in b for k in ("góc cao", "nhìn xuống", "high angle", "high-angle")):
+            sc["shot_type"] = "high_angle"
+        elif any(k in b for k in ("bám theo", "bám ngang", "tracking", "di chuyển a->b", "follows")):
+            sc["shot_type"] = "tracking"
+        elif any(k in b for k in ("nghiêng kịch tính", "dutch")):
+            sc["shot_type"] = "dutch_zoom"
+        elif any(k in b for k in ("cận mặt", "close-up", "closeup")):
+            sc["shot_type"] = "closeup"
+        elif any(k in b for k in ("toàn cảnh", "wide", "mở rộng bối cảnh", "establishing")):
+            sc["shot_type"] = "wide"
+        elif any(k in b for k in ("trung cảnh", "medium", "waist-up")):
+            sc["shot_type"] = "medium"
+
+        # 2. Parse camera_motion
+        if any(k in b for k in ("giật cận mặt", "snap zoom", "face_snap")):
+            sc["camera_motion"] = "face_snap_zoom"
+        elif any(k in b for k in ("crash zoom", "phóng nhanh", "zoom_in_fast")):
+            sc["camera_motion"] = "zoom_in_fast"
+        elif any(k in b for k in ("whip zoom", "lùi gấp", "zoom_out_fast")):
+            sc["camera_motion"] = "zoom_out_fast"
+        elif any(k in b for k in ("kéo lùi", "pull-out", "zoom out", "mở rộng")):
+            sc["camera_motion"] = "zoom_out"
+        elif any(k in b for k in ("2 nhịp", "double punch", "stepped")):
+            sc["camera_motion"] = "double_punch"
+        elif any(k in b for k in ("đứng hình", "freeze")):
+            sc["camera_motion"] = "freeze_punch"
+        elif any(k in b for k in ("rung chấn", "shake", "rung mạnh")):
+            sc["camera_motion"] = "shake"
+        elif any(k in b for k in ("lia máy sang trái", "lia trái", "pan left")):
+            sc["camera_motion"] = "pan_left"
+        elif any(k in b for k in ("lia máy sang phải", "lia phải", "pan right")):
+            sc["camera_motion"] = "pan_right"
+        elif any(k in b for k in ("cầm tay", "handheld")):
+            sc["camera_motion"] = "handheld_cinematic"
+        elif any(k in b for k in ("zoom mượt", "push-in", "zoom in")):
+            sc["camera_motion"] = "zoom_in"
+
+        # 3. Parse character movement paths, visibility & anatomical dive cues
+        if any(k in b for k in ("ẩn nhân vật", "không chèn người", "no character")):
+            sc["actor_mode"] = "hidden"
+        elif any(k in b for k in ("x-quang", "xquang", "xray", "x-ray")):
+            sc["actor_mode"] = "xray_silhouette"
+        if any(k in b for k in ("zoom xuyên đầu", "vào não", "dive_head", "dive into head", "into the brain")):
+            sc["world_theme"] = "inside_brain"
+            sc["transition_in"] = "dive_head"
+            sc["actor_mode"] = "hidden"
+            if idx > 0:
+                scenes[idx - 1]["transition_out"] = "dive_head"
+        elif any(k in b for k in ("zoom xuyên ngực", "vào tim", "vào mạch máu", "dive_chest", "into the chest", "bloodstream")):
+            sc["world_theme"] = "bloodstream"
+            sc["transition_in"] = "dive_chest"
+            sc["actor_mode"] = "hidden"
+            if idx > 0:
+                scenes[idx - 1]["transition_out"] = "dive_chest"
+        elif any(k in b for k in ("zoom xuyên bụng", "vào dạ dày", "dive_stomach", "into the stomach")):
+            sc["world_theme"] = "stomach_interior"
+            sc["transition_in"] = "dive_stomach"
+            sc["actor_mode"] = "hidden"
+            if idx > 0:
+                scenes[idx - 1]["transition_out"] = "dive_stomach"
+        elif any(k in b for k in ("zoom xuyên da", "vi mô", "dive_skin_micro", "microscopic")):
+            sc["world_theme"] = "cellular_micro"
+            sc["transition_in"] = "dive_skin_micro"
+            sc["actor_mode"] = "hidden"
+            if idx > 0:
+                scenes[idx - 1]["transition_out"] = "dive_skin_micro"
+        elif any(k in b for k in ("lùi ra ngoài cơ thể", "pull_out_body", "pull out of the body")):
+            sc["transition_in"] = "pull_out_body"
+            if idx > 0:
+                scenes[idx - 1]["transition_out"] = "pull_out_body"
+
+        if any(k in b for k in ("trái qua phải", "trái sang phải", "left-to-right", "left to right")):
+            sc["shot_type"] = "tracking"
+            sc["stickman_x"] = 0.20
+            sc["stickman_end_x"] = 0.80
+        elif any(k in b for k in ("phải qua trái", "phải sang trái", "right-to-left", "right to left")):
+            sc["shot_type"] = "tracking"
+            sc["stickman_x"] = 0.80
+            sc["stickman_end_x"] = 0.20
+        if any(k in b for k in ("trên lao xuống", "rơi từ trên", "top-to-bottom", "plunging")):
+            sc["stickman_y"] = 0.26
+            sc["stickman_end_y"] = 0.78
+        if any(k in b for k in ("dưới bay vút lên", "bay lên", "launching upward", "bottom-to-top")):
+            sc["stickman_y"] = 0.74
+            sc["stickman_end_y"] = 0.30
+        parse_director_cues_from_script(sc, index=idx)
+    return scenes
+
+
+def generate_camera_motion_plan(topic: str, num_scenes: int = 8, language: str = "English", scenes: Optional[list[dict]] = None, api_key: Optional[str] = None) -> str:
+    """Use AI (with instant storytelling fallback) to author a vivid narrative camera & movement plan in the language of `topic`."""
+    eff_lang = detect_topic_language(topic, language)
+    is_vi = eff_lang == "Vietnamese"
+    lang_label = "Tiếng Việt" if is_vi else "English"
+    narr_ctx = ""
+    if scenes:
+        narr_ctx = "\nExisting scene narrations:\n" + "\n".join(f"[S{i+1:02d}] {s.get('narration', '')}" for i, s in enumerate(scenes[:num_scenes]))
+
+    topic_blob = f"{topic}\n{narr_ctx}".lower()
+    is_body_topic = any(
+        kw in topic_blob
+        for kw in (
+            "brain", "heart", "blood", "stomach", "organ", "body", "muscle", "lung", "sleep", "starv", "dehydrat",
+            "fast food", "eat", "drink", "water", "sugar", "caffeine", "alcohol", "virus", "disease",
+            "não", "tim", "mạch máu", "dạ dày", "cơ thể", "nội tạng", "nhịn ăn", "uống nước", "mất nước",
+            "đồ ăn nhanh", "mỡ", "ngủ", "bệnh", "thuốc", "độc tố", "hô hấp", "tiêu hóa",
+        )
+    )
+    organ_cues_vi = (
+        "Nếu kịch bản có cảnh bên trong cơ thể, có thể dùng 'zoom xuyên đầu' / 'vào não', 'zoom xuyên ngực' / 'vào mạch máu', "
+        "'zoom xuyên bụng' / 'vào dạ dày', 'lùi ra ngoài cơ thể', và 'ẩn nhân vật' khi ở trong nội tạng."
+        if is_body_topic else
+        "KHÔNG tự ý chèn cảnh nội tạng/mạch máu/não bộ nếu đề tài không nói về sinh học cơ thể; thay vào đó hãy dùng chuyển cảnh không gian, đảo góc, cận đồ vật/màn hình, và tương phản tỷ lệ."
+    )
+    organ_cues_en = (
+        "When internal anatomy fits the script, you may use 'dive into head / brain', 'dive into chest / bloodstream', "
+        "'dive into stomach', 'pull out of the body', and 'no character' inside organs."
+        if is_body_topic else
+        "Do NOT force internal organ/bloodstream/brain dives unless the topic is biological; instead use location cuts, dramatic object close-ups, scale contrasts, and environmental reveals."
+    )
+
+    sys_p = (
+        f"You are an elite 2D vector animation director (in the style of Kurzgesagt, OverSimplified, and dynamic 2D Shorts). "
+        f"Write a vivid, punchy 2D CINEMATOGRAPHY & MOTION plan in {lang_label} "
+        f"from [S01] to [S{num_scenes:02d}] describing how the video flows visually using TRUE 2D LAYERED CAMERA & TRANSITIONS (NOT 3D orbital/drone cameras!). "
+        "Output ONLY valid JSON: {\"camera_plan\": \"[S01] ...\\n\\n[S02] ...\"}.\n"
+        "Rules:\n"
+        "1. Write 1-2 crisp, engaging sentences per shot tailored to 2D animation: specify layer framing, 2D zoom (push-in / pull-out / crash zoom / double punch), 2D horizontal parallax pan/tracking, screen shake, or whip-pan/flash transitions so every cut feels fast, professional, and captivating.\n"
+        "2. STRICTLY 2D-NATIVE ANGLES ONLY — NEVER write impossible 3D moves like 'camera orbits 360 degrees around the character' or '3D drone spiral'. Instead, vary consecutive shots using these exact 2D cues:\n"
+        + (
+            "'toàn cảnh' (wide 2D establishing), 'qua vai OTS' (nhân vật quay lưng tiền cảnh nhìn ra nền), 'siêu cận đôi mắt' (2D zoom sát mắt), 'cận mặt' (closeup), "
+            "'lệch trái 1/3' / 'lệch phải 1/3', 'sát đất ngước lên' (tiền cảnh lớn tạo cảm giác uy quyền), 'từ trên cao nhìn xuống' (bố cục thu nhỏ toàn cảnh 2D), "
+            "'bám theo ... trái qua phải / phải qua trái' (lia ngang parallax 2D), 'ngược sáng bóng đen' (silhouette), 'chuyển cảnh lia nhanh / chớp sáng'. "
+            + organ_cues_vi
+            if is_vi else
+            "'wide establishing', 'over-the-shoulder (OTS)', 'extreme close-up on eyes', 'close-up', 'left 1/3' / 'right 1/3', "
+            "'worm's-eye angle' (foreground scale), 'bird's-eye overhead' (2D high-horizon framing), 'tracking left-to-right / right-to-left' (2D parallax pan), 'backlit silhouette', 'whip-pan / flash cut'. "
+            + organ_cues_en
+        )
+    )
+    usr_p = f"USER TOPIC (write camera plan in {lang_label}): \"{topic}\"\nTOTAL SHOTS: {num_scenes}{narr_ctx}\nReturn JSON with \"camera_plan\"."
+    try:
+        raw, _ = _call_llm(sys_p, usr_p, api_key=api_key, temperature=0.62, max_tokens=2800)
+        plan = str(_extract_json(raw).get("camera_plan") or "").strip()
+        if "[S01]" in plan or "[s01]" in plan:
+            found_nums = [int(m.group(1)) for m in re.finditer(r"\[S(\d+)\]", plan, flags=re.IGNORECASE)]
+            if len(found_nums) < num_scenes:
+                extra_dummy = [
+                    {
+                        "shot_type": ("wide", "tracking", "over_the_shoulder", "extreme_closeup", "rule_thirds_left", "worm_eye_up", "bird_eye_down", "silhouette_backlit")[k % 8],
+                        "camera_motion": ("zoom_in", "pan_right", "face_snap_zoom", "shake", "zoom_out", "double_punch")[k % 6],
+                    }
+                    for k in range(num_scenes)
+                ]
+                fallback_all = build_camera_motion_plan_text(extra_dummy, language=eff_lang, topic=topic)
+                fallback_blocks = {
+                    int(m.group(1)): m.group(0).strip()
+                    for m in re.finditer(r"\[S(\d+)\]\s*[\s\S]*?(?=\n+\s*\[S\d+\]|$)", fallback_all, flags=re.IGNORECASE)
+                }
+                existing_set = set(found_nums)
+                missing_lines = [fallback_blocks[k] for k in range(1, num_scenes + 1) if k not in existing_set and k in fallback_blocks]
+                if missing_lines:
+                    plan = plan + "\n\n" + "\n\n".join(missing_lines)
+            return plan
+    except Exception:
+        pass
+    if scenes:
+        auto_direct_cameras(scenes)
+        return build_camera_motion_plan_text(scenes, language=eff_lang, topic=topic)
+    dummy = [{"shot_type": ("wide", "tracking", "over_the_shoulder", "extreme_closeup", "rule_thirds_left", "worm_eye_up", "bird_eye_down", "silhouette_backlit")[i % 8], "camera_motion": ("zoom_in", "pan_right", "face_snap_zoom", "shake", "zoom_out", "double_punch")[i % 6]} for i in range(num_scenes)]
+    return build_camera_motion_plan_text(dummy, language=eff_lang, topic=topic)
+
+SFX_CHOICES = (
+    "whoosh",
+    "whoosh_heavy",
+    "riser_tension",
+    "braam_drop",
+    "record_scratch",
+    "flash_snap",
+    "pop",
+    "boing_spring",
+    "boom",
+    "ding",
+    "success_chime",
+    "glitch",
+    "stomach_growl",
+    "cartoon_slip",
+    "clock_tick",
+    "ice_freeze",
+    "heartbeat",
+    "gasp_shock",
+    "cash_ching",
+    "coin_drop",
+    "keyboard_type",
+    "phone_ping",
+    "creepy_whisper",
+    "door_creak",
+    "suspense_sting",
+    "sonar_ping",
+    "gavel_bang",
+    "camera_shutter",
+    "error_buzzer",
+    "printer_paper",
+    "sword_slash",
+    "laser_pew",
+    "shield_clang",
+    "car_horn",
+    "crowd_gasp",
+    "sad_trombone",
+    "applause_cheer",
+    "school_bell",
+    "cough_throat",
+    "dino_roar",
+    "stomp_quake",
+    "portal_warp",
+    "wings_flap",
+    "none",
+)
+
+STYLE_PRESETS = {
+    "cartoon2d": {
+        "label": "2D Vector Layered Engine (0s Render, Mặc định)",
+        "char_desc": "2D cel-shaded white stickman in a bright red hoodie and black sneakers",
+        "env_suffix": "2D cel-shaded cartoon world rendered with real-time physics",
+    },
+    "kurzgesagt": {
+        "label": "Kurzgesagt Vector World",
+        "char_desc": "2D flat vector white stickman in a bright red hoodie, two black eyes",
+        "env_suffix": "Kurzgesagt flat vector illustration, vibrant colors, vertical 9:16",
+    },
+    "graphic_novel": {
+        "label": "Cinematic Graphic Novel",
+        "char_desc": "stylized white stickman in a bright red hoodie, bold ink outlines",
+        "env_suffix": "Spider-Verse comic illustration, bold outlines, vertical 9:16",
+    },
+    "3d_clay": {
+        "label": "3D Matte Clay Stickman",
+        "char_desc": "3D white cartoon stickman in a bright red hoodie and black sneakers, two black oval eyes",
+        "env_suffix": "3D Pixar clay animation style, no realistic humans, vertical 9:16",
+    },
+}
+
+DEFAULT_CHARACTER = STYLE_PRESETS["cartoon2d"]["char_desc"]
+
+STORYBOARD_SYSTEM_PROMPT = """You are an elite viral YouTube Shorts animation director (in the style of OverSimplified, Kurzgesagt, and Stickman What-If).
+You ALWAYS respond with valid JSON only (no markdown fences, no extra text).
+Directing rules for deep context comprehension, maximum viewer retention, and visual accuracy:
+1. READ THE USER'S TOPIC CAREFULLY & LITERALLY: Never distort or narrow the setting! For example, if the topic says "soaking in water / staying in water / underwater / ngâm mình trong nước / dưới đáy hồ" WITHOUT mentioning a bathtub, set the story in natural open water, a deep lake, pool, or underwater ('underwater_ocean' or 'swimming_pool' with fg_container='none' and water_level='chest' or 'full_submerged') — NEVER invent a 'bathtub' unless the user explicitly wrote 'bathtub / bồn tắm'!
+2. Scene 1 MUST open with an irresistible hook faithful to the topic's genre and setting (e.g., a 'What if...' premise for hypotheticals, a shocking paradox/myth-buster for psychology or finance, an eerie cold-open for mystery/horror, an urgent crisis beat for survival, or a relatable punchline setup for comedy) — NEVER force 'What if...' when the topic is a story, fact, mystery, or comedy skit.
+3.PREMISE CONTINUITY vs VISUAL CALLOUTS: When consecutive sentences explain internal biology, physics, or side effects (e.g. wrinkled skin, bacteria in pores, dropping body temperature, DNA, heart rate, kinetic energy, fragile bones, gravity), KEEP world_theme in the character's actual physical location (e.g. 'arctic_snow' or 'sky_clouds') and set visual_callout (e.g. 'skin_wrinkle', 'bacteria_pores', 'temp_drop_cold', 'dna_evolution', 'heart_bpm_spike') to illustrate the concept! NEVER teleport to 'science_lab' or 'outer_space' just because a sentence mentions physics, kinetic energy, gravity, bones, or 'Earth' — only use 'science_lab' if physically in a lab, and 'outer_space' if physically in space! Change world_theme ONLY when the character genuinely relocates (e.g. waking up in 'bedroom_night' or rushed to 'hospital_room').
+4. DYNAMIC CAMERA CHOREOGRAPHY: NEVER repeat the same shot_type OR camera_motion in consecutive scenes!
+5. CRITICAL LAYER SEPARATION: bg_description MUST describe ONLY the concrete empty 2D environment (4-6 objects, lighting, mood) with ZERO characters/people/stickmen.
+6. FAST-PACED SHORTS STORYTELLING (5-8s PER SHOT): Each scene narration MUST be 12 to 18 words (1-2 crisp spoken sentences) packed with concrete sensory/scientific details.
+7. Narrative arc: Match the pacing to the topic genre (Hypothetical Escalation -> Twist; Mystery -> Clues -> Reveal; Trap -> Consequence -> Smart Flip; Survival Crisis -> Wrong Move -> Clutch Save; Comedy Setup -> Escalating Chaos -> Punchline) — keep every video fresh instead of repeating one formula.
+8. OPEN-VOCABULARY CHARACTER RIGS & SCENE ASSETS:
+   - For character transformations/wearables/items, output "rig_attachments": {"back_wings"|"back_pack"|"hip_tail"|"head_top"|"face_front"|"hand_dynamic": "<1-word English noun>"}.
+   - For ANY scene creature, vehicle, landmark, or object (e.g. "t-rex", "pterodactyl", "samurai", "pyramid", "submarine", "telescope", "penguin", "spaceship", "treasure"), output "animated_assets": [{"keyword": "<1-2 word concrete English noun>", "motion": "float_bob|drift_ltr|drift_rtl|sway|rain_fall|rise_loop|pulse_glow", "layer": "behind|front"}] — our engine automatically resolves 200,000+ open-vocabulary SVGs on-demand so you are NEVER limited to a fixed list! Keep empty [] if none needed."""
+
+
+class _IPv4Adapter(HTTPAdapter):
+    def send(self, request, *args, **kwargs):
+        orig_gai = urllib3_cn.allowed_gai_family
+        try:
+            urllib3_cn.allowed_gai_family = lambda: socket.AF_INET
+            return super().send(request, *args, **kwargs)
+        finally:
+            urllib3_cn.allowed_gai_family = orig_gai
+
+
+def make_ipv4_session() -> requests.Session:
+    session = requests.Session()
+    adapter = _IPv4Adapter()
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
+
+
+def _call_llm(
+    system_prompt: str,
+    user_prompt: str,
+    api_key: Optional[str] = None,
+    temperature: float = 0.55,
+    max_tokens: int = 8192,
+) -> tuple[str, str]:
+    key = (api_key or os.getenv("GEMINI_API_KEY", "")).strip()
+    session = make_ipv4_session()
+    errors = []
+
+    if key.startswith("gsk_"):
+        try:
+            resp = session.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {key}"},
+                json={
+                    "model": "llama-3.3-70b-versatile",
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    "temperature": temperature,
+                    "max_tokens": min(8192, int(max_tokens)),
+                },
+                timeout=(5, 25),
+            )
+            if resp.status_code == 200:
+                return resp.json()["choices"][0]["message"]["content"].strip(), "groq/llama-3.3-70b"
+            errors.append(f"Groq HTTP {resp.status_code}")
+        except Exception as e:
+            errors.append(f"Groq: {e}")
+
+    elif key:
+        for model in GEMINI_FALLBACK_MODELS:
+            try:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+                payload = {
+                    "systemInstruction": {"parts": [{"text": system_prompt}]},
+                    "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                    "generationConfig": {"temperature": temperature, "maxOutputTokens": int(max_tokens)},
+                }
+                resp = session.post(url, json=payload, timeout=(5, 22))
+                if resp.status_code == 200:
+                    candidates = resp.json().get("candidates", [])
+                    if candidates:
+                        parts = candidates[0].get("content", {}).get("parts", [])
+                        text = "".join(p.get("text", "") for p in parts if "text" in p).strip()
+                        if text:
+                            return text, model
+                if resp.status_code in (400, 401, 403):
+                    errors.append(f"{model}: HTTP {resp.status_code} (fast-fail)")
+                    break
+                errors.append(f"{model}: HTTP {resp.status_code}")
+            except Exception as e:
+                errors.append(f"{model}: {type(e).__name__}")
+                continue
+
+    try:
+        resp = session.post(
+            "https://text.pollinations.ai/openai",
+            json={
+                "model": "openai",
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "temperature": temperature,
+            },
+            timeout=(5, 35),
+        )
+        if resp.status_code == 200:
+            text = resp.json()["choices"][0]["message"]["content"].strip()
+            if text:
+                return text, "pollinations-free"
+        errors.append(f"Pollinations HTTP {resp.status_code}")
+    except Exception as e:
+        errors.append(f"Pollinations: {e}")
+
+    raise RuntimeError("Không thể kết nối AI miễn phí:\n" + "\n".join(errors[-3:]))
+
+
+def _extract_json(raw: str) -> dict:
+    cleaned = raw.strip()
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE).strip()
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        cleaned = cleaned[start : end + 1]
+    return json.loads(cleaned)
+
+
+def detect_episode_premise(topic: str, scenes: Optional[list[dict]] = None) -> str:
+    """Detect overarching physical premise strictly from the user's topic (whole-word matching)."""
+    from modules.foreground_rig import has_kw
+
+    t_low = (topic or "").lower()
+    if has_kw(t_low, ("bathtub", "bồn tắm")):
+        return "bathtub_soak"
+    if has_kw(t_low, ("swimming pool", "pool", "hồ bơi", "bể bơi")):
+        return "pool_soak"
+    if has_kw(t_low, ("ngâm mình", "ngâm nước", "trong nước", "dưới nước", "đáy hồ", "đáy biển", "đáy sông", "mặt nước", "hồ nước", "underwater", "in water", "soak in water", "submerged", "bottom of the lake", "ocean floor")):
+        return "water_open"
+    if has_kw(t_low, ("không ngủ", "mất ngủ", "thức trắng", "giường", "no sleep", "stay awake", "without sleep", "in bed")):
+        return "bedroom_lock"
+    if has_kw(t_low, ("sa mạc", "desert")):
+        return "desert_lock"
+    if has_kw(t_low, ("thang máy", "elevator", "hầm trú ẩn", "bunker")):
+        return "confined_lock"
+    return "general"
+
+
+def _infer_best_theme(raw_theme: str, bg_desc: str, narration: str, title: str = "", topic: str = "", premise: str = "general") -> str:
+    """Keep valid LLM world_theme while using strict whole-word matching and honoring episode premise."""
+    from modules.foreground_rig import has_kw
+
+    valid_themes = set(WORLD_THEMES)
+    primary_text = f"{bg_desc} {title} {narration}".lower()
+    fallback_text = f"{primary_text} {topic}".lower()
+
+    if premise in ("water_open", "bathtub_soak", "pool_soak"):
+        if has_kw(primary_text, ("hospital", "ambulance", "emergency room", "icu", "paramedics", "bệnh viện", "cấp cứu")):
+            return "hospital_room"
+        if premise == "bathtub_soak":
+            return "bathroom_bathtub"
+        if premise == "pool_soak" or has_kw(primary_text, ("swimming pool", "pool", "hồ bơi", "bể bơi")):
+            return "swimming_pool"
+        if has_kw(primary_text, ("flooded room", "flooded house", "ngập nhà", "phòng ngập")):
+            return "flooded_room"
+        # Open water / lake / underwater default — NEVER force bathtub or flooded bedroom!
+        return "underwater_ocean"
+
+    keyword_rules = [
+        ("pitch_black_void", ("pitch black", "blackness", "extinguishes", "suffocating blackness", "total darkness", "tối đen", "tắt phụt")),
+        ("haunted_mansion", ("mansion", "haunted", "abandoned", "floorboards", "creaking", "vanity mirror", "antique", "spectral", "ghost", "whispers", "bricked over", "castle", "corridor", "attic", "rotting floorboards", "biệt thự", "nhà hoang", "ma ám", "ván sàn", "hành lang tối", "lâu đài")),
+        ("human_body_inside", ("bloodstream", "red blood", "artery", "veins", "inside your body", "digestive", "organs", "mạch máu", "bên trong cơ thể")),
+        ("forest_jungle", ("jungle", "rainforest", "wilderness", "vines", "swamp", "prehistoric", "dinosaur", "t-rex", "pterodactyl", "fern", "rock crevice", "rừng rậm", "hoang dã", "tiền sử", "khủng long", "dương xỉ", "hốc đá", "hốc cây")),
+        ("bank_vault", ("bank vault", "gold bullion", "federal reserve", "inflation", "money printer", "két sắt", "ngân hàng", "lạm phát")),
+        ("courtroom_trial", ("courtroom", "judge", "verdict", "lawsuit", "jury", "trial", "tòa án", "thẩm phán", "xét xử")),
+        ("airplane_cabin", ("airplane cabin", "passenger seat", "cabin pressure", "oxygen mask", "cockpit", "khoang máy bay", "trên máy bay")),
+        ("server_datacenter", ("data center", "server rack", "mainframe", "algorithm", "cybersecurity", "máy chủ", "trung tâm dữ liệu")),
+        ("bathroom_bathtub", ("bathtub", "bồn tắm")),
+        ("swimming_pool", ("swimming pool", "hồ bơi", "bể bơi")),
+        ("flooded_room", ("flooded room", "flooded house", "rising flood", "ngập lụt", "nhà ngập")),
+        ("elevator_cabin", ("elevator", "thang máy")),
+        ("kitchen_fridge", ("fridge", "refrigerator", "kitchen", "stove", "oven", "tủ lạnh", "nhà bếp")),
+        ("hospital_room", ("hospital", "clinic", "doctor", "nurse", "iv drip", "icu", "ambulance", "bệnh viện", "bác sĩ", "phòng cấp cứu")),
+        ("bathroom_mirror", ("bathroom", "mirror", "shower", "sink", "toilet", "toothbrush", "phòng tắm", "nhà vệ sinh", "gương")),
+        ("school_classroom", ("classroom", "chalkboard", "blackboard", "school", "teacher", "exam", "lớp học", "bảng đen", "trường học")),
+        ("bedroom_night", ("bedroom", "pillow", "blanket", "mattress", "midnight", "asleep", "phòng ngủ", "giường ngủ", "nửa đêm")),
+        ("living_room", ("living room", "sofa", "couch", "coffee table", "phòng khách", "ghế sofa")),
+        ("dining_room", ("dining room", "dinner table", "empty plate", "bàn ăn", "phòng ăn", "bữa tối")),
+        ("supermarket_pizza", ("pizza", "supermarket", "grocery", "aisle", "cashier", "restaurant", "burger", "siêu thị", "tiệm pizza", "quán ăn")),
+        ("outer_space", ("outer space", "orbit", "planet", "astronaut", "mars", "galaxy", "rocket", "vũ trụ", "ngoài không gian")),
+        ("sky_clouds", ("clouds", "freefall", "falling from sky", "airplane", "parachute", "tầng mây", "rơi tự do")),
+        ("science_lab", ("laboratory", "microscope", "beaker", "test tube", "scientist", "phòng thí nghiệm")),
+        ("work_office", ("office", "laptop", "computer desk", "workplace", "boardroom", "văn phòng", "bàn làm việc")),
+        ("underground_bunker", ("bunker", "bomb shelter", "vault", "underground tunnel", "hầm trú ẩn", "dưới lòng đất")),
+        ("cyberpunk_alley", ("cyberpunk", "neon alley", "hologram", "futuristic city", "hẻm neon")),
+        ("underwater_ocean", ("underwater", "seabed", "lakebed", "bottom of the lake", "submarine", "shark", "coral", "dưới nước", "đáy hồ", "đáy biển")),
+        ("volcano_lava", ("volcano", "lava", "magma", "eruption", "núi lửa", "dung nham")),
+        ("arctic_snow", ("arctic", "glacier", "iceberg", "blizzard", "antarctica", "bắc cực", "nam cực", "bão tuyết")),
+        ("ancient_ruins", ("pyramid", "pharaoh", "egypt", "sphinx", "ancient temple", "kim tự tháp", "ai cập", "đền cổ")),
+        ("gym_fitness", ("gym", "workout", "treadmill", "dumbbell", "barbell", "phòng tập", "tập gym", "nâng tạ")),
+        ("subway_train", ("subway", "metro train", "train station", "tàu điện", "nhà ga")),
+        ("rooftop_skyline", ("rooftop", "skyscraper roof", "sân thượng")),
+        ("desert_heat", ("desert", "cactus", "sand dune", "sa mạc", "cát nóng")),
+        ("nature_park", ("park", "forest", "meadow", "mountain", "lake", "river", "công viên", "khu rừng", "bờ hồ")),
+        ("city_street", ("street", "city", "traffic", "sidewalk", "crosswalk", "downtown", "đường phố", "thành phố")),
+    ]
+
+    def _match_rule(txt: str) -> Optional[str]:
+        for candidate, kws in keyword_rules:
+            if has_kw(txt, kws):
+                return candidate
+        return None
+
+    strong_match = _match_rule(primary_text)
+    if raw_theme in valid_themes:
+        if raw_theme == "underwater_ocean" and not has_kw(fallback_text, ("underwater", "submerged", "seabed", "ocean floor", "lakebed", "submarine", "coral", "dưới nước", "đáy biển", "đáy hồ", "lặn")):
+            return "sky_clouds"
+        if strong_match and strong_match != raw_theme and raw_theme in ("dramatic_void", "city_street", "work_office", "bedroom_night", "ancient_ruins", "bathroom_mirror"):
+            if not has_kw(primary_text, dict(keyword_rules).get(raw_theme, ())):
+                return strong_match
+        if raw_theme == "ancient_ruins" and not has_kw(fallback_text, ("pyramid", "pharaoh", "egypt", "sphinx", "ancient temple", "kim tự tháp", "ai cập", "đền cổ")):
+            return strong_match or _match_rule(fallback_text) or "haunted_mansion"
+        return raw_theme
+
+    return strong_match or _match_rule(fallback_text) or "dramatic_void"
+
+
+def infer_story_staging(scene: dict, topic: str = "", premise: Optional[str] = None) -> dict:
+    """Semantically align world_theme, fg_container, water_level, liquid_style, visual_callout & assets to narration."""
+    from modules.foreground_rig import (
+        FG_CONTAINERS, LIQUID_STYLES, VISUAL_CALLOUTS, WATER_LEVELS,
+        has_kw, resolve_fg_container, resolve_liquid_style, resolve_visual_callout, resolve_water_level,
+    )
+    from modules.sfx_gen import resolve_scene_ambience
+
+    prem = premise or detect_episode_premise(topic, [scene])
+    scene["_topic"] = topic
+    raw_theme = str(scene.get("world_theme") or "")
+    bg_desc = str(scene.get("bg_description") or "")
+    narr = str(scene.get("narration") or "")
+    title = str(scene.get("title") or "")
+
+    # If user's topic is generic water_open (NOT bathtub), strip accidental LLM-invented 'bathtub' from bg_desc
+    if prem == "water_open" and not has_kw(topic, ("bathtub", "bồn tắm")):
+        bg_desc = re.sub(r"\bbathtub\b", "deep clear lake water", bg_desc, flags=re.IGNORECASE)
+        scene["bg_description"] = bg_desc
+
+    # Origin -> Destination Hook for Scene 1 (e.g. "teleported out of your comfy bed into space")
+    is_s1 = int(scene.get("scene_number") or 1) == 1
+    # First compile explicit directing cues from script text so themes/angles/moods lock cleanly
+    parse_director_cues_from_script(scene, index=max(0, int(scene.get("scene_number") or 1) - 1))
+    if not scene.get("_locked_theme"):
+        if is_s1 and has_kw(narr, ("out of your comfy bed", "out of bed", "from your bed", "rời khỏi giường")) and has_kw(narr, ("teleport", "sucked", "straight into", "dịch chuyển")):
+            scene["world_theme"] = "bedroom_night"
+            scene["fg_container"] = "bed_blanket"
+            scene["stickman_anim"] = "shock_jump"
+        else:
+            scene["world_theme"] = _infer_best_theme(raw_theme, bg_desc, narr, title, topic, premise=prem)
+
+    # Guard against goofy sleep_snore ('Zzz') on frozen/dead narration
+    if scene.get("stickman_anim") == "sleep_snore" and has_kw(narr, ("frozen", "corpse", "dead", "die", "unconscious", "chết", "đóng băng", "bất tỉnh")):
+        scene["stickman_anim"] = "shiver_freeze" if has_kw(narr, ("frozen", "cold", "ice", "đóng băng", "lạnh")) else "faint_flat"
+
+    # Guard against accidental teleportation to science_lab or outer_space on physics/Earth metaphors
+    cur_th = scene.get("world_theme")
+    if cur_th == "science_lab" and not has_kw(f"{narr} {bg_desc}", ("laboratory", "lab", "microscope", "beaker", "test tube", "scientist", "phòng thí nghiệm")):
+        scene["world_theme"] = "arctic_snow" if has_kw(topic, ("everest", "mountain", "snow", "ice", "núi")) else "dramatic_void"
+    elif cur_th == "outer_space" and not has_kw(f"{narr} {bg_desc}", ("outer space", "orbit", "astronaut", "mars", "galaxy", "rocket", "spacecraft", "vũ trụ", "ngoài không gian")):
+        scene["world_theme"] = "arctic_snow" if has_kw(topic, ("everest", "mountain", "snow", "ice", "núi")) else "sky_clouds"
+
+    # Keep balcony / chest-muscle growth coherent with everyday rooms instead of sci-fi labs
+    if has_kw(narr, ("balcony", "ban công")):
+        scene["world_theme"] = "rooftop_skyline"
+        scene["lighting_mood"] = "day_sunny"
+        scene["layout_variant"] = "D"
+    elif has_kw(narr, ("rooftop", "sân thượng")) and not has_kw(narr, ("night", "midnight", "đêm")):
+        scene["lighting_mood"] = "day_sunny"
+    elif has_kw(narr, ("chest muscles", "pectoral", "breastbone", "muscles expand", "cơ ngực", "cơ bắp")) and scene["world_theme"] == "science_lab":
+        scene["world_theme"] = "bathroom_mirror"
+
+    # Resolve automatic Body State for physical morphing/overlays
+    body_state = "normal"
+    if has_kw(narr, ("frozen corpse", "frozen solid", "preserved by the cold", "đóng băng cứng")):
+        body_state = "frozen_solid"
+    elif has_kw(narr, ("chest muscles", "pectoral", "breastbone", "muscles would need to expand", "muscular", "cơ ngực", "nở cơ")):
+        body_state = "chest_buff"
+    elif has_kw(narr, ("scorching sun", "shadow side", "cháy nắng một nửa")):
+        body_state = "thermal_split"
+    elif has_kw(narr, ("twice its normal size", "stretch", "swell", "phình to", "gấp đôi")):
+        body_state = "bloated_2x"
+    elif has_kw(narr, ("starvation", "atrophy", "wither", "teo cơ", "gầy rộc")):
+        body_state = "withered_thin"
+    elif has_kw(narr, ("vaporize", "stardust", "bụi sao", "tan biến")):
+        body_state = "vaporize_dust"
+    scene["body_state"] = body_state
+
+    raw_fg = str(scene.get("fg_container") or "auto").lower()
+    if prem == "water_open" and raw_fg == "bathtub":
+        raw_fg = "none"
+    scene["fg_container"] = raw_fg if (raw_fg in FG_CONTAINERS and raw_fg != "auto") else resolve_fg_container({**scene, "fg_container": "auto"})
+
+    raw_wl = str(scene.get("water_level") or "auto").lower()
+    scene["water_level"] = raw_wl if (raw_wl in WATER_LEVELS and raw_wl != "auto") else resolve_water_level({**scene, "water_level": "auto"}, scene["fg_container"])
+
+    raw_lq = str(scene.get("liquid_style") or "auto").lower()
+    scene["liquid_style"] = raw_lq if (raw_lq in LIQUID_STYLES and raw_lq != "auto") else resolve_liquid_style({**scene, "liquid_style": "auto"})
+
+    raw_vc = str(scene.get("visual_callout") or "auto").lower()
+    scene["visual_callout"] = raw_vc if (raw_vc in VISUAL_CALLOUTS and raw_vc != "auto") else resolve_visual_callout({**scene, "visual_callout": "auto"})
+
+    scene["ambience"] = resolve_scene_ambience({**scene, "ambience": "auto"})
+    if not scene.get("lighting_mood") or scene.get("lighting_mood") == "auto":
+        from modules.svg_vector_engine import _detect_lighting_mood
+        scene["lighting_mood"] = _detect_lighting_mood(scene, scene["world_theme"])
+
+    if scene["fg_container"] in ("bathtub", "glass_tank", "bed_blanket", "hospital_sheet"):
+        scene["stickman_x"] = 0.5
+        scene["stickman_y"] = 0.67
+    elif scene["world_theme"] == "bathroom_mirror":
+        # Stand on the bathroom floor beside the vanity sink, NEVER on top of the sink!
+        scene["stickman_x"] = 0.23
+        scene["stickman_y"] = 0.75
+    elif scene["world_theme"] == "haunted_mansion" and has_kw(narr, ("mirror", "vanity", "crimson", "gương")):
+        scene["stickman_x"] = 0.26
+        scene["stickman_y"] = 0.72
+    elif scene.get("world_physics") == "zero_gravity" or scene["world_theme"] in ("outer_space", "sky_clouds"):
+        # Float in mid-frame instead of standing on Earth's horizon!
+        scene["stickman_y"] = 0.52
+
+    # Auto-resolve Bone-Anchored Interactive Story FX & Spotlight Darkness
+    story_fx: list[str] = list(scene.get("story_fx") or []) if isinstance(scene.get("story_fx"), list) else []
+    def _add_fx(fx_name: str):
+        if fx_name not in story_fx:
+            story_fx.append(fx_name)
+
+    if has_kw(narr, ("frosty white breath", "frosty breath", "breath forms", "freezing air", "plummet", "hơi thở lạnh", "khói lạnh")):
+        _add_fx("frost_breath")
+        scene["stickman_anim"] = "shiver_freeze"
+    if has_kw(narr, ("whispers", "whisper", "echo directly inside your ears", "calling your exact name", "thì thầm", "bên tai")):
+        _add_fx("whisper_waves")
+        if scene.get("stickman_anim") in ("idle_breathe", "idea_point"):
+            scene["stickman_anim"] = "mind_blown"
+    if has_kw(narr, ("wall shadows", "shadows detach", "clawed humanoid", "silhouettes", "bóng đen", "móng vuốt")):
+        _add_fx("looming_claw_shadow")
+        if scene.get("stickman_anim") in ("idle_breathe", "idea_point"):
+            scene["stickman_anim"] = "panic_wave"
+    if has_kw(narr, ("spectral hands", "hands burst", "gripping your ankles", "grab your ankles", "bàn tay ma", "túm cổ chân")):
+        _add_fx("ankle_grab_hands")
+        scene["stickman_anim"] = "panic_wave"
+    if scene["world_theme"] == "pitch_black_void" or has_kw(narr, ("pitch black", "suffocating blackness", "extinguishes", "total darkness", "tối đen", "tắt phụt")):
+        _add_fx("spotlight_darkness")
+    scene["story_fx"] = story_fx
+    # Auto-detect explicit physical pose/action choreography from action_description + narration
+    action_txt = f"{scene.get('action_description') or ''} {scene.get('visual_action') or ''} {narr}".strip()
+    is_fall_ep = has_kw(topic, ("fall", "fell", "plunge", "freefall", "drop", "rơi"))
+    choreo = resolve_action_from_description(
+        action_txt,
+        current_anim=scene.get("stickman_anim"),
+        index=max(0, int(scene.get("scene_number") or 1) - 1),
+    )
+    if scene.get("action_description") or scene.get("stickman_anim") in (None, "", "idle_breathe"):
+        if choreo.get("stickman_anim") and choreo["stickman_anim"] != "idle_breathe":
+            scene["stickman_anim"] = choreo["stickman_anim"]
+    elif choreo.get("stickman_anim") in ("freefall", "fall_tumble", "backflip_spin", "jump_leap", "walk_casual", "walk_sneak", "crawl_ground", "climb_ladder", "hero_landing", "kneel_plead", "sit_think", "kick_attack", "punch_combo", "dodge_lean", "pose_arms_crossed", "pose_victory_v"):
+        scene["stickman_anim"] = choreo["stickman_anim"]
+
+    if has_kw(narr, ("plunge", "freefall", "terminal velocity", "plummet", "hurtling", "downward", "downwards", "rushing wind", "air resistance", "rơi tự do", "lao xuống")) and not has_kw(narr, ("stand up", "landed", "đứng dậy")):
+        if scene.get("stickman_anim") != "fall_tumble":
+            scene["stickman_anim"] = "freefall"
+        scene["stickman_y"] = 0.28
+        scene["stickman_end_y"] = 0.76
+    elif scene.get("world_theme") == "sky_clouds" and (is_fall_ep or has_kw(narr, ("fall", "fell", "falling", "winds", "atmosphere", "rơi"))) and scene.get("stickman_anim") not in ("none", "fly_sky", "trip_fall", "fall_tumble"):
+        scene["stickman_anim"] = "freefall"
+        scene["stickman_y"] = 0.28
+        scene["stickman_end_y"] = 0.76
+    elif scene.get("fg_container") in ("none", "auto", None):
+        for k in ("stickman_x", "stickman_y", "stickman_end_x", "stickman_end_y", "facing"):
+            if k in choreo and k not in ("stickman_anim",):
+                scene.setdefault(k, choreo[k]) if k != "facing" else scene.update({k: choreo[k]})
+
+    # Wake up in cozy bed -> ensure bed_blanket container and grounded pose
+    if scene.get("world_theme") == "bedroom_night" and has_kw(narr, ("wake up", "woke up", "cozy bed", "nightmare", "giường", "tỉnh dậy")):
+        scene["fg_container"] = "bed_blanket"
+        scene["stickman_x"] = 0.5
+        scene["stickman_y"] = 0.67
+        if scene.get("stickman_anim") == "celebrate_jump":
+            scene["stickman_anim"] = "shock_jump"
+
+    # Auto-hide stickman in internal-organ / pure macro scenes where a full-body person doesn't belong
+    if scene.get("world_theme") == "human_body_inside" and not has_kw(narr, ("shrunk", "tiny", "microscopic", "tí hon", "thu nhỏ")):
+        scene["stickman_anim"] = "none"
+    elif isinstance(scene.get("asset_directives"), dict) and scene["asset_directives"].get("show_actor") is False:
+        scene["stickman_anim"] = "none"
+
+    # Auto-resolve Modular World Recipe for novel settings when AI didn't supply one
+    if not isinstance(scene.get("world_recipe"), dict):
+        from modules.world_composer import infer_offline_world_recipe
+        auto_wr = infer_offline_world_recipe(scene, topic)
+        if auto_wr:
+            scene["world_recipe"] = auto_wr
+
+    scene.pop("_topic", None)
+    scene["animated_assets"] = infer_animated_assets(scene)
+    if is_s1 and scene["world_theme"] == "bedroom_night" and has_kw(narr, ("teleport", "space", "dịch chuyển")):
+        from modules.vector_assets import _make_item
+        scene["animated_assets"] = [_make_item("portal_vortex", x=0.78, y=0.38, zone="free", speed=1.2)]
+    return scene
+
+
+_STOPWORDS = frozenset({
+    "a", "an", "the", "your", "my", "his", "her", "its", "our", "their",
+    "giant", "massive", "huge", "tiny", "small", "big", "heavy", "single",
+    "every", "all", "some", "many", "millions", "of", "in", "on", "from",
+    "venomous", "feathered", "crisp", "open", "freezing", "warm", "cold", "hot",
+    "new", "old", "entire", "whole", "body", "overnight", "suddenly", "straight",
+})
+
+
+def _extract_clean_noun(phrase: str) -> str:
+    words = [w for w in re.findall(r"[a-z]+", phrase.lower()) if w not in _STOPWORDS]
+    if not words:
+        return ""
+    w = words[-1]
+    if len(w) > 4 and w.endswith("s") and not w.endswith(("ss", "us")):
+        w = w[:-1]
+    return w
+
+
+def _resolve_rig_value(val: str) -> str:
+    v = str(val or "").strip()
+    if not v or v.lower() == "none":
+        return ""
+    from modules.iconify_engine import is_iconify_id, resolve_iconify_id
+    from modules.vector_assets import VECTOR_ASSET_CATALOG
+    if is_iconify_id(v) or v in VECTOR_ASSET_CATALOG:
+        return v
+    return resolve_iconify_id(v) or ""
+
+
+def _apply_directives_from_ai(sc: dict, directives: dict, allow_network: bool = True) -> None:
+    """Apply AI-supplied asset_directives directly without regex guessing."""
+    from modules.iconify_engine import resolve_iconify_id
+    from modules.vector_assets import _make_item
+
+    if directives.get("show_actor") is False:
+        sc["stickman_anim"] = "none"
+
+    valid_sockets = ("back_wings", "back_pack", "hip_tail", "head_top", "face_front", "hand_dynamic")
+    _FACE_WEARABLES = {"glasses", "sunglasses", "mask", "visor", "goggles", "beard", "mustache", "bandage", "eyepatch", "monocle", "vr", "helmet"}
+    _HEAD_WEARABLES = {"helmet", "horns", "crown", "halo", "hat", "cap", "antenna", "antennas", "ears", "headphones"}
+    rig = directives.get("rig_attachments") or {}
+    if isinstance(rig, dict):
+        resolved_rig: dict[str, str] = {}
+        for socket, keyword in rig.items():
+            if socket in valid_sockets and keyword:
+                kw_low = str(keyword).strip().lower()
+                if socket == "face_front" and not any(w in kw_low for w in _FACE_WEARABLES):
+                    continue
+                if socket == "head_top" and not any(w in kw_low for w in _HEAD_WEARABLES):
+                    continue
+                icon_id = _resolve_rig_value(str(keyword)) or resolve_iconify_id(str(keyword), allow_network=allow_network)
+                if icon_id:
+                    resolved_rig[socket] = icon_id
+        if resolved_rig:
+            cur = dict(sc.get("rig_attachments") or {})
+            cur.update(resolved_rig)
+            sc["rig_attachments"] = cur
+
+    assets = directives.get("animated_assets") or []
+    cur_theme = str(sc.get("world_theme") or "").lower()
+    _BLOCKED_AI_KWS = {
+        "human", "people", "person", "group", "life", "body", "system", "ultimate",
+        "failure", "dehydration", "water", "moisture", "health", "organ", "sparkle",
+    }
+    if isinstance(assets, list) and assets and cur_theme not in (
+        "human_body_inside", "inside_brain", "bloodstream", "stomach_interior", "lungs_airway", "cellular_micro"
+    ):
+        built = []
+        seen_ids = {a.get("asset") for a in (sc.get("animated_assets") or []) if isinstance(a, dict)}
+        for a in assets:
+            if not isinstance(a, dict):
+                continue
+            kw = str(a.get("keyword") or "").strip()
+            if not kw or any(w in _BLOCKED_AI_KWS for w in kw.lower().split()):
+                continue
+            icon_id = _resolve_rig_value(kw) or resolve_iconify_id(kw, allow_network=allow_network)
+            if not icon_id:
+                continue
+            if icon_id not in seen_ids:
+                seen_ids.add(icon_id)
+                _LARGE_KW = (
+                    "dragon", "whale", "elephant", "shark", "dinosaur", "rex", "mammoth", "kraken",
+                    "monster", "giant", "rocket", "submarine", "spaceship", "castle", "pyramid",
+                    "train", "ship", "tank", "truck", "volcano", "phoenix", "robot", "mech",
+                )
+                kw_l = kw.lower()
+                s_mult = 2.2 if (icon_id.startswith("ico__") and any(w in kw_l for w in _LARGE_KW)) else 1.0
+                built.append(_make_item(
+                    icon_id,
+                    motion=str(a.get("motion") or "float_bob"),
+                    layer=str(a.get("layer") or "front"),
+                    size_mult=s_mult,
+                ))
+        if built:
+            sc["animated_assets"] = built + list(sc.get("animated_assets") or [])
+
+
+def _apply_continuity_rules(topic: str, scenes: list[dict], all_txt: str) -> None:
+    """Propagate location bg_seed, weather, lighting_mood, persistent rig_attachments, and giant/tiny scale."""
+    from modules.foreground_rig import has_kw
+
+    # 1. Propagate persistent character rigs forward across scenes
+    persistent_sockets = ("back_wings", "back_pack", "hip_tail", "head_top", "face_front")
+    ep_rig: dict[str, str] = {}
+    for sc in scenes:
+        cur = sc.get("rig_attachments")
+        if isinstance(cur, dict):
+            for sk in persistent_sockets:
+                if cur.get(sk) and sk not in ep_rig:
+                    ep_rig[sk] = cur[sk]
+        if ep_rig:
+            merged = dict(cur) if isinstance(cur, dict) else {}
+            for sk, sv in ep_rig.items():
+                merged.setdefault(sk, sv)
+            sc["rig_attachments"] = merged
+
+    # 2. Location bg_seed, weather, and lighting_mood continuity across consecutive scenes
+    prev_theme = None
+    prev_seed = None
+    prev_mood = None
+    prev_weather = None
+    for sc in scenes:
+        cur_theme = sc.get("world_theme")
+        if cur_theme and cur_theme == prev_theme and prev_seed is not None:
+            sc["bg_seed"] = prev_seed
+            if (not sc.get("lighting_mood") or sc.get("lighting_mood") == "auto") and prev_mood:
+                sc["lighting_mood"] = prev_mood
+
+        if cur_theme == "bedroom_night" and prev_mood == "day_sunny" and not has_kw(str(sc.get("narration") or ""), ("night", "midnight", "sleep", "đêm")):
+            sc["lighting_mood"] = "day_sunny"
+
+        hints = sc.get("bg_detail_hints")
+        if isinstance(hints, dict):
+            w = hints.get("weather")
+            if w:
+                prev_weather = w
+            elif prev_weather and cur_theme == prev_theme and not has_kw(str(sc.get("narration") or ""), ("sunny", "clear sky", "nắng đẹp", "tạnh mưa")):
+                hints["weather"] = prev_weather
+        elif prev_weather and cur_theme == prev_theme:
+            sc["bg_detail_hints"] = {"weather": prev_weather}
+
+        prev_theme = cur_theme
+        prev_seed = sc.get("bg_seed")
+        prev_mood = sc.get("lighting_mood")
+
+    # 3. Episode Color Script Progression (prevent monotonous '1 màu' across shots!)
+    horror_arc = ("midnight_indigo", "midnight_indigo", "crimson_noir", "frost_cyan", "shadow_violet", "shadow_violet", "amber_panic", "crimson_noir", "pitch_black_red", "pitch_black_red")
+    cinema_arc = ("midnight_indigo", "golden_cinema", "frost_cyan", "emerald_toxic", "cyber_magenta", "amber_panic")
+    is_horror_ep = has_kw(all_txt, ("haunted", "mansion", "ghost", "spectral", "horror", "nightmare", "pitch black", "ma ám", "kinh dị", "ác mộng"))
+    for idx_s, sc in enumerate(scenes):
+        hints = dict(sc.get("bg_detail_hints") or {})
+        if not hints.get("color_palette"):
+            if is_horror_ep or sc.get("world_theme") in ("haunted_mansion", "pitch_black_void"):
+                hints["color_palette"] = horror_arc[idx_s % len(horror_arc)]
+                # Vary sub-layouts A/B/C/D across consecutive haunted_mansion shots so rooms look distinct!
+                if sc.get("world_theme") == "haunted_mansion":
+                    sc["layout_variant"] = ("A", "B", "C", "D")[idx_s % 4]
+            elif hints.get("atmosphere") in ("horror", "tense", "epic"):
+                hints["color_palette"] = cinema_arc[idx_s % len(cinema_arc)]
+        sc["bg_detail_hints"] = hints
+
+    is_giant_ep = has_kw(all_txt, ("size of a skyscraper", "giant", "grew to the size", "khổng lồ", "cao bằng tòa nhà")) and not has_kw(topic, ("wing", "wings", "eagle", "mọc cánh"))
+    for sc in scenes:
+        n_low = str(sc.get("narration") or "").lower()
+        if has_kw(n_low, ("normal size right inside", "giant baby", "baby's crib", "shrunk", "microscopic", "ant size", "tí hon")):
+            sc["scale_mode"] = "tiny"
+            sc["stickman_scale"] = 0.45
+            if has_kw(n_low, ("crib", "cũi")):
+                sc["world_theme"] = "bedroom_night"
+                sc["fg_container"] = "bed_blanket"
+        elif is_giant_ep or has_kw(n_low, ("skyscraper", "giant ankles", "grab an entire", "tiny rolling toys", "tiny helicopters")):
+            sc["scale_mode"] = "giant"
+            sc["stickman_scale"] = 2.45
+            sc["stickman_y"] = 0.62
+            for ast in sc.get("animated_assets") or []:
+                if ast.get("asset") in ("car_yellow", "car_teal", "car_sport", "bus_city", "helicopter_far", "airplane_far", "delivery_scooter"):
+                    ast["size_mult"] = 0.38
+
+
+def apply_episode_rig_and_props(topic: str, scenes: list[dict], allow_network: bool = True) -> None:
+    """Attach persistent bone-socket transformations & Open-Vocabulary Iconify props across all scenes."""
+    from modules.foreground_rig import has_kw
+    from modules.iconify_engine import resolve_iconify_id
+    from modules.vector_assets import _make_item
+
+    all_txt = f"{topic} " + " ".join(str(s.get("narration") or "") for s in scenes)
+    all_low = all_txt.lower()
+    ep_rig: dict[str, str] = {}
+
+    def _r_ico(kw: str) -> Optional[str]:
+        return resolve_iconify_id(kw, allow_network=allow_network)
+
+    # First apply AI-generated asset_directives for scenes that have them
+    scenes_needing_fallback = []
+    for sc in scenes:
+        directives = sc.get("asset_directives")
+        if isinstance(directives, dict) and (directives.get("rig_attachments") or directives.get("animated_assets")):
+            _apply_directives_from_ai(sc, directives, allow_network=allow_network)
+        else:
+            scenes_needing_fallback.append(sc)
+
+    if not scenes_needing_fallback:
+        _apply_continuity_rules(topic, scenes, all_txt)
+        return
+
+    # 1. Resolve any LLM-supplied rig_attachments nouns/IDs first
+    valid_sockets = ("back_wings", "back_pack", "hip_tail", "head_top", "face_front", "hand_dynamic")
+    for sc in scenes:
+        raw_rig = sc.get("rig_attachments")
+        if isinstance(raw_rig, dict):
+            resolved_sc: dict[str, str] = {}
+            for sk, sv in raw_rig.items():
+                if sk in valid_sockets and sv:
+                    rid = _resolve_rig_value(str(sv))
+                    if rid:
+                        resolved_sc[sk] = rid
+                        ep_rig.setdefault(sk, rid)
+            sc["rig_attachments"] = resolved_sc
+
+    # 2. Universal Pattern Extraction (fallback for legacy/offline scripts)
+    if "back_wings" not in ep_rig and has_kw(all_txt, ("wing", "wings", "feathered wings", "winged", "mọc cánh", "đôi cánh")):
+        if has_kw(all_txt, ("bat", "demon", "devil", "evil", "dơi", "ác quỷ")):
+            ep_rig["back_wings"] = "ico__game-icons__evil-wings"
+        elif has_kw(all_txt, ("fairy", "butterfly", "tiên", "bướm")):
+            ep_rig["back_wings"] = "ico__game-icons__fairy-wings"
+        else:
+            ep_rig["back_wings"] = "ico__game-icons__angel-wings"
+    if "hip_tail" not in ep_rig:
+        m_tail = re.search(r"\b(?:with\s+a|had\s+a|grow\s+a|grew\s+a)?\s*([a-z\s]{2,24}?)\s+tail\b", all_low)
+        if m_tail or has_kw(all_txt, ("đuôi bọ cạp", "mọc đuôi")):
+            q_t = _extract_clean_noun(m_tail.group(1)) if m_tail else "scorpion"
+            ep_rig["hip_tail"] = _r_ico(q_t or "scorpion") or ""
+    if "back_pack" not in ep_rig:
+        m_bp = re.search(r"\b(?:wearing\s+a|with\s+a|strapped\s+to\s+a)\s+(jetpack|backpack|parachute|cape|turtle shell|shell)\b", all_low)
+        if m_bp:
+            ep_rig["back_pack"] = _r_ico(m_bp.group(1)) or ""
+    if "head_top" not in ep_rig:
+        m_ht = re.search(r"\b(?:wearing\s+a|grow|grew|with)\s+(?:a\s+)?(?:[a-z]+\s+){0,1}(helmet|horns|antennas|crown|halo|hat)\b", all_low)
+        if m_ht:
+            ep_rig["head_top"] = _r_ico(m_ht.group(1)) or ""
+        elif has_kw(all_txt, ("horns", "demon horns", "mọc sừng")):
+            ep_rig["head_top"] = _r_ico("horns") or ""
+    if "face_front" not in ep_rig:
+        m_face = re.search(r"\bhead\s+(?:turns?|turned|becomes?|became)\s+into\s+(?:a|an)\s+([a-z\s]{2,20})\b", all_low)
+        if m_face:
+            q_f = _extract_clean_noun(m_face.group(1))
+            if q_f:
+                ep_rig["face_front"] = _r_ico(q_f) or ""
+
+    ep_rig = {k: v for k, v in ep_rig.items() if v}
+
+    for sc in scenes_needing_fallback:
+        if ep_rig:
+            cur = dict(sc.get("rig_attachments") or {})
+            for k, v in ep_rig.items():
+                cur.setdefault(k, v)
+            sc["rig_attachments"] = cur
+
+        n_txt = str(sc.get("narration") or "").lower()
+        # LLM dynamic_prop support
+        dyn = sc.get("dynamic_prop")
+        if isinstance(dyn, dict) and dyn.get("keyword"):
+            d_id = _resolve_rig_value(str(dyn["keyword"]))
+            d_mode = str(dyn.get("mode") or "float_bob")
+            if d_mode not in ("float_bob", "floor_carpet", "item_rain"):
+                d_mode = "float_bob"
+            if d_id:
+                sc["animated_assets"].insert(0, _make_item(d_id, motion=d_mode, layer="front"))
+
+        # Universal "raining <X> / <X> rained from the sky"
+        m_rain = re.search(r"\b([a-z]+)\s+rained\s+from\s+the\s+sky\b|\braining\s+([a-z]+)\b", n_txt)
+        if m_rain:
+            noun = _extract_clean_noun(m_rain.group(1) or m_rain.group(2))
+            if noun and noun not in ("water", "rain"):
+                r_id = _r_ico(noun)
+                if r_id:
+                    sc["animated_assets"] = [_make_item(r_id, motion="item_rain", layer="front"), _make_item(r_id, motion="floor_carpet", layer="front")]
+                    continue
+
+        # Universal "carpets ... in <X>" or feather shedding
+        if has_kw(n_txt, ("feather", "feathers", "molting", "shed", "lông vũ", "thay lông", "rụng lông")):
+            f_id = _r_ico("feather")
+            if f_id:
+                if has_kw(n_txt, ("carpet", "carpets", "entire house", "floor", "shed every", "phủ kín", "sàn nhà", "rụng")):
+                    sc["animated_assets"] = [_make_item(f_id, motion="floor_carpet", layer="front"), _make_item(f_id, motion="item_rain", layer="front")]
+                else:
+                    sc["animated_assets"].insert(0, _make_item(f_id, motion="item_rain", layer="front"))
+        else:
+            m_carp = re.search(r"\b(?:carpets?|covered|filled)\s+(?:your|the)\s+(?:entire\s+)?(?:house|floor|room|street)\s+(?:in|with)\s+([a-z\s]{2,22})\b", n_txt)
+            if m_carp:
+                c_noun = _extract_clean_noun(m_carp.group(1))
+                c_id = _r_ico(c_noun) if c_noun else None
+                if c_id:
+                    sc["animated_assets"] = [_make_item(c_id, motion="floor_carpet", layer="front")]
+
+        if has_kw(n_txt, ("shower", "vòi sen")):
+            sh_id = _r_ico("shower")
+            if sh_id:
+                sc["animated_assets"].insert(0, _make_item(sh_id, x=0.22, y=0.28, motion="sway", layer="front"))
+        m_hold = re.search(r"\bholding\s+(?:a|an)\s+([a-z]+)\b", n_txt)
+        if m_hold:
+            h_id = _r_ico(_extract_clean_noun(m_hold.group(1)))
+            if h_id:
+                cur = dict(sc.get("rig_attachments") or {})
+                cur.setdefault("hand_dynamic", h_id)
+                sc["rig_attachments"] = cur
+
+    _apply_continuity_rules(topic, scenes, all_txt)
+
+
+def sync_project_context(project: dict, use_ai: bool = True) -> dict:
+    """
+    Use AI Holistic Story Reading (+ strict word-boundary validation) to align all scenes'
+    world_theme, lighting_mood, fg_container, water_level, liquid_style, visual_callout & stickman_anim
+    directly to the user's Topic and each shot's exact spoken narration.
+    """
+    from modules.foreground_rig import FG_CONTAINERS, LIQUID_STYLES, VISUAL_CALLOUTS, WATER_LEVELS, has_kw
+    from modules.svg_vector_engine import LIGHTING_MOODS
+
+    topic = str(project.get("topic") or project.get("title") or "")
+    scenes = project.get("scenes") or []
+    if not scenes:
+        return project
+    premise = detect_episode_premise(topic, scenes)
+
+    # Reset stale overrides before syncing
+    for sc in scenes:
+        for k in ("fg_container", "water_level", "liquid_style", "visual_callout"):
+            sc[k] = "auto"
+
+    if use_ai:
+        try:
+            shots_summary = "\n".join(f"[{i+1}] {s.get('narration', '')}" for i, s in enumerate(scenes))
+            sys_p = (
+                "You are a precise 2D visual storyboard context analyzer. Output ONLY valid JSON. "
+                "Read the user's original TOPIC and all shot narrations carefully as ONE connected story.\n"
+                "Rules:\n"
+                "1. Stay faithful to the user's TOPIC! If TOPIC says 'ngâm mình trong nước / in water / underwater / đáy hồ' WITHOUT saying 'bồn tắm / bathtub', "
+                "use world_theme='underwater_ocean' or 'swimming_pool' with fg_container='none' and water_level='full_submerged' or 'chest' — NEVER use 'bathtub' or 'flooded_room'!\n"
+                "2. Keep location continuity across biological/scientific explanation lines; use visual_callout to show internal effects (wrinkled skin, bacteria, temperature, DNA, heart, brain) instead of teleporting to unrelated rooms!"
+            )
+            usr_p = (
+                f"ORIGINAL USER TOPIC: \"{topic}\"\n"
+                f"Detected premise: {premise}\n"
+                f"Shots:\n{shots_summary}\n\n"
+                f"Allowed world_theme: {', '.join(WORLD_THEMES)}\n"
+                f"Allowed lighting_mood: {', '.join(k for k in LIGHTING_MOODS if k != 'auto')}\n"
+                f"Allowed fg_container: {', '.join(k for k in FG_CONTAINERS if k != 'auto')}\n"
+                f"Allowed water_level: {', '.join(k for k in WATER_LEVELS if k != 'auto')}\n"
+                f"Allowed liquid_style: {', '.join(k for k in LIQUID_STYLES if k != 'auto')}\n"
+                f"Allowed visual_callout: {', '.join(k for k in VISUAL_CALLOUTS if k != 'auto')}\n"
+                f"Allowed stickman_anim: {', '.join(STICKMAN_ANIMS)}\n\n"
+                "Return JSON: {\"shots\": [{\"world_theme\": \"...\", \"lighting_mood\": \"...\", \"fg_container\": \"...\", "
+                "\"water_level\": \"...\", \"liquid_style\": \"...\", \"visual_callout\": \"...\", \"stickman_anim\": \"...\", "
+                "\"action_description\": \"Cụ thể tư thế và chuyển động của nhân vật (VD: Nhảy vọt từ trái sang phải / Rơi lộn vòng / Ngồi chống cằm suy tư)\", "
+                "\"facing\": \"front|side_right|side_left|back_ots|silhouette\", "
+                "\"rig_attachments\": {\"back_wings|back_pack|hip_tail|head_top|face_front|hand_dynamic\": \"<1-word english noun>\"}, "
+                "\"dynamic_prop\": {\"keyword\": \"<1-word english noun>\", \"mode\": \"float_bob|floor_carpet|item_rain\"}}]}"
+            )
+            raw, _ = _call_llm(sys_p, usr_p, temperature=0.25)
+            ai_shots = _extract_json(raw).get("shots", [])
+            for idx, sc in enumerate(scenes):
+                if idx < len(ai_shots) and isinstance(ai_shots[idx], dict):
+                    ad = ai_shots[idx]
+                    if ad.get("world_theme") in WORLD_THEMES:
+                        sc["world_theme"] = ad["world_theme"]
+                    if ad.get("lighting_mood") in LIGHTING_MOODS:
+                        sc["lighting_mood"] = ad["lighting_mood"]
+                    if ad.get("fg_container") in FG_CONTAINERS:
+                        sc["fg_container"] = ad["fg_container"]
+                    if ad.get("water_level") in WATER_LEVELS:
+                        sc["water_level"] = ad["water_level"]
+                    if ad.get("liquid_style") in LIQUID_STYLES:
+                        sc["liquid_style"] = ad["liquid_style"]
+                    if ad.get("visual_callout") in VISUAL_CALLOUTS:
+                        sc["visual_callout"] = ad["visual_callout"]
+                    if ad.get("stickman_anim") in STICKMAN_ANIMS or ad.get("stickman_anim") == "none":
+                        sc["stickman_anim"] = ad["stickman_anim"]
+                    if isinstance(ad.get("action_description"), str) and ad["action_description"].strip():
+                        sc["action_description"] = ad["action_description"].strip()
+                    if ad.get("facing") in ("front", "side_right", "side_left", "back_ots", "silhouette"):
+                        sc["facing"] = ad["facing"]
+                    if isinstance(ad.get("rig_attachments"), dict):
+                        sc["rig_attachments"] = ad["rig_attachments"]
+                    if isinstance(ad.get("dynamic_prop"), dict):
+                        sc["dynamic_prop"] = ad["dynamic_prop"]
+        except Exception:
+            pass
+
+    from modules.vector_assets import assign_episode_assets
+    from modules.scene_architect import think_and_architect_episode
+    for sc in scenes:
+        infer_story_staging(sc, topic, premise=premise)
+        sc["image_seed"] = int(sc.get("image_seed") or 1) + 1
+    assign_episode_assets(scenes)
+    apply_episode_rig_and_props(topic, scenes, allow_network=use_ai)
+    think_and_architect_episode(topic, scenes, use_ai=use_ai)
+    auto_direct_cameras(scenes)
+    return project
+
+
+def _sanitize_bg_description(raw_desc: str, fallback_theme: str) -> str:
+    """Ensure bg_description contains no character/stickman/person nouns."""
+    text = (raw_desc or "").strip()
+    if not text:
+        return fallback_theme.replace("_", " ")
+    # Strip stray character references if an LLM forgets layer separation
+    text = re.sub(
+        r"\b(a|the)?\s*(white\s+)?(stickman|stick\s*figure|character|person|man|woman|boy|girl|he|she)\b",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(r"\s{2,}", " ", text).strip(" ,.-")
+    return text or fallback_theme.replace("_", " ")
+
+
+def build_scene_prompts(
+    visual_action: str,
+    background: str,
+    camera_motion: str,
+    character_desc: str = DEFAULT_CHARACTER,
+    style_preset: str = "cartoon2d",
+) -> tuple[str, str]:
+    """Build character-free background image prompt + legacy video prompt."""
+    preset = STYLE_PRESETS.get(style_preset, STYLE_PRESETS["cartoon2d"])
+    char = (character_desc or preset["char_desc"]).strip().rstrip(".")
+    action = visual_action.strip().rstrip(".")
+    bg = _sanitize_bg_description(background, "cartoon room").rstrip(".")
+    cam_label = camera_motion.replace("_", " ")
+
+    image_prompt = generate_bg_prompt(bg)
+    video_prompt = (
+        f"A {char} {action} inside stylized {bg}. Camera: {cam_label}. "
+        "Smooth expressive body animation, consistent character design, no lip sync, no realistic humans, vertical 9:16."
+    )
+    return image_prompt, video_prompt
+
+
+TOPIC_GENRE_PROMPTS = {
+    "mixed": (
+        "Generate 6 wildly different high-CTR viral YouTube Shorts topics — ONE from each distinct genre:\n"
+        "1) Dark Psychology / Mind Glitch (why people/brains do something weird)\n"
+        "2) Survival / Extreme Disaster (split-second survival rule or terrifying scenario)\n"
+        "3) Finance / Modern Trap (money, career, or tech paradox)\n"
+        "4) Mystery / Creepy Unexplained (eerie true phenomenon or unsettling question)\n"
+        "5) Absurd Comedy / Relatable Daily Chaos (funny escalating everyday situation)\n"
+        "6) Weird History / Nature / Sci-Fi (bizarre historical fact, animal superpower, or cosmic twist)\n"
+        "STRICTLY FORBIDDEN: Do NOT repeat 'What if you didn't eat/drink/sleep for X days' or repetitive medical fasting clichés."
+    ),
+    "what_if": (
+        "Generate 6 fresh, mind-bending 'What If' sci-fi, physics, superpower, or global-scale hypothetical YouTube Shorts topics "
+        "(avoid repetitive fasting/dehydration topics)."
+    ),
+    "psychology": (
+        "Generate 6 gripping Dark Psychology, cognitive bias, social manipulation, or brain-trick YouTube Shorts topics "
+        "(hooks like 'Why your brain...', 'The psychological trick that...', '3 signs someone is...')."
+    ),
+    "mystery_horror": (
+        "Generate 6 chilling Mystery, creepy true-phenomenon, liminal space, or eerie survival-rule YouTube Shorts topics "
+        "(hooks that trigger instant curiosity without gore)."
+    ),
+    "survival": (
+        "Generate 6 high-stakes Survival & Disaster YouTube Shorts topics "
+        "(plane emergency, rip current, elevator drop, avalanche, lightning, lost in desert/jungle — focus on what actually saves your life)."
+    ),
+    "history_myth": (
+        "Generate 6 bizarre True History, ancient trap/invention, or famous myth-busting YouTube Shorts topics "
+        "that sound fake but are 100% real."
+    ),
+    "finance_life": (
+        "Generate 6 sharp Money, Career, Productivity Paradox, or Modern Consumer Trap YouTube Shorts topics "
+        "(why prices/subscriptions/habits trick us, relatable office/work truths)."
+    ),
+    "comedy_daily": (
+        "Generate 6 hilarious, relatable everyday-life stickman comedy Shorts topics "
+        "(awkward social moments, overthinking at 2AM, terrible luck, office/school/dating chaos)."
+    ),
+    "nature_science": (
+        "Generate 6 astonishing Wild Nature, deep-ocean creature, extreme weather, or weird science YouTube Shorts topics."
+    ),
+}
+
+
+def suggest_topics(
+    language: str = "English",
+    genre: str = "mixed",
+    recent_topics: Optional[list[str]] = None,
+    api_key: Optional[str] = None,
+) -> dict:
+    lang_note = "English" if language.lower().startswith("en") else "Vietnamese"
+    genre_key = str(genre or "mixed").strip().lower()
+    genre_inst = TOPIC_GENRE_PROMPTS.get(genre_key, TOPIC_GENRE_PROMPTS["mixed"])
+    avoid_block = ""
+    if recent_topics:
+        cleaned = [str(t).strip() for t in recent_topics if str(t).strip()][:12]
+        if cleaned:
+            avoid_block = "\nDo NOT repeat or closely paraphrase these recent topics:\n- " + "\n- ".join(cleaned)
+
+    user_prompt = f"""{genre_inst}
+Language: {lang_note} (write ALL 6 topics naturally in {lang_note}, punchy under 16 words each, varied hook styles — NOT all starting with the same phrase).{avoid_block}
+Return ONLY valid JSON:
+{{"topics": ["...", "...", "...", "...", "...", "..."]}}"""
+    raw, model_used = _call_llm(
+        "You are a viral YouTube Shorts creative strategist across many genres. Output valid JSON only.",
+        user_prompt,
+        api_key=api_key,
+        temperature=0.95,
+    )
+    data = _extract_json(raw)
+    return {"topics": data.get("topics", [])[:6], "genre": genre_key, "model_used": model_used}
+
+
+def generate_shorts_metadata(
+    topic: str,
+    scenes: list[dict],
+    language: str = "English",
+    api_key: Optional[str] = None,
+) -> dict:
+    """Generate 3 viral YouTube Shorts titles + concise description & hashtags for the finished clip."""
+    clean_topic = str(topic or "").strip() or "What happens next?"
+    lang_clean = str(language or "").strip()
+    lang_low = lang_clean.lower()
+    if lang_low:
+        is_vi = lang_low.startswith("vi") or "tiếng việt" in lang_low
+        lang_note = "Vietnamese" if is_vi else ("English" if lang_low.startswith("en") else lang_clean)
+    else:
+        is_vi = bool(
+            re.search(r"[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]", clean_topic, re.I)
+        )
+        lang_note = "Vietnamese" if is_vi else "English"
+    script_excerpt = " | ".join(
+        str(sc.get("narration") or "").strip()
+        for sc in (scenes or [])[:8]
+        if str(sc.get("narration") or "").strip()
+    )[:750]
+
+    prompt = (
+        f"Topic: \"{clean_topic}\"\n"
+        f"Story summary: {script_excerpt or clean_topic}\n"
+        f"REQUIRED Output language: {lang_note}\n\n"
+        f"STRICT RULE: Write ALL 3 titles and the caption STRICTLY in {lang_note}. "
+        f"Even if the Topic/Summary uses another language, translate and craft natural {lang_note} Shorts titles!\n"
+        "Create 3 high-CTR, scroll-stopping YouTube Shorts titles (<= 62 chars each, punchy curiosity/shock hook) "
+        "and 1 short viral caption + 5 relevant hashtags (must include #shorts).\n"
+        "Return ONLY valid JSON:\n"
+        "{\"titles\": [\"Title 1\", \"Title 2\", \"Title 3\"], "
+        "\"description\": \"Short hook caption... #shorts #science #whatif #animation #viral\"}"
+    )
+    try:
+        raw, model_used = _call_llm(
+            "You are a viral YouTube Shorts packaging strategist. Output valid JSON only.",
+            prompt,
+            api_key=api_key,
+            temperature=0.82,
+        )
+        data = _extract_json(raw)
+        titles = [str(x).strip() for x in (data.get("titles") or []) if str(x).strip()][:3]
+        desc = str(data.get("description") or "").strip()
+        if titles:
+            return {"titles": titles, "description": desc, "model_used": model_used}
+    except Exception:
+        pass
+
+    # Deterministic offline viral fallback when no API key / network fails
+    base = clean_topic.rstrip("?.! ")
+    if is_vi:
+        titles = [
+            f"{base[:48]} — Cái Kết Bất Ngờ!",
+            f"Điều Gì Xảy Ra Khi {base[:42]}?",
+            f"Đừng Thử: {base[:46]}!",
+        ]
+        desc = f"{clean_topic} 😱 Xem đến giây cuối để thấy cơ thể phản ứng thế nào! #shorts #kienthuc #hoathinh2d #giaitri #trending"
+    else:
+        titles = [
+            f"{base[:48]} (Shocking Ending!)",
+            f"What Actually Happens: {base[:36]}",
+            f"Never Do This: {base[:42]}!",
+        ]
+        desc = f"{clean_topic} 😱 Wait until the final second! #shorts #whatif #science #animation #viral"
+    return {"titles": titles, "description": desc, "model_used": "offline-pack"}
+
+
+def generate_storyboard(
+    topic: str,
+    num_scenes: int = 6,
+    language: str = "English",
+    character_desc: str = DEFAULT_CHARACTER,
+    api_key: Optional[str] = None,
+    style_preset: str = "cartoon2d",
+    system_rules: Optional[str] = None,
+    camera_plan: Optional[str] = None,
+) -> dict:
+    t0 = time.time()
+    num_scenes = max(3, min(20, int(num_scenes)))
+    extra_rules = f"\nAdditional user directing rules:\n{system_rules.strip()}" if system_rules and system_rules.strip() else ""
+    if camera_plan and camera_plan.strip():
+        extra_rules += f"\nMANDATORY SHOT-BY-SHOT CAMERA, SETTING & MOVEMENT PLAN (strictly follow each shot's exact location/setting, camera angle, and movement from S01 to S{num_scenes:02d} — never move S01 onto a ship/room if S01 describes open sea/valley/etc.):\n{camera_plan.strip()}"
+
+    themes_str = ", ".join(f'"{x}"' for x in WORLD_THEMES)
+    phys_str = ", ".join(f'"{x}"' for x in WORLD_PHYSICS)
+    shots_str = ", ".join(f'"{x}"' for x in SHOT_TYPES)
+    anims_str = ", ".join(f'"{x}"' for x in STICKMAN_ANIMS)
+    cams_str = ", ".join(f'"{x}"' for x in CAMERA_MOTIONS)
+    sfx_str = ", ".join(f'"{x}"' for x in SFX_CHOICES)
+
+    user_prompt = f"""Direct a {num_scenes}-scene layered 2D Cartoon YouTube Shorts episode about: "{topic}"
+Narration language: {language}
+
+Allowed world_theme values: {themes_str}
+Allowed world_physics values: {phys_str}
+Allowed shot_type values: {shots_str}
+Allowed stickman_anim values: {anims_str}, "none" (use "none" when the shot is inside the body/organs like human_body_inside, or a pure object/macro/diagram shot where a full-body stickman does NOT belong!)
+Allowed camera_motion values: {cams_str}
+Allowed sfx values: {sfx_str}
+
+Return ONLY valid JSON matching this schema:
+{{
+  "title": "Short catchy video title",
+  "scenes": [
+    {{
+      "scene_number": 1,
+      "title": "2-4 word scene title",
+      "narration": "Fast, punchy spoken voiceover for scene 1 in {language} (12-18 words, ~5-7 seconds spoken, concrete sensory/story details).",
+      "world_theme": "underwater_ocean",
+      "world_physics": "normal",
+      "fg_container": "none",
+      "water_level": "full_submerged",
+      "liquid_style": "ocean_deep",
+      "visual_callout": "skin_wrinkle",
+      "shot_type": "dutch_zoom",
+      "stickman_anim": "swim_tread",
+      "action_description": "Vùng vẫy đạp nước hoảng loạn giữa dòng nước sâu, nhìn lên mặt nước",
+      "facing": "front",
+      "camera_motion": "face_snap_zoom",
+      "sfx": "water_splash",
+      "bg_description": "sunlit clear deep lakebed with swaying green water plants, smooth stones, rising air bubbles, strictly no characters",
+      "asset_directives": {{
+        "rig_attachments": {{"back_wings": null, "back_pack": null, "hip_tail": null, "head_top": null, "face_front": null, "hand_dynamic": null}},
+        "animated_assets": [{{"keyword": "bubble", "motion": "rise_loop", "layer": "front", "density": "medium"}}],
+        "semantic_tags": ["underwater"]
+      }},
+      "bg_detail_hints": {{
+        "weather": null,
+        "special_elements": [],
+        "atmosphere": "calm",
+        "depth_focus": "mid",
+        "time_override": null
+      }},
+      "world_recipe": null
+    }}
+  ]
+}}
+For each scene, ALWAYS fill:
+1. "shot_type" & "camera_motion": Match cinematography to action ("wide" to establish vast location, "over_the_shoulder" to look past the character's back at a focal object/monster/horizon, "closeup"/"extreme_closeup" for big facial shock, "low_angle"/"worm_eye_up" for giant/towering scale, "high_angle"/"bird_eye_down" for falling/tiny/vulnerable, "rule_thirds_left"/"rule_thirds_right" for off-center 1/3 cinematic framing, "tracking" for running/flying/falling, "silhouette_backlit" for eerie mystery/twist, "dutch_zoom" for chaos).
+2. "action_description", "stickman_anim", "facing" ("front"|"side_right"|"side_left"|"back_ots"|"silhouette") & optional "stickman_x"/"stickman_y"/"stickman_end_x"/"stickman_end_y" (0.15-0.85): ALWAYS write concrete physical pose/movement choreography in "action_description" in {language} (e.g., running left->right, backflipping over gap, sneaking crouched, sitting resting chin in thought, superhero 3-point landing, tumbling spin freefall). Match stickman_anim: "walk_casual", "walk_sneak", "run_fast", "jump_leap", "backflip_spin", "freefall", "fall_tumble", "crawl_ground", "climb_ladder", "sit_think", "kneel_plead", "hero_landing", "pose_arms_crossed", "pose_victory_v", "kick_attack", "punch_combo", "dodge_lean", "fly_sky", etc.; use "freefall"/"fall_tumble" with y 0.26->0.76 for falling, "run_fast"/"walk_casual" with x 0.22->0.78 for horizontal travel, "fly_sky"/"climb_ladder" with y 0.72->0.32 for ascending, and "none" ONLY for internal body/organ shots!
+3. "asset_directives" and "bg_detail_hints". Keep world_theme and bg_detail_hints consistent across consecutive shots in the same location.
+4. "world_recipe": Set to null IF one of the standard world_theme presets already matches accurately; OTHERWISE compose ANY custom world by returning {{"shell": "interior_room|corridor|outdoor_open|elevated_deck|aerial_sky|underwater|organic_cavity", "wall_mat": "wood_planks|stone_brick|concrete|marble_tile|metal_rivets|flesh_tissue|none", "floor_mat": "wood_planks|stone_brick|concrete|marble_tile|metal_rivets|snow_ice|sand_dune|grass_earth|asphalt_road|water_surface|clouds_floor|none", "horizon": "city_skyline|mountain_peaks|ocean_waves|dense_forest|starfield_planet|volcano_crater|desert_dunes|storm_clouds|sunset_hills|none", "sky": "day_sunny|golden_sunset|starry_night|cyber_neon|storm_overcast|red_emergency", "arch_modules": ["0-3 from: arched_window,wooden_stairs,bricked_door,chandelier,torches_sconces,cobwebs,columns_pillars,shopfronts,neon_signs,modern_window,bookshelves,railings,lab_screens,ship_mast_sail,pipes_machinery,stalactites,vanity_mirror_crimson,cracks_debris"], "focal_props": [{{"query": "1-2 word English noun", "slot": "left_floor|right_floor|center_back|back_wall_left|back_wall_right|ceiling_center", "scale": 1.2}}]}}.
+Ensure there are EXACTLY {num_scenes} scenes with diverse narrative beats, NEVER repeating consecutive shot_type or camera_motion, while keeping world_theme faithful to the scene, and bg_description 100% rich & character-free."""
+
+    raw, model_used = _call_llm(STORYBOARD_SYSTEM_PROMPT + extra_rules, user_prompt, api_key=api_key, temperature=0.74)
+    data = _extract_json(raw)
+    raw_scenes = list(data.get("scenes", []) or [])
+    if not raw_scenes:
+        raise ValueError("AI returned an empty scenes list.")
+    if len(raw_scenes) < num_scenes:
+        # Guarantee exact num_scenes count when lite models truncate at 6 shots (follow-up continuation)
+        cont_prompt = (
+            f'Topic: "{topic}" ({language}). We already have scenes 1..{len(raw_scenes)}. '
+            f'Generate ONLY the remaining {num_scenes - len(raw_scenes)} scenes (scene_number {len(raw_scenes) + 1}..{num_scenes}) '
+            f'continuing the story smoothly to a dramatic finale, using the EXACT same JSON schema: {{"scenes": [...]}}.'
+            + (f"\nFollow camera_plan:\n{camera_plan.strip()}" if camera_plan and camera_plan.strip() else "")
+        )
+        try:
+            cont_raw, _ = _call_llm(STORYBOARD_SYSTEM_PROMPT + extra_rules, cont_prompt, api_key=api_key, temperature=0.72)
+            cont_scenes = _extract_json(cont_raw).get("scenes", [])
+            if isinstance(cont_scenes, list):
+                raw_scenes.extend(cont_scenes)
+        except Exception:
+            pass
+        # Deterministic top-up if still shorter (guarantees exact requested shot count)
+        plan_blocks = []
+        if camera_plan and camera_plan.strip():
+            plan_blocks = [
+                m.group(2).strip()
+                for m in re.finditer(r"\[S(\d+)\]\s*([\s\S]*?)(?=\n+\s*\[S\d+\]|$)", camera_plan, flags=re.IGNORECASE)
+            ]
+        while len(raw_scenes) < num_scenes:
+            k = len(raw_scenes)
+            prev_sc = dict(raw_scenes[-1])
+            cue_txt = plan_blocks[k] if k < len(plan_blocks) else prev_sc.get("action_description", "")
+            raw_scenes.append({
+                **prev_sc,
+                "scene_number": k + 1,
+                "title": f"Scene {k + 1}",
+                "action_description": cue_txt or prev_sc.get("action_description", ""),
+                "narration": cue_txt[:140] if cue_txt else prev_sc.get("narration", topic),
+            })
+
+    valid_themes = set(WORLD_THEMES)
+    valid_phys = set(WORLD_PHYSICS)
+    valid_shots = set(SHOT_TYPES)
+    valid_anims = set(STICKMAN_ANIMS)
+    valid_cams = set(CAMERA_MOTIONS)
+    valid_sfx = set(SFX_CHOICES)
+
+    fallback_shots = [
+        "wide", "over_the_shoulder", "extreme_closeup", "rule_thirds_left",
+        "worm_eye_up", "tracking", "rule_thirds_right", "bird_eye_down",
+        "closeup", "silhouette_backlit",
+    ]
+    fallback_cams = ["zoom_in_fast", "zoom_out", "zoom_in", "pan_right", "zoom_out_fast", "zoom_pulse", "pan_left", "shake"]
+    fallback_themes = [
+        "bedroom_night",
+        "kitchen_fridge",
+        "city_street",
+        "dining_room",
+        "work_office",
+        "science_lab",
+        "hospital_room",
+        "dramatic_void",
+    ]
+
+    scenes = []
+    stamp = int(time.time() * 1000) % 100000
+    premise = detect_episode_premise(topic, raw_scenes)
+    prev_shot, prev2_shot = None, None
+    prev_cam, prev2_cam = None, None
+    for idx, sc in enumerate(raw_scenes[:num_scenes], start=1):
+        raw_theme = str(sc.get("world_theme", "")).strip().lower()
+        raw_bg = str(sc.get("bg_description") or sc.get("background") or "").strip()
+        raw_narr = str(sc.get("narration", "")).strip()
+        raw_title = str(sc.get("title", f"Scene {idx}")).strip()
+        theme = _infer_best_theme(raw_theme, raw_bg, raw_narr, raw_title, topic, premise=premise)
+        if theme not in valid_themes:
+            theme = fallback_themes[(idx - 1) % len(fallback_themes)]
+
+        phys = str(sc.get("world_physics", "")).strip().lower()
+        if phys not in valid_phys:
+            phys = "spotlight_twist" if idx == num_scenes else "normal"
+
+        shot = str(sc.get("shot_type", "")).strip().lower()
+        if shot not in valid_shots or shot in (prev_shot, prev2_shot):
+            rotated_shots = fallback_shots[(idx - 1) % len(fallback_shots):] + fallback_shots[:(idx - 1) % len(fallback_shots)]
+            shot = next((s for s in rotated_shots if s not in (prev_shot, prev2_shot)), rotated_shots[0])
+
+        act_desc_raw = str(sc.get("action_description") or sc.get("visual_action") or "").strip()
+        anim = str(sc.get("stickman_anim", "")).strip().lower()
+        choreo_hint = resolve_action_from_description(f"{act_desc_raw} {raw_narr}", current_anim=(anim if anim in valid_anims or anim == "none" else None), index=idx - 1)
+        if anim != "none" and anim not in valid_anims:
+            anim = choreo_hint.get("stickman_anim") or ("shock_jump" if idx == 1 else ("idea_point" if idx == num_scenes else "panic_wave"))
+        elif anim in ("idle_breathe", "") and choreo_hint.get("stickman_anim") not in (None, "idle_breathe"):
+            anim = choreo_hint["stickman_anim"]
+
+        cam = str(sc.get("camera_motion", "")).strip().lower()
+        if cam not in valid_cams or cam in (prev_cam, prev2_cam):
+            rotated_cams = fallback_cams[(idx - 1) % len(fallback_cams):] + fallback_cams[:(idx - 1) % len(fallback_cams)]
+            cam = next((c for c in rotated_cams if c not in (prev_cam, prev2_cam)), rotated_cams[0])
+
+        prev2_shot, prev_shot = prev_shot, shot
+        prev2_cam, prev_cam = prev_cam, cam
+
+        sfx = str(sc.get("sfx", "whoosh")).strip().lower()
+        if sfx not in valid_sfx:
+            sfx = "whoosh"
+
+        bg_desc = _sanitize_bg_description(raw_bg, theme)
+        bg_prompt = generate_bg_prompt(bg_desc)
+        act_desc = str(sc.get("action_description") or sc.get("visual_action") or "").strip()
+        choreo_hint = resolve_action_from_description(f"{act_desc} {raw_narr}", current_anim=anim, index=idx - 1)
+        if not act_desc:
+            act_desc = f"{ANIM_PRESETS.get(anim, anim.replace('_', ' '))}"
+        v_action = act_desc
+        _, vid_prompt = build_scene_prompts(v_action, bg_desc, cam, character_desc, style_preset)
+
+        sfx_cues = (
+            [{"id": f"cue_{idx}_1", "type": sfx, "offset_s": 0.0, "anchor": "start", "volume": 0.45}]
+            if sfx != "none"
+            else []
+        )
+
+        layouts = ("A", "B", "C", "D")
+        layout_var = layouts[(idx - 1 + (stamp % 4)) % 4]
+        x_slots = (0.38, 0.50, 0.62, 0.50)
+        sx_pos = x_slots[(idx - 1) % len(x_slots)] if shot in ("wide", "high_angle", "medium") else 0.50
+        def _clamp_pos(val, default):
+            try:
+                return max(0.15, min(0.85, float(val))) if val is not None else default
+            except (TypeError, ValueError):
+                return default
+        sx_start = _clamp_pos(sc.get("stickman_x"), choreo_hint.get("stickman_x", sx_pos))
+        sy_start = _clamp_pos(sc.get("stickman_y"), choreo_hint.get("stickman_y", 0.67))
+        sx_end = _clamp_pos(sc.get("stickman_end_x"), choreo_hint.get("stickman_end_x"))
+        sy_end = _clamp_pos(sc.get("stickman_end_y"), choreo_hint.get("stickman_end_y"))
+        facing_val = str(sc.get("facing") or choreo_hint.get("facing") or "auto").strip().lower()
+        if facing_val not in ("auto", "front", "side_right", "side_left", "back_ots", "silhouette"):
+            facing_val = "auto"
+        tr_choices = ("cut_clean", "zoom_through", "whip_pan_left", "flash_cut", "whip_pan_right", "glitch_cut")
+        fx_choices = ("auto", "vignette_focus", "auto", "cinema_bars", "auto")
+
+        sc_obj = {
+            "id": f"scene_{idx}_{stamp}",
+            "scene_number": idx,
+            "title": raw_title,
+            "narration": raw_narr,
+            "action_description": act_desc,
+            "facing": facing_val,
+            "bg_mode": "vector_2d",
+            "bg_file": None,
+            "bg_description": bg_desc,
+            "bg_prompt": bg_prompt,
+            "bg_provider": "svg-modular-v3",
+            "visual_type": "cartoon2d",
+            "world_theme": theme,
+            "world_physics": phys,
+            "layout_variant": layout_var,
+            "lighting_mood": str(sc.get("lighting_mood") or "auto"),
+            "fg_container": str(sc.get("fg_container") or "auto"),
+            "water_level": str(sc.get("water_level") or "auto"),
+            "liquid_style": str(sc.get("liquid_style") or "auto"),
+            "visual_callout": str(sc.get("visual_callout") or "auto"),
+            "rig_attachments": sc.get("rig_attachments") if isinstance(sc.get("rig_attachments"), dict) else {},
+            "dynamic_prop": sc.get("dynamic_prop") if isinstance(sc.get("dynamic_prop"), dict) else None,
+            "asset_directives": sc.get("asset_directives") if isinstance(sc.get("asset_directives"), dict) else None,
+            "bg_detail_hints": sc.get("bg_detail_hints") if isinstance(sc.get("bg_detail_hints"), dict) else None,
+            "world_recipe": sc.get("world_recipe") if isinstance(sc.get("world_recipe"), dict) else None,
+            "bg_seed": (stamp + idx * 131) % 99999,
+            "shot_type": shot,
+            "stickman_anim": anim,
+            "stickman_x": sx_start,
+            "stickman_y": sy_start,
+            **({"stickman_end_x": sx_end} if sx_end is not None else {}),
+            **({"stickman_end_y": sy_end} if sy_end is not None else {}),
+            "stickman_scale": 1.05,
+            "camera_motion": cam,
+            "camera_fx": "cinema_bars" if idx == num_scenes else fx_choices[(idx - 1) % len(fx_choices)],
+            "transition_in": "cut_clean" if idx == 1 else tr_choices[(idx - 1) % len(tr_choices)],
+            "sfx": sfx,
+            "sfx_cues": sfx_cues,
+            "visual_action": v_action,
+            "background": bg_desc,
+            "image_prompt": bg_prompt,
+            "video_prompt": vid_prompt,
+        }
+        # Merge any AI-suggested asset IDs with deterministic context assets
+        llm_assets = sc.get("animated_assets")
+        inferred = infer_animated_assets(sc_obj)
+        if isinstance(llm_assets, list) and llm_assets:
+            valid_list = []
+            seen_ids = set()
+            for a in llm_assets:
+                aid = a if isinstance(a, str) else (a.get("asset") if isinstance(a, dict) else None)
+                if aid in VECTOR_ASSET_CATALOG and aid not in seen_ids:
+                    meta = VECTOR_ASSET_CATALOG[aid]
+                    seen_ids.add(aid)
+                    valid_list.append({
+                        "id": f"ast_{aid}",
+                        "asset": aid,
+                        "motion": (a.get("motion") if isinstance(a, dict) and a.get("motion") else meta["motion"]),
+                        "layer": (a.get("layer") if isinstance(a, dict) and a.get("layer") in ("behind", "front") else meta["layer"]),
+                        "y_band": meta["y_band"],
+                        "zone": meta["zone"],
+                        "size_mult": 1.0,
+                        "speed": 1.0,
+                    })
+            for inf in inferred:
+                if inf["asset"] not in seen_ids and len(valid_list) < 4:
+                    seen_ids.add(inf["asset"])
+                    valid_list.append(inf)
+            sc_obj["animated_assets"] = valid_list[:4]
+        else:
+            sc_obj["animated_assets"] = inferred
+
+        infer_story_staging(sc_obj, topic, premise=premise)
+        scenes.append(sc_obj)
+
+    from modules.vector_assets import assign_episode_assets
+    from modules.scene_architect import think_and_architect_episode
+
+    if camera_plan and camera_plan.strip():
+        apply_camera_plan_to_scenes(camera_plan, scenes)
+        final_cam_plan = camera_plan.strip()
+    else:
+        final_cam_plan = build_camera_motion_plan_text(scenes, language=language, topic=topic)
+
+    apply_episode_rig_and_props(topic, scenes, allow_network=True)
+    think_and_architect_episode(topic, scenes, api_key=api_key, use_ai=True)
+    assign_episode_assets(scenes)
+
+    return {
+        "title": str(data.get("title", topic)).strip(),
+        "scenes": scenes,
+        "camera_plan": final_cam_plan,
+        "model_used": model_used,
+        "elapsed_s": round(time.time() - t0, 2),
+    }

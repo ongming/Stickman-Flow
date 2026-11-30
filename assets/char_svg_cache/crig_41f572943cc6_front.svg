@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+      <path d="M376 410 Q442 384 434 322 Q408 358 364 374 Z" fill="#F4D03F" stroke="#141724" stroke-width="9" stroke-linejoin="round"/>
+      <ellipse cx="256" cy="408" rx="136" ry="44" fill="#1f2e22" stroke="#141724" stroke-width="11"/>
+      <ellipse cx="256" cy="370" rx="108" ry="38" fill="#2C4030" stroke="#141724" stroke-width="11"/>
+      <path d="M168 188 Q154 278 212 366 L300 366 Q358 278 344 188 Q256 122 168 188 Z" fill="#2C4030" stroke="#141724" stroke-width="12" stroke-linejoin="round"/>
+      <path d="M220 202 L292 202 L294 362 L218 362 Z" fill="#F4D03F" stroke="#141724" stroke-width="7"/>
+      <path d="M196 138 Q214 92 256 92 Q298 92 316 138 L296 178 Q256 196 216 178 Z" fill="#2C4030" stroke="#141724" stroke-width="11" stroke-linejoin="round"/>
+      <polygon points="228,176 236,198 244,178" fill="#fff" stroke="#141724" stroke-width="5"/><polygon points="268,178 276,198 284,176" fill="#fff" stroke="#141724" stroke-width="5"/>
+      <path d="M256 184 L256 226 M256 226 L242 246 M256 226 L270 246" fill="none" stroke="#ef4444" stroke-width="7" stroke-linecap="round"/>
+      <ellipse cx="228" cy="134" rx="14" ry="11" fill="#facc15" stroke="#141724" stroke-width="5"/><ellipse cx="284" cy="134" rx="14" ry="11" fill="#facc15" stroke="#141724" stroke-width="5"/><ellipse cx="228" cy="134" rx="4" ry="8" fill="#141724"/><ellipse cx="284" cy="134" rx="4" ry="8" fill="#141724"/>
+    </svg>

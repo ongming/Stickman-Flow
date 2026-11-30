@@ -1,0 +1,1720 @@
+"""
+svg_vector_engine.py — v3 Pro Modular Human-Scale Vector Scene Engine
+24 Worlds x 4 Sub-Layouts (A/B/C/D) x 6 Lighting Moods x Seeded Procedural Variation:
+  - Calibrated to Human-Scale Metrics on 1080x1920:
+      * Indoor (1m = 205px, actor 360px): desk y=1300 (160px), shelves/fridge/doors 390-430px
+      * Outdoor (1m = 162px, actor 285px): buildings 1500px+, shopfronts 310px, lamps 490px
+  - Clean Vector Layer: NO baked animated sprites (animated_assets are composited live)
+  - Rasterizes via resvg-py (Rust SVG) with LRU caching
+"""
+
+from collections import OrderedDict
+import hashlib
+import io
+import json
+import math
+from pathlib import Path
+import random
+import re
+import threading
+from typing import Callable, Optional
+from xml.sax.saxutils import escape as xml_esc
+
+import numpy as np
+from PIL import Image
+import resvg_py
+
+_SVG_RASTER_CACHE: OrderedDict[str, Image.Image] = OrderedDict()
+_SVG_CACHE_LOCK = threading.Lock()
+_MAX_CACHE_ITEMS = 72
+
+INK = "#141724"
+
+LIGHTING_MOODS = {
+    "auto": "Tự động theo kịch bản",
+    "day_sunny": "Ban ngày nắng đẹp",
+    "morning_sun": "Nắng ban mai chiếu cửa sổ",
+    "golden_sunset": "Hoàng hôn ấm áp",
+    "starry_night": "Đêm ngàn sao",
+    "3am_dark": "Đêm khuya 3h sáng (Tối mờ)",
+    "backlit_nightmare": "Ngược sáng rùng rợn",
+    "cyber_neon": "Đêm Neon rực rỡ",
+    "storm_overcast": "Trời giông u ám",
+    "red_emergency": "Báo động đỏ / Nóng gắt",
+}
+
+LAYOUT_VARIANTS = ("A", "B", "C", "D")
+
+
+def _check_cancel(cancel_event: Optional[threading.Event]) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("Stopped by user")
+
+
+def render_svg_string_to_pil(svg_text: str, width: int, height: int) -> Image.Image:
+    png_bytes = resvg_py.svg_to_bytes(svg_string=svg_text, width=int(width), height=int(height))
+    with Image.open(io.BytesIO(png_bytes)) as im:
+        rgba = im.convert("RGBA")
+        if rgba.size != (width, height):
+            rgba = rgba.resize((width, height), Image.Resampling.LANCZOS)
+        return rgba
+
+
+def _add_subtle_grain(img: Image.Image) -> Image.Image:
+    arr = np.asarray(img, dtype=np.int16)
+    H, W = arr.shape[:2]
+    rng = np.random.default_rng(42)
+    noise = rng.integers(-3, 4, size=(H, W, 1), dtype=np.int16)
+    rgb = np.clip(arr[:, :, :3] + noise, 0, 255).astype(np.uint8)
+    out = np.dstack([rgb, arr[:, :, 3].astype(np.uint8)])
+    return Image.fromarray(out, mode="RGBA")
+
+
+def _detect_lighting_mood(scene: Optional[dict], theme: str) -> str:
+    if scene:
+        explicit = str(scene.get("lighting_mood") or "auto").strip().lower()
+        if explicit in LIGHTING_MOODS and explicit != "auto":
+            return explicit
+        from modules.foreground_rig import has_kw
+        text = f"{scene.get('bg_description', '')} {scene.get('title', '')} {scene.get('narration', '')}".lower()
+        if has_kw(text, ("ngược sáng", "backlit", "silhouette", "ảo thị", "bóng thù lù")):
+            return "backlit_nightmare"
+        if has_kw(text, ("3 giờ sáng", "3am", "3 am", "không ngủ", "tối mờ", "âm u", "tĩnh lặng", "màn đêm")):
+            return "3am_dark"
+        if has_kw(text, ("nắng ban mai", "ban mai", "morning sunlight", "morning sun", "chiếu qua cửa sổ")):
+            return "morning_sun"
+        if has_kw(text, ("neon", "cyber", "cyberpunk", "hologram", "club", "arcade", "rực rỡ")):
+            return "cyber_neon"
+        if has_kw(text, ("morning", "tomorrow morning", "woke up", "sunrise", "daylight", "buổi sáng", "sáng mai", "ban ngày", "thức dậy")):
+            return "day_sunny"
+        if has_kw(text, ("star", "stars", "milky way", "midnight", "moon", "night", "dark sky", "ngàn sao", "nửa đêm", "trăng", "đêm")):
+            return "starry_night"
+        if has_kw(text, ("sunset", "dusk", "evening", "hoàng hôn", "chiều tà")):
+            return "golden_sunset"
+        if has_kw(text, ("storm", "rain", "raining", "thunder", "overcast", "gloomy", "bão", "mưa", "u ám")):
+            return "storm_overcast"
+        if has_kw(text, ("emergency", "alarm", "lava", "volcano", "apocalypse", "báo động", "dung nham")):
+            return "red_emergency"
+
+    if theme in ("bedroom_night", "outer_space", "dramatic_void", "haunted_mansion", "pitch_black_void", "inside_brain", "bloodstream", "stomach_interior", "lungs_airway", "cellular_micro"):
+        return "starry_night"
+    if theme in ("cyberpunk_alley", "rooftop_skyline"):
+        return "cyber_neon"
+    if theme in ("volcano_lava", "underground_bunker"):
+        return "red_emergency"
+    if theme == "desert_heat":
+        return "golden_sunset"
+    return "day_sunny"
+
+
+def _resolve_perspective_mode(scene: Optional[dict], theme: str) -> str:
+    if not scene:
+        return "eye_level"
+    shot = str(scene.get("shot_type") or "medium").lower()
+    txt = f"{scene.get('narration') or ''} {scene.get('action_description') or ''} {scene.get('title') or ''}".lower()
+    if shot == "over_the_shoulder" and theme in ("work_office", "bedroom_night", "living_room", "school_classroom") and any(k in txt for k in ("bàn", "desk", "table", "cà phê", "giấy")):
+        return "top_desk"
+    if shot in ("bird_eye_down", "high_angle"):
+        return "high_floor"
+    if shot in ("worm_eye_up", "low_angle", "silhouette_backlit"):
+        return "low_dramatic"
+    return "eye_level"
+
+
+def _svg_room_lighting_overlay(mood: str, theme: str, floor_y: int = 1460) -> str:
+    if theme in ("inside_brain", "bloodstream", "stomach_interior", "lungs_airway", "cellular_micro", "human_body_inside"):
+        return ""
+    if mood == "3am_dark":
+        return (
+            '<rect x="0" y="0" width="1080" height="1920" fill="#020617" fill-opacity="0.54"/>'
+            '<radialGradient id="dimNightCone" cx="50%" cy="62%" r="48%"><stop offset="0%" stop-color="#38bdf8" stop-opacity="0.10"/><stop offset="100%" stop-color="#020617" stop-opacity="0.22"/></radialGradient>'
+            '<rect x="0" y="0" width="1080" height="1920" fill="url(#dimNightCone)"/>'
+        )
+    if mood == "backlit_nightmare":
+        return (
+            '<rect x="0" y="0" width="1080" height="1920" fill="#03040a" fill-opacity="0.72"/>'
+            f'<radialGradient id="backlitRim" cx="50%" cy="{int((floor_y - 180) / 1920 * 100)}%" r="46%">'
+            '<stop offset="0%" stop-color="#e2e8f0" stop-opacity="0.34"/>'
+            '<stop offset="45%" stop-color="#475569" stop-opacity="0.16"/>'
+            '<stop offset="100%" stop-color="#000000" stop-opacity="0"/></radialGradient>'
+            '<rect x="0" y="0" width="1080" height="1920" fill="url(#backlitRim)"/>'
+        )
+    if mood == "morning_sun":
+        return (
+            '<polygon points="650,740 940,740 1080,1920 120,1920" fill="#fef08a" fill-opacity="0.24"/>'
+            '<polygon points="680,760 910,760 960,1920 260,1920" fill="#fef9c3" fill-opacity="0.18"/>'
+        )
+    return ""
+
+
+def _resolve_layout_and_seed(scene: Optional[dict]) -> tuple[str, int]:
+    if not scene:
+        return "A", 101
+    seed = int(scene.get("bg_seed") or scene.get("image_seed") or (int(scene.get("scene_number") or 1) * 37))
+    lv = str(scene.get("layout_variant") or "auto").strip().upper()
+    if lv in LAYOUT_VARIANTS:
+        return lv, seed
+    snum = int(scene.get("scene_number") or 1)
+    idx = (snum - 1 + (seed % 4)) % 4
+    return LAYOUT_VARIANTS[idx], seed
+
+
+def _sky_palette(mood: str) -> tuple[str, str, str, bool]:
+    """Return (top_hex, mid_hex, bot_hex, is_night_or_dark)."""
+    return {
+        "day_sunny":      ("#1d6fe8", "#6ac2fc", "#dff1ff", False),
+        "golden_sunset":  ("#3b1d5e", "#d95b52", "#ffbe6b", False),
+        "starry_night":   ("#060919", "#101b3d", "#1c2e59", True),
+        "cyber_neon":     ("#070618", "#1a1040", "#381259", True),
+        "storm_overcast": ("#1e293b", "#475569", "#7d8da1", True),
+        "red_emergency":  ("#24070c", "#5e111a", "#9e2324", True),
+    }.get(mood, ("#1d6fe8", "#6ac2fc", "#dff1ff", False))
+
+
+def _svg_cloud(cx: int, cy: int, scale: float, color: str, opacity: float) -> str:
+    w, h = int(160 * scale), int(70 * scale)
+    return (
+        f'<ellipse cx="{cx}" cy="{cy}" rx="{w}" ry="{h}" fill="{color}" fill-opacity="{opacity}"/>'
+        f'<ellipse cx="{cx - int(60 * scale)}" cy="{cy + int(20 * scale)}" rx="{int(100 * scale)}" ry="{int(50 * scale)}" fill="{color}" fill-opacity="{opacity}"/>'
+        f'<ellipse cx="{cx + int(60 * scale)}" cy="{cy + int(15 * scale)}" rx="{int(90 * scale)}" ry="{int(45 * scale)}" fill="{color}" fill-opacity="{opacity}"/>'
+    )
+
+
+def _svg_sky_v2(mood: str, rng: random.Random, floor_y: int = 1450) -> str:
+    top, mid, bot, is_dark = _sky_palette(mood)
+    out = [
+        f'<rect x="0" y="0" width="1080" height="{floor_y}" fill="url(#skyG)"/>',
+    ]
+    if mood == "day_sunny":
+        sx = rng.randint(180, 900)
+        out.append(f'<circle cx="{sx}" cy="220" r="130" fill="#fde047" fill-opacity="0.18"/>')
+        out.append(f'<circle cx="{sx}" cy="220" r="88" fill="#fde047" fill-opacity="0.95" stroke="{INK}" stroke-width="4"/>')
+        # Diagonal volumetric god rays
+        out.append(f'<polygon points="{sx - 40},220 {sx + 40},220 {sx + 260},{floor_y} {sx - 180},{floor_y}" fill="#fef08a" fill-opacity="0.06"/>')
+        out.append(f'<polygon points="{sx - 15},220 {sx + 75},220 {sx + 480},{floor_y} {sx + 120},{floor_y}" fill="#fef08a" fill-opacity="0.04"/>')
+        for cx, cy, scale in [(200, 320, 1.0), (540, 180, 1.3), (820, 400, 0.8)]:
+            out.append(_svg_cloud(cx, cy, scale, "#ffffff", 0.88))
+    elif mood == "golden_sunset":
+        sx = rng.randint(280, 780)
+        sun_y = min(1380, floor_y - 70)
+        out.append(f'<ellipse cx="{sx}" cy="{sun_y}" rx="220" ry="90" fill="#fb923c" fill-opacity="0.30"/>')
+        out.append(f'<ellipse cx="{sx}" cy="{sun_y}" rx="140" ry="60" fill="#f97316" fill-opacity="0.90"/>')
+        out.append(f'<polygon points="{sx - 90},{sun_y} {sx + 90},{sun_y} {sx + 380},0 {sx - 380},0" fill="#fdba74" fill-opacity="0.07"/>')
+        for cx, cy in [(180, 900), (680, 780), (900, 1050)]:
+            out.append(f'<ellipse cx="{cx}" cy="{cy}" rx="180" ry="28" fill="#fdba74" fill-opacity="0.55"/>')
+    elif mood in ("starry_night", "cyber_neon"):
+        out.append('<ellipse cx="540" cy="420" rx="680" ry="220" transform="rotate(-22 540 420)" fill="#6366f1" fill-opacity="0.10"/>')
+        for _ in range(90):
+            sx = rng.randint(14, 1066)
+            sy = rng.randint(16, int(floor_y * 0.78))
+            sr = rng.choice((1.8, 2.2, 3.0, 3.8, 4.6))
+            op = rng.uniform(0.45, 0.98)
+            col = rng.choice(("#ffffff", "#fef9c3", "#bae6fd", "#e9d5ff"))
+            out.append(f'<circle cx="{sx}" cy="{sy}" r="{sr:.1f}" fill="{col}" fill-opacity="{op:.2f}"/>')
+        if mood == "starry_night":
+            mx = rng.randint(180, 880)
+            my = rng.randint(160, 290)
+            out.append(f'<circle cx="{mx}" cy="{my}" r="82" fill="#93c5fd" fill-opacity="0.16"/>')
+            out.append(f'<circle cx="{mx}" cy="{my}" r="62" fill="#f1f5f9" fill-opacity="0.95"/>')
+            out.append(f'<circle cx="{mx + 24}" cy="{my - 14}" r="54" fill="{top}"/>')
+        else:
+            for bx in (200, 540, 880):
+                out.append(f'<polygon points="{bx - 20},{floor_y} {bx + 20},{floor_y} {bx + 8},0 {bx - 8},0" fill="white" fill-opacity="0.04"/>')
+    elif mood == "storm_overcast":
+        for cx, cy, rx, ry in [(200, 180, 340, 110), (500, 120, 420, 130), (800, 200, 360, 100), (350, 300, 500, 120)]:
+            out.append(f'<ellipse cx="{cx}" cy="{cy}" rx="{rx}" ry="{ry}" fill="#334155" fill-opacity="0.82"/>')
+        lx = rng.randint(300, 780)
+        out.append(f'<polyline points="{lx},180 {lx - 28},480 {lx + 14},480 {lx - 18},820" fill="none" stroke="#fde047" stroke-width="4" stroke-opacity="0.75"/>')
+    elif mood == "red_emergency":
+        out.append('<rect x="0" y="0" width="1080" height="1920" fill="#991b1b" fill-opacity="0.20"/>')
+    return "\n".join(out)
+
+
+def _svg_sky_backdrop(mood: str, rng: random.Random, floor_y: int = 1450) -> str:
+    return _svg_sky_v2(mood, rng, floor_y)
+
+
+def _svg_perspective_room(
+    wall_top: str,
+    wall_bot: str,
+    side_col: str,
+    floor_top: str,
+    floor_bot: str,
+    trim_col: str = "#1c2234",
+    tile_lines: bool = False,
+    floor_y: int = 1460,
+) -> str:
+    floor_lines = []
+    floor_h = max(240, 1920 - floor_y)
+    for fx in range(-360, 1480, 180):
+        tx = 540 + (fx - 540) * 0.62
+        floor_lines.append(
+            f'<line x1="{tx:.1f}" y1="{floor_y}" x2="{fx:.1f}" y2="1920" stroke="#000000" stroke-opacity="0.20" stroke-width="3"/>'
+        )
+    if tile_lines:
+        for frac in (0.20, 0.45, 0.72):
+            fy = int(floor_y + floor_h * frac)
+            floor_lines.append(
+                f'<line x1="0" y1="{fy}" x2="1080" y2="{fy}" stroke="#000000" stroke-opacity="0.16" stroke-width="3"/>'
+            )
+    side_in_y = max(60, floor_y - 82)
+    return f"""
+    <rect x="0" y="0" width="1080" height="{floor_y}" fill="url(#backWallG)"/>
+    <polygon points="0,0 1080,0 1080,26 0,26" fill="{trim_col}" fill-opacity="0.35"/>
+    <polygon points="360,0 720,0 920,{floor_y} 160,{floor_y}" fill="#fef9c3" fill-opacity="0.06"/>
+    <polygon points="0,0 108,82 108,{side_in_y} 0,{floor_y}" fill="{side_col}" fill-opacity="0.45"/>
+    <polygon points="1080,0 972,82 972,{side_in_y} 1080,{floor_y}" fill="{side_col}" fill-opacity="0.45"/>
+    <line x1="108" y1="82" x2="108" y2="{side_in_y}" stroke="{INK}" stroke-opacity="0.24" stroke-width="3"/>
+    <line x1="972" y1="82" x2="972" y2="{side_in_y}" stroke="{INK}" stroke-opacity="0.24" stroke-width="3"/>
+    <rect x="0" y="{floor_y-26}" width="1080" height="26" fill="{trim_col}" stroke="{INK}" stroke-width="5"/>
+    <rect x="0" y="{floor_y}" width="1080" height="{floor_h}" fill="url(#floorG)"/>
+    <line x1="0" y1="{floor_y}" x2="1080" y2="{floor_y}" stroke="{INK}" stroke-width="6"/>
+    {''.join(floor_lines)}
+    """
+
+
+def _svg_window(x: int, y: int, w: int, h: int, mood: str, rng: random.Random, blinds: bool = False) -> str:
+    top, _, bot, is_dark = _sky_palette(mood)
+    pane = [
+        f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="12" fill="{top}" stroke="{INK}" stroke-width="6"/>',
+        f'<rect x="{x+10}" y="{y+10}" width="{w-20}" height="{h-20}" rx="6" fill="{bot}" fill-opacity="0.32"/>',
+    ]
+    if is_dark:
+        for _ in range(18):
+            sx = rng.randint(x + 18, x + w - 18)
+            sy = rng.randint(y + 18, y + h - 40)
+            pane.append(f'<circle cx="{sx}" cy="{sy}" r="2.5" fill="#fef9c3"/>')
+        pane.append(f'<circle cx="{x + w - 58}" cy="{y + 62}" r="24" fill="#fef08a"/>')
+    else:
+        # Distant skyline / clouds inside window
+        pane.append(f'<rect x="{x+18}" y="{y+h-95}" width="46" height="85" fill="#64748b" fill-opacity="0.55"/>')
+        pane.append(f'<rect x="{x+74}" y="{y+h-135}" width="56" height="125" fill="#475569" fill-opacity="0.55"/>')
+        pane.append(f'<rect x="{x+142}" y="{y+h-105}" width="52" height="95" fill="#64748b" fill-opacity="0.55"/>')
+    if blinds:
+        for by in range(y + 16, y + int(h * 0.48), 18):
+            pane.append(f'<line x1="{x+8}" y1="{by}" x2="{x+w-8}" y2="{by}" stroke="#e2e8f0" stroke-width="5"/>')
+    pane.append(f'<line x1="{x + w//2}" y1="{y}" x2="{x + w//2}" y2="{y + h}" stroke="{INK}" stroke-width="5"/>')
+    pane.append(f'<line x1="{x}" y1="{y + h//2}" x2="{x + w}" y2="{y + h//2}" stroke="{INK}" stroke-width="5"/>')
+    return "\n".join(pane)
+
+
+def _svg_bookshelf(x: int, floor_y: int, w: int, h: int, rng: random.Random) -> str:
+    """Human-scale bookshelf (390-430px tall = 1.9m-2.1m!)."""
+    top_y = floor_y - h
+    cols = ["#ef4444", "#3b82f6", "#eab308", "#22c55e", "#a855f7", "#ec4899"]
+    out = [
+        f'<rect x="{x}" y="{top_y}" width="{w}" height="{h}" rx="10" fill="#7c4a2d" stroke="{INK}" stroke-width="6"/>',
+    ]
+    rows = 4
+    rh = (h - 24) / rows
+    for r in range(rows):
+        sy = top_y + 12 + r * rh
+        out.append(f'<rect x="{x+12}" y="{sy+4:.1f}" width="{w-24}" height="{rh-10:.1f}" fill="#4a2b18"/>')
+        bx = x + 20
+        while bx < x + w - 34:
+            bw = rng.randint(16, 26)
+            bh = rng.randint(int(rh * 0.58), int(rh * 0.82))
+            bc = rng.choice(cols)
+            out.append(f'<rect x="{bx}" y="{sy + rh - 8 - bh:.1f}" width="{bw}" height="{bh}" rx="3" fill="{bc}" stroke="{INK}" stroke-width="2.5"/>')
+            bx += bw + 4
+    return "\n".join(out)
+
+
+def _svg_desk_and_chair(desk_x: int, desk_w: int, floor_y: int, chair_x: int, rng: random.Random) -> str:
+    """Human-scale waist-high desk + detailed ergonomic rolling chair, keyboard, mouse, paper stacks & pen cup."""
+    desk_y = floor_y - 160  # 1300px = 0.78m waist height!
+    out = [
+        # Rolling Ergonomic Swivel Chair (headrest, mesh backrest, armrests, seat & 5-star caster wheels)
+        f'<rect x="{chair_x - 30}" y="{floor_y - 252}" width="60" height="24" rx="10" fill="#1e293b" stroke="{INK}" stroke-width="4"/>',
+        f'<rect x="{chair_x - 48}" y="{floor_y - 224}" width="96" height="114" rx="18" fill="#334155" stroke="{INK}" stroke-width="5"/>',
+        f'<rect x="{chair_x - 36}" y="{floor_y - 210}" width="72" height="84" rx="12" fill="#475569"/>',
+        f'<rect x="{chair_x - 58}" y="{floor_y - 134}" width="16" height="44" rx="6" fill="#1e293b" stroke="{INK}" stroke-width="4"/>',
+        f'<rect x="{chair_x + 42}" y="{floor_y - 134}" width="16" height="44" rx="6" fill="#1e293b" stroke="{INK}" stroke-width="4"/>',
+        f'<rect x="{chair_x - 52}" y="{floor_y - 108}" width="104" height="22" rx="8" fill="#1e293b" stroke="{INK}" stroke-width="4.5"/>',
+        f'<rect x="{chair_x - 9}" y="{floor_y - 86}" width="18" height="62" fill="#64748b" stroke="{INK}" stroke-width="4"/>',
+        f'<path d="M{chair_x},{floor_y - 28} L{chair_x - 52},{floor_y - 10} M{chair_x},{floor_y - 28} L{chair_x + 52},{floor_y - 10}" stroke="#1e293b" stroke-width="9" stroke-linecap="round"/>',
+        f'<circle cx="{chair_x - 54}" cy="{floor_y - 7}" r="8" fill="#0f172a" stroke="{INK}" stroke-width="3"/>',
+        f'<circle cx="{chair_x}" cy="{floor_y - 7}" r="8" fill="#0f172a" stroke="{INK}" stroke-width="3"/>',
+        f'<circle cx="{chair_x + 54}" cy="{floor_y - 7}" r="8" fill="#0f172a" stroke="{INK}" stroke-width="3"/>',
+        # Under-desk shadow & side drawer cabinet + wastebasket
+        f'<rect x="{desk_x + 18}" y="{desk_y + 22}" width="{desk_w - 36}" height="138" fill="#05070e" fill-opacity="0.16"/>',
+        f'<rect x="{desk_x + 18}" y="{desk_y + 22}" width="26" height="138" fill="#475569" stroke="{INK}" stroke-width="5"/>',
+        f'<rect x="{desk_x + desk_w - 134}" y="{desk_y + 22}" width="116" height="138" rx="6" fill="#64748b" stroke="{INK}" stroke-width="5"/>',
+        f'<line x1="{desk_x + desk_w - 122}" y1="{desk_y + 68}" x2="{desk_x + desk_w - 30}" y2="{desk_y + 68}" stroke="{INK}" stroke-width="4"/>',
+        f'<line x1="{desk_x + desk_w - 122}" y1="{desk_y + 114}" x2="{desk_x + desk_w - 30}" y2="{desk_y + 114}" stroke="{INK}" stroke-width="4"/>',
+        f'<rect x="{desk_x + desk_w - 86}" y="{desk_y + 40}" width="24" height="8" rx="3" fill="#cbd5e1"/>',
+        f'<rect x="{desk_x + desk_w - 86}" y="{desk_y + 86}" width="24" height="8" rx="3" fill="#cbd5e1"/>',
+        # Mesh trash bin under desk
+        f'<polygon points="{desk_x + 62},{floor_y - 68} {desk_x + 114},{floor_y - 68} {desk_x + 106},{floor_y - 4} {desk_x + 70},{floor_y - 4}" fill="#475569" stroke="{INK}" stroke-width="4"/>',
+        # Desk tabletop (y=1300)
+        f'<rect x="{desk_x}" y="{desk_y}" width="{desk_w}" height="24" rx="6" fill="#c48a58" stroke="{INK}" stroke-width="5.5"/>',
+        # Dual monitors ON desk + sticky notes
+        f'<rect x="{desk_x + 70}" y="{desk_y - 108}" width="166" height="96" rx="8" fill="#1e293b" stroke="{INK}" stroke-width="5"/>',
+        f'<rect x="{desk_x + 80}" y="{desk_y - 98}" width="146" height="76" rx="4" fill="#38bdf8"/>',
+        f'<rect x="{desk_x + 144}" y="{desk_y - 12}" width="18" height="12" fill="#64748b" stroke="{INK}" stroke-width="3"/>',
+        f'<rect x="{desk_x + 252}" y="{desk_y - 102}" width="150" height="90" rx="8" fill="#1e293b" stroke="{INK}" stroke-width="5"/>',
+        f'<rect x="{desk_x + 262}" y="{desk_y - 92}" width="130" height="70" rx="4" fill="#818cf8"/>',
+        f'<rect x="{desk_x + 318}" y="{desk_y - 12}" width="18" height="12" fill="#64748b" stroke="{INK}" stroke-width="3"/>',
+        f'<rect x="{desk_x + 220}" y="{desk_y - 94}" width="22" height="22" rx="2" fill="#fde047" stroke="{INK}" stroke-width="2.5"/>',
+        # Keyboard, mouse & paper stack + pen holder on desk
+        f'<rect x="{desk_x + 135}" y="{desk_y - 8}" width="110" height="9" rx="3" fill="#334155" stroke="{INK}" stroke-width="3"/>',
+        f'<ellipse cx="{desk_x + 268}" cy="{desk_y - 5}" rx="12" ry="6" fill="#475569" stroke="{INK}" stroke-width="3"/>',
+        f'<rect x="{desk_x + 16}" y="{desk_y - 26}" width="44" height="26" rx="2" fill="#f8fafc" stroke="{INK}" stroke-width="3.5"/>',
+        f'<line x1="{desk_x + 16}" y1="{desk_y - 17}" x2="{desk_x + 60}" y2="{desk_y - 17}" stroke="#94a3b8" stroke-width="2.5"/>',
+        f'<line x1="{desk_x + 16}" y1="{desk_y - 9}" x2="{desk_x + 60}" y2="{desk_y - 9}" stroke="#94a3b8" stroke-width="2.5"/>',
+        # Pen cup + pens + coffee mug
+        f'<rect x="{desk_x + desk_w - 118}" y="{desk_y - 32}" width="22" height="32" rx="3" fill="#0ea5e9" stroke="{INK}" stroke-width="3.5"/>',
+        f'<line x1="{desk_x + desk_w - 112}" y1="{desk_y - 32}" x2="{desk_x + desk_w - 116}" y2="{desk_y - 48}" stroke="#ef4444" stroke-width="4" stroke-linecap="round"/>',
+        f'<line x1="{desk_x + desk_w - 104}" y1="{desk_y - 32}" x2="{desk_x + desk_w - 101}" y2="{desk_y - 46}" stroke="#facc15" stroke-width="4" stroke-linecap="round"/>',
+        # Desk lamp
+        f'<path d="M{desk_x + desk_w - 50},{desk_y} L{desk_x + desk_w - 34},{desk_y - 95} L{desk_x + desk_w - 78},{desk_y - 110}" fill="none" stroke="#475569" stroke-width="8" stroke-linecap="round"/>',
+        f'<polygon points="{desk_x + desk_w - 96},{desk_y - 118} {desk_x + desk_w - 60},{desk_y - 104} {desk_x + desk_w - 84},{desk_y - 84}" fill="#facc15" stroke="{INK}" stroke-width="4"/>',
+    ]
+    return "\n".join(out)
+
+
+def _svg_potted_plant(cx: int, floor_y: int, scale: float = 1.0) -> str:
+    pw = int(68 * scale)
+    ph = int(64 * scale)
+    return f'''
+      <polygon points="{cx-pw//2},{floor_y-ph} {cx+pw//2},{floor_y-ph} {cx+int(pw*0.38)},{floor_y} {cx-int(pw*0.38)},{floor_y}" fill="#c25e3e" stroke="{INK}" stroke-width="5"/>
+      <ellipse cx="{cx-26*scale:.0f}" cy="{floor_y-ph-34*scale:.0f}" rx="{28*scale:.0f}" ry="{16*scale:.0f}" transform="rotate(-32 {cx-26*scale:.0f} {floor_y-ph-34*scale:.0f})" fill="#22c55e" stroke="{INK}" stroke-width="4.5"/>
+      <ellipse cx="{cx+26*scale:.0f}" cy="{floor_y-ph-34*scale:.0f}" rx="{28*scale:.0f}" ry="{16*scale:.0f}" transform="rotate(32 {cx+26*scale:.0f} {floor_y-ph-34*scale:.0f})" fill="#16a34a" stroke="{INK}" stroke-width="4.5"/>
+      <ellipse cx="{cx}" cy="{floor_y-ph-54*scale:.0f}" rx="{18*scale:.0f}" ry="{38*scale:.0f}" fill="#4ade80" stroke="{INK}" stroke-width="4.5"/>
+    '''
+
+
+def _svg_outdoor_tree(cx: int, ground_y: int, h: int, col: str, hi: str) -> str:
+    """Human-scale tree (420-540px tall vs 285px outdoor stickman!)."""
+    trunk_h = int(h * 0.42)
+    r = int(h * 0.28)
+    cy = ground_y - trunk_h - int(r * 0.55)
+    return f'''
+      <rect x="{cx - 18}" y="{ground_y - trunk_h}" width="36" height="{trunk_h}" rx="8" fill="#6d432a" stroke="{INK}" stroke-width="5"/>
+      <circle cx="{cx - int(r*0.48)}" cy="{cy + int(r*0.25)}" r="{int(r*0.72)}" fill="{col}" stroke="{INK}" stroke-width="5"/>
+      <circle cx="{cx + int(r*0.48)}" cy="{cy + int(r*0.25)}" r="{int(r*0.72)}" fill="{col}" stroke="{INK}" stroke-width="5"/>
+      <circle cx="{cx}" cy="{cy - int(r*0.18)}" r="{r}" fill="{hi}" stroke="{INK}" stroke-width="5"/>
+    '''
+
+
+def _svg_city_building(
+    x: int,
+    w: int,
+    ground_y: int,
+    body_col: str,
+    accent_col: str,
+    mood: str,
+    rng: random.Random,
+    shop_label: str = "CAFE",
+    awning_col: str = "#ef4444",
+) -> str:
+    """
+    Human-scale multi-story building (extends off top of frame y=-60..1450)
+    with 310px-tall ground-floor shopfront (taller than 285px actor!).
+    """
+    is_dark = mood in ("starry_night", "cyber_neon", "red_emergency")
+    out = [
+        f'<rect x="{x}" y="-40" width="{w}" height="{ground_y + 40}" fill="{body_col}" stroke="{INK}" stroke-width="6"/>',
+        # Side architectural shadow
+        f'<rect x="{x + w - 28}" y="-40" width="28" height="{ground_y + 40}" fill="#000000" fill-opacity="0.14"/>',
+    ]
+    # Rooftop water tower & AC unit cluster
+    wt_x = x + w - 72
+    out.append(f'<rect x="{wt_x}" y="8" width="48" height="58" rx="6" fill="#475569" stroke="{INK}" stroke-width="4"/>')
+    out.append(f'<polygon points="{wt_x - 6},8 {wt_x + 54},8 {wt_x + 24},-32" fill="#334155" stroke="{INK}" stroke-width="4"/>')
+    for ac_i in range(rng.randint(1, 3)):
+        ac_x = x + 18 + ac_i * 54
+        if ac_x + 40 < wt_x:
+            out.append(f'<rect x="{ac_x}" y="18" width="40" height="28" rx="4" fill="#64748b" stroke="{INK}" stroke-width="3"/>')
+
+    # Upper floor windows (290px per story) + plant variety
+    cols = max(2, (w - 48) // 82)
+    win_w = 46
+    gap = (w - cols * win_w) / (cols + 1)
+    win_rows = list(range(120, ground_y - 360, 220))
+    for r_idx, wy in enumerate(win_rows):
+        for c in range(cols):
+            wx = x + gap + c * (win_w + gap)
+            lit = rng.random() < (0.65 if is_dark else 0.25)
+            wcol = "#fde047" if lit else ("#1e293b" if is_dark else "#93c5fd")
+            out.append(f'<rect x="{wx:.0f}" y="{wy}" width="{win_w}" height="92" rx="6" fill="{wcol}" stroke="{INK}" stroke-width="4.5"/>')
+            out.append(f'<line x1="{wx:.0f}" y1="{wy+46}" x2="{wx+win_w:.0f}" y2="{wy+46}" stroke="{INK}" stroke-width="3.5"/>')
+            if rng.random() < 0.18:
+                out.append(f'<circle cx="{wx + win_w / 2:.0f}" cy="{wy + 64}" r="14" fill="#16a34a" fill-opacity="0.78"/>')
+                out.append(f'<rect x="{wx + win_w / 2 - 4:.0f}" y="{wy + 74}" width="8" height="16" fill="#854d0e"/>')
+        # Floor ledge
+        out.append(f'<rect x="{x - 6}" y="{wy + 135}" width="{w + 12}" height="16" rx="4" fill="{accent_col}" stroke="{INK}" stroke-width="4"/>')
+
+    # Security camera bracket on street-level corner
+    cam_x = x + w - 18
+    cam_y = ground_y - 420
+    out.append(f'<rect x="{cam_x - 14}" y="{cam_y}" width="22" height="12" rx="3" fill="#1e293b" stroke="{INK}" stroke-width="2.5"/>')
+    out.append(f'<circle cx="{cam_x - 3}" cy="{cam_y + 6}" r="4" fill="#374151"/>')
+
+    # Ground-floor shopfront: 310px tall (y = ground_y - 310 .. ground_y) -> taller than 285px human!
+    shop_y = ground_y - 310
+    out.append(f'<rect x="{x + 12}" y="{shop_y}" width="{w - 24}" height="310" fill="#1e293b" stroke="{INK}" stroke-width="5"/>')
+    # Warm lit shop interior glass
+    glass_col = "#fef08a" if is_dark else "#bae6fd"
+    out.append(f'<rect x="{x + 26}" y="{shop_y + 68}" width="{w - 52}" height="216" rx="6" fill="{glass_col}" fill-opacity="0.88" stroke="{INK}" stroke-width="4.5"/>')
+    # Glass door frame
+    door_w = min(96, int((w - 60) * 0.42))
+    out.append(f'<rect x="{x + 34}" y="{shop_y + 78}" width="{door_w}" height="232" fill="#38bdf8" fill-opacity="0.45" stroke="{INK}" stroke-width="4.5"/>')
+    out.append(f'<circle cx="{x + 34 + door_w - 16}" cy="{shop_y + 204}" r="6" fill="{INK}"/>')
+    # Striped awning + Neon sign
+    out.append(f'<polygon points="{x-8},{shop_y+56} {x+w+8},{shop_y+56} {x+w-4},{shop_y+14} {x+4},{shop_y+14}" fill="{awning_col}" stroke="{INK}" stroke-width="5"/>')
+    sign_col = "#22d3ee" if mood == "cyber_neon" else "#fde047"
+    out.append(f'<rect x="{x + w//2 - 68}" y="{shop_y - 44}" width="136" height="44" rx="8" fill="#0f172a" stroke="{sign_col}" stroke-width="4"/>')
+    out.append(f'<text x="{x + w//2}" y="{shop_y - 14}" text-anchor="middle" font-family="sans-serif" font-weight="800" font-size="22" fill="{sign_col}">{xml_esc(shop_label)}</text>')
+    return "\n".join(out)
+
+
+def _svg_weather_overlay(hints: dict, mood: str, rng: random.Random) -> str:
+    """Render weather FX based on bg_detail_hints.weather."""
+    weather = str(hints.get("weather") or "").strip().lower()
+    parts: list[str] = []
+
+    if weather in ("rain", "storm"):
+        for _ in range(70):
+            rx = rng.randint(0, 1080)
+            ry = rng.randint(-200, 1800)
+            parts.append(
+                f'<line x1="{rx}" y1="{ry}" x2="{rx - 18}" y2="{ry + 90}" '
+                f'stroke="#93c5fd" stroke-width="2.5" stroke-opacity="0.35"/>'
+            )
+        for px in (200, 480, 760, 950):
+            parts.append(
+                f'<ellipse cx="{px}" cy="1480" rx="{rng.randint(40, 90)}" ry="12" '
+                f'fill="#bae6fd" fill-opacity="0.28"/>'
+            )
+    elif weather == "snow":
+        for _ in range(50):
+            sx = rng.randint(0, 1080)
+            sy = rng.randint(0, 1800)
+            sr = rng.randint(4, 14)
+            parts.append(f'<circle cx="{sx}" cy="{sy}" r="{sr}" fill="white" fill-opacity="0.75"/>')
+    elif weather == "fog":
+        for fy in (600, 900, 1200):
+            parts.append(
+                f'<rect x="0" y="{fy}" width="1080" height="120" fill="white" fill-opacity="0.12"/>'
+            )
+    return "\n".join(parts)
+
+
+SPECIAL_ELEMENT_RENDERERS = {
+    "cracked_ceiling": lambda rng: '<polyline points="540,0 510,95 555,165 495,250" fill="none" stroke="#141724" stroke-width="5" stroke-opacity="0.65"/>',
+    "broken_window": lambda rng: '<polygon points="780,360 880,390 835,470 760,440" fill="#bae6fd" fill-opacity="0.35" stroke="#141724" stroke-width="4"/>',
+    "puddle": lambda rng: '<ellipse cx="420" cy="1485" rx="115" ry="18" fill="#60a5fa" fill-opacity="0.35" stroke="#141724" stroke-width="3"/>',
+    "graffiti": lambda rng: '<path d="M70,1340 Q120,1280 175,1335 T270,1315" fill="none" stroke="#ec4899" stroke-width="8" stroke-linecap="round" stroke-opacity="0.7"/>',
+    "smoke": lambda rng: '<ellipse cx="540" cy="340" rx="180" ry="65" fill="#64748b" fill-opacity="0.28"/><ellipse cx="620" cy="270" rx="130" ry="50" fill="#94a3b8" fill-opacity="0.24"/>',
+    "fire": lambda rng: '<polygon points="360,1450 400,1310 440,1450" fill="#f97316" fill-opacity="0.85"/><polygon points="380,1450 400,1350 420,1450" fill="#fde047" fill-opacity="0.9"/>',
+}
+
+ATMOSPHERE_OVERLAYS = {
+    "horror": {"color": "#120610", "opacity": 0.24},
+    "comedy": {"color": "#fef9c3", "opacity": 0.08},
+    "epic": {"color": "#1e1b4b", "opacity": 0.18},
+    "calm": {"color": "#f0fdf4", "opacity": 0.06},
+    "tense": {"color": "#090d1a", "opacity": 0.26},
+}
+
+COLOR_SCRIPT_PALETTES = {
+    "midnight_indigo": ("#0f172a", "#38bdf8", 0.18),
+    "crimson_noir":    ("#2a060d", "#dc2626", 0.22),
+    "frost_cyan":      ("#082f49", "#7dd3fc", 0.20),
+    "shadow_violet":   ("#1e1035", "#9333ea", 0.22),
+    "amber_panic":     ("#291505", "#f59e0b", 0.18),
+    "pitch_black_red": ("#050508", "#ef4444", 0.34),
+    "emerald_toxic":   ("#052e16", "#22c55e", 0.18),
+    "golden_cinema":   ("#271705", "#fbbf24", 0.15),
+    "cyber_magenta":   ("#1f0836", "#ec4899", 0.20),
+}
+
+
+def _apply_bg_detail_hints(svg_text: str, scene: Optional[dict], mood: str, rng: random.Random) -> str:
+    if not scene:
+        return svg_text
+    hints = scene.get("bg_detail_hints")
+    if not isinstance(hints, dict) or not hints:
+        return svg_text
+
+    extra: list[str] = []
+    for elem in (hints.get("special_elements") or []):
+        renderer = SPECIAL_ELEMENT_RENDERERS.get(str(elem).strip().lower())
+        if renderer:
+            extra.append(renderer(rng))
+
+    weather_svg = _svg_weather_overlay(hints, mood, rng)
+    if weather_svg:
+        extra.append(weather_svg)
+
+    pal_key = str(hints.get("color_palette") or "").strip().lower()
+    if pal_key in COLOR_SCRIPT_PALETTES:
+         base_c, rim_c, op = COLOR_SCRIPT_PALETTES[pal_key]
+         extra.append(f'<rect x="0" y="0" width="1080" height="1920" fill="{base_c}" fill-opacity="{op}"/>')
+         extra.append(f'<polygon points="0,0 1080,0 780,1920 0,1920" fill="{rim_c}" fill-opacity="0.06"/>')
+
+    atm = ATMOSPHERE_OVERLAYS.get(str(hints.get("atmosphere") or "").strip().lower())
+    if atm:
+        extra.append(
+            f'<rect x="0" y="0" width="1080" height="1920" '
+            f'fill="{atm["color"]}" fill-opacity="{atm["opacity"]}"/>'
+        )
+
+    if not extra:
+        return svg_text
+    marker = '<rect x="0" y="0" width="1080" height="1920" fill="url(#vignetteGrad)"/>'
+    if marker in svg_text:
+        return svg_text.replace(marker, "\n".join(extra) + "\n" + marker, 1)
+    return svg_text.replace("</svg>", "\n".join(extra) + "\n</svg>", 1)
+
+
+def _svg_wrap(defs_inner: str, body: str) -> str:
+    return (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 1920" width="1080" height="1920">'
+        f'<defs>'
+        '<filter id="dofBlur"><feGaussianBlur stdDeviation="2.4"/></filter>'
+        '<radialGradient id="vignetteGrad" cx="50%" cy="46%" r="74%">'
+        '<stop offset="55%" stop-color="#05070e" stop-opacity="0"/>'
+        '<stop offset="100%" stop-color="#05070e" stop-opacity="0.48"/>'
+        '</radialGradient>'
+        f'{defs_inner}</defs>'
+        f'{body}'
+        '<rect x="0" y="0" width="1080" height="1920" fill="url(#vignetteGrad)"/>'
+        '</svg>'
+    )
+
+
+def build_scene_svg(scene: Optional[dict], theme: str) -> str:
+    """
+    Build a high-detail Human-Scale 1080x1920 SVG background across 24 worlds,
+    4 sub-layouts (A/B/C/D), 6 lighting moods, and bg_seed procedural variation.
+    """
+    mood = _detect_lighting_mood(scene, theme)
+    _, seed = _resolve_layout_and_seed(scene)
+    rng = random.Random(seed)
+    svg_text = _build_scene_svg_core(scene, theme)
+    return _apply_bg_detail_hints(svg_text, scene, mood, rng)
+
+
+def _build_scene_svg_core(scene: Optional[dict], theme: str) -> str:
+    mood = _detect_lighting_mood(scene, theme)
+    if scene and isinstance(scene.get("world_recipe"), dict) and (scene["world_recipe"].get("shell") or scene["world_recipe"].get("arch_modules")):
+        from modules.world_composer import compile_world_recipe_to_svg
+        return compile_world_recipe_to_svg(scene["world_recipe"], scene=scene, mood=mood)
+    if scene and isinstance(scene.get("scene_graph"), dict) and scene["scene_graph"].get("mode") == "custom_scene_graph":
+        from modules.scene_architect import compile_scene_graph_to_svg
+        return compile_scene_graph_to_svg(scene["scene_graph"], mood=mood)
+    if scene:
+        from modules.world_composer import compile_world_recipe_to_svg, infer_offline_world_recipe
+        auto_rc = infer_offline_world_recipe(scene, str(scene.get("_topic") or ""))
+        if auto_rc:
+            return compile_world_recipe_to_svg(auto_rc, scene=scene, mood=mood)
+    layout, seed = _resolve_layout_and_seed(scene)
+    rng = random.Random(seed)
+    top_s, mid_s, bot_s, is_dark = _sky_palette(mood)
+    sky_defs = f'<linearGradient id="skyG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="{top_s}"/><stop offset="56%" stop-color="{mid_s}"/><stop offset="100%" stop-color="{bot_s}"/></linearGradient>'
+
+    # ── 1. CITY STREET & CYBERPUNK ALLEY (Human-Scale OR Miniature for Giant) ─
+    if theme in ("city_street", "cyberpunk_alley"):
+        scale_mode = str(scene.get("scale_mode") or "normal").lower() if scene else "normal"
+        if theme == "cyberpunk_alley" and mood == "day_sunny":
+            mood = "cyber_neon"
+            top_s, mid_s, bot_s, is_dark = _sky_palette(mood)
+            sky_defs = f'<linearGradient id="skyG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="{top_s}"/><stop offset="56%" stop-color="{mid_s}"/><stop offset="100%" stop-color="{bot_s}"/></linearGradient>'
+        ground_y = 1450
+        parts = [_svg_sky_backdrop(mood, rng, ground_y)]
+        if scale_mode == "giant":
+            # Miniature City Skyline (buildings only 240-520px tall so giant Stickman towers over them!)
+            b_cols = ("#d97757", "#548c9e", "#6c75a8", "#a86454", "#475569")
+            for bx in range(0, 1080, 115):
+                bh = rng.randint(240, 500)
+                bw = rng.randint(95, 118)
+                bc = b_cols[(bx // 115) % len(b_cols)] if not is_dark else "#1e293b"
+                parts.append(f'<rect x="{bx}" y="{ground_y - bh}" width="{bw}" height="{bh}" fill="{bc}" stroke="{INK}" stroke-width="4.5"/>')
+                for wy in range(ground_y - bh + 22, ground_y - 24, 34):
+                    for wx in range(bx + 14, bx + bw - 18, 24):
+                        w_col = "#fde047" if (is_dark and rng.random() < 0.65) else "#bae6fd"
+                        parts.append(f'<rect x="{wx}" y="{wy}" width="14" height="20" rx="2" fill="{w_col}" stroke="{INK}" stroke-width="2"/>')
+            for tx in (140, 420, 880):
+                parts.append(_svg_outdoor_tree(tx, ground_y, 130, "#15803d", "#22c55e"))
+            parts.append(f'<rect x="0" y="{ground_y}" width="1080" height="470" fill="#1e2433" stroke="{INK}" stroke-width="5"/>')
+            for dx in range(40, 1080, 140):
+                parts.append(f'<rect x="{dx}" y="{ground_y+160}" width="68" height="10" rx="4" fill="#facc15"/>')
+            return _svg_wrap(sky_defs, "\n".join(parts))
+        # Distant skyline 3-tier atmospheric depth layer + horizon mist
+        far_col = "#0f172a" if is_dark else "#9ec3e6"
+        sil_col = "#1e293b" if is_dark else "#8cb6e0"
+        for bx in range(-20, 1080, 125):
+            bh = rng.randint(820, 1280)
+            bw = rng.randint(105, 145)
+            parts.append(f'<rect x="{bx}" y="{ground_y - bh}" width="{bw}" height="{bh}" fill="{far_col}" fill-opacity="0.34"/>')
+        for bx in range(10, 1080, 145):
+            bh = rng.randint(680, 1180)
+            bw = rng.randint(115, 165)
+            parts.append(f'<rect x="{bx}" y="{ground_y - bh}" width="{bw}" height="{bh}" fill="{sil_col}" fill-opacity="0.68"/>')
+        mist_col = "#1e293b" if is_dark else "#e0f2fe"
+        parts.append(f'<rect x="0" y="{ground_y - 220}" width="1080" height="220" fill="{mist_col}" fill-opacity="0.16"/>')
+
+        # Sub-layout B: Elevated Metro Viaduct + Giant Billboard
+        if layout == "B":
+            parts.append(f'<rect x="0" y="760" width="1080" height="74" fill="#334155" stroke="{INK}" stroke-width="5"/>')
+            for px in (180, 540, 900):
+                parts.append(f'<rect x="{px-28}" y="834" width="56" height="{ground_y - 834}" fill="#475569" stroke="{INK}" stroke-width="5"/>')
+            parts.append(f'<rect x="280" y="470" width="520" height="240" rx="14" fill="#0f172a" stroke="{INK}" stroke-width="6"/>')
+            parts.append('<rect x="302" y="492" width="476" height="196" rx="8" fill="#0ea5e9" fill-opacity="0.35"/>')
+
+        # Tall foreground buildings (1500px+ tall!)
+        pal = (
+            [("#1e1b4b", "#4338ca", "#ec4899", "CYBER"), ("#172554", "#1d4ed8", "#22d3ee", "ARCADE"), ("#311042", "#7e22ce", "#f43f5e", "RAMEN")]
+            if theme == "cyberpunk_alley" or mood == "cyber_neon"
+            else [("#d97757", "#f2a68a", "#ef4444", "CAFE"), ("#548c9e", "#87c2d4", "#eab308", "BOOKS"), ("#6c75a8", "#9ea7db", "#3b82f6", "MART"), ("#a86454", "#d68c7a", "#22c55e", "BAKERY")]
+        )
+        rng.shuffle(pal)
+        if layout == "C":
+            # Park-side avenue: 2 buildings + lush trees + iron fence
+            parts.append(_svg_city_building(0, 320, ground_y, pal[0][0], pal[0][1], mood, rng, pal[0][3], pal[0][2]))
+            parts.append(_svg_city_building(760, 320, ground_y, pal[1][0], pal[1][1], mood, rng, pal[1][3], pal[1][2]))
+            parts.append(_svg_outdoor_tree(420, ground_y, 460, "#22c55e", "#4ade80"))
+            parts.append(_svg_outdoor_tree(660, ground_y, 490, "#16a34a", "#22c55e"))
+        else:
+            specs = [(0, 340), (350, 370), (730, 350)] if layout != "D" else [(0, 300), (310, 440), (760, 320)]
+            for idx_b, (bx, bw) in enumerate(specs):
+                b = pal[idx_b % len(pal)]
+                parts.append(_svg_city_building(bx, bw, ground_y, b[0], b[1], mood, rng, b[3], b[2]))
+            parts.append(_svg_outdoor_tree(160 if layout == "A" else 920, ground_y, 430, "#15803d", "#22c55e"))
+
+        # Sidewalk streetlamps (490px tall!) & fire hydrant
+        for lx in (290, 790):
+            parts.append(f'<rect x="{lx-7}" y="{ground_y - 490}" width="14" height="490" fill="#334155" stroke="{INK}" stroke-width="4"/>')
+            parts.append(f'<path d="M{lx},{ground_y-490} Q{lx+36},{ground_y-510} {lx+52},{ground_y-476}" fill="none" stroke="#334155" stroke-width="10"/>')
+            glow = "#fde047" if is_dark else "#fef9c3"
+            if is_dark:
+                parts.append(f'<polygon points="{lx+36},{ground_y-472} {lx+68},{ground_y-472} {lx+145},{ground_y} {lx-40},{ground_y}" fill="#fde047" fill-opacity="0.14"/>')
+            parts.append(f'<ellipse cx="{lx+52}" cy="{ground_y-472}" rx="20" ry="11" fill="{glow}" stroke="{INK}" stroke-width="3.5"/>')
+
+        # Sidewalk curb + 2-lane road (y=1450..1920)
+        parts.append(f'<rect x="0" y="{ground_y}" width="1080" height="58" fill="#cbd5e1" stroke="{INK}" stroke-width="5"/>')
+        parts.append(f'<rect x="0" y="{ground_y+58}" width="1080" height="{1920-ground_y-58}" fill="#1e2433" stroke="{INK}" stroke-width="5"/>')
+        # Perspective crosswalk + dashed lane divider
+        if layout in ("A", "C"):
+            for cw in range(110, 960, 145):
+                parts.append(f'<polygon points="{cw+18},{ground_y+74} {cw+90},{ground_y+74} {cw+112},{ground_y+210} {cw-6},{ground_y+210}" fill="#f8fafc" fill-opacity="0.82"/>')
+        for dx in range(40, 1080, 190):
+            parts.append(f'<rect x="{dx}" y="1680" width="96" height="16" rx="6" fill="#facc15" fill-opacity="0.88"/>')
+        return _svg_wrap(sky_defs, "\n".join(parts))
+
+    # ── 2. NATURE PARK & FOREST JUNGLE & SKY CLOUDS & ARCTIC SNOW & DESERT & RUINS
+    if theme in ("nature_park", "forest_jungle", "sky_clouds", "arctic_snow", "desert_heat", "ancient_ruins", "volcano_lava"):
+        ground_y = 1460
+        parts = [_svg_sky_backdrop(mood, rng, ground_y)]
+        if theme == "forest_jungle":
+            # 4 Layouts: Dense canopy (A), Swamp/stream (B), Vine clearing (C), Misty twilight jungle (D)
+            bg_c = "#064e3b" if is_dark or layout == "D" else "#14532d"
+            fg_c = "#047857" if not is_dark else "#065f46"
+            parts.append(f'<path d="M0,1240 Q280,1130 560,1260 T1080,1190 L1080,1920 L0,1920 Z" fill="{bg_c}" stroke="{INK}" stroke-width="5"/>')
+            parts.append(f'<rect x="0" y="{ground_y}" width="1080" height="460" fill="{"#0f766e" if layout == "B" else fg_c}" stroke="{INK}" stroke-width="5"/>')
+            # Giant jungle trunks & hanging vines
+            trunk_xs = (110, 960) if layout in ("A", "C") else (210, 860)
+            for tx in trunk_xs:
+                parts.append(f'<rect x="{tx-42}" y="0" width="84" height="{ground_y+40}" fill="#5c3a21" stroke="{INK}" stroke-width="5"/>')
+                parts.append(f'<ellipse cx="{tx}" cy="120" rx="220" ry="150" fill="{fg_c}" stroke="{INK}" stroke-width="5"/>')
+            for vx in (280, 460, 740) if layout != "B" else (320, 780):
+                parts.append(f'<path d="M{vx},0 Q{vx+35},260 {vx-20},540" fill="none" stroke="#22c55e" stroke-width="10" stroke-linecap="round"/>')
+            parts.append(_svg_outdoor_tree(820 if layout in ("A", "D") else 240, ground_y, 520, "#15803d", "#22c55e"))
+            # Atmospheric valley mist + mossy boulders for prehistoric/jungle depth
+            parts.append('<ellipse cx="540" cy="1260" rx="680" ry="120" fill="#ecfdf5" fill-opacity="0.16"/>')
+            parts.append(f'<ellipse cx="180" cy="{ground_y+22}" rx="95" ry="44" fill="#475569" stroke="{INK}" stroke-width="4.5"/>')
+            parts.append(f'<ellipse cx="910" cy="{ground_y+28}" rx="115" ry="52" fill="#334155" stroke="{INK}" stroke-width="4.5"/>')
+            if layout == "B":
+                parts.append(f'<path d="M0,1620 Q360,1550 720,1630 T1080,1590 L1080,1920 L0,1920 Z" fill="#0e7490" stroke="{INK}" stroke-width="4.5"/>')
+        elif theme == "sky_clouds":
+            if is_dark:
+                parts.append(f'<path d="M0,1460 Q270,1260 540,1370 T1080,1290 L1080,1920 L0,1920 Z" fill="#0f172a" stroke="{INK}" stroke-width="5"/>')
+                parts.append(f'<path d="M0,1520 Q360,1360 720,1460 T1080,1410 L1080,1920 L0,1920 Z" fill="#1e293b" stroke="{INK}" stroke-width="5"/>')
+            elif layout in ("B", "D"):
+                # High altitude open cloud layers (character floats mid-sky)
+                parts.append('<ellipse cx="260" cy="1260" rx="340" ry="120" fill="#ffffff" fill-opacity="0.72" stroke="#cbd5e1" stroke-width="4"/>')
+                parts.append('<ellipse cx="820" cy="1580" rx="440" ry="150" fill="#f1f5f9" fill-opacity="0.88" stroke="#cbd5e1" stroke-width="4"/>')
+            else:
+                parts.append('<ellipse cx="220" cy="1460" rx="460" ry="180" fill="#ffffff" fill-opacity="0.85" stroke="#cbd5e1" stroke-width="4"/>')
+                parts.append('<ellipse cx="820" cy="1510" rx="520" ry="190" fill="#f1f5f9" fill-opacity="0.90" stroke="#cbd5e1" stroke-width="4"/>')
+        elif theme == "desert_heat":
+            if layout == "B":
+                # Red Canyon Cliffs
+                parts.append(f'<polygon points="0,680 260,820 310,1460 0,1460" fill="#b45309" stroke="{INK}" stroke-width="5"/>')
+                parts.append(f'<polygon points="1080,620 790,790 740,1460 1080,1460" fill="#9a3412" stroke="{INK}" stroke-width="5"/>')
+                parts.append(f'<rect x="0" y="{ground_y}" width="1080" height="460" fill="#d97706" stroke="{INK}" stroke-width="5"/>')
+            elif layout == "D":
+                # Scorching sun high in sky + rolling desert dunes
+                parts.append('<circle cx="760" cy="460" r="190" fill="#fb923c" fill-opacity="0.38"/>')
+                parts.append('<circle cx="760" cy="460" r="128" fill="#fde047" stroke="#f97316" stroke-width="7"/>')
+                parts.append('<path d="M0,1360 Q320,1240 680,1370 T1080,1310 L1080,1920 L0,1920 Z" fill="#d97706" stroke="#141724" stroke-width="5"/>')
+                parts.append(f'<rect x="0" y="{ground_y}" width="1080" height="460" fill="#f59e0b" stroke="{INK}" stroke-width="5"/>')
+            else:
+                parts.append('<path d="M0,1320 Q320,1180 680,1330 T1080,1260 L1080,1920 L0,1920 Z" fill="#d97706" stroke="#141724" stroke-width="5"/>')
+                parts.append('<path d="M0,1440 Q420,1340 820,1450 T1080,1410 L1080,1920 L0,1920 Z" fill="#f59e0b" stroke="#141724" stroke-width="5"/>')
+                c_xs = (180, 880) if layout == "A" else (240,)
+                for cx in c_xs:
+                    parts.append(f'<rect x="{cx-22}" y="{ground_y-330}" width="44" height="330" rx="22" fill="#16a34a" stroke="{INK}" stroke-width="5"/>')
+                    parts.append(f'<path d="M{cx-22},{ground_y-190} H{cx-64} V{ground_y-260}" fill="none" stroke="#16a34a" stroke-width="28" stroke-linecap="round"/>')
+                    parts.append(f'<path d="M{cx+22},{ground_y-220} H{cx+64} V{ground_y-285}" fill="none" stroke="#16a34a" stroke-width="28" stroke-linecap="round"/>')
+        elif theme == "arctic_snow":
+            if layout == "B":
+                # Blue Ice Cavern
+                parts.append(f'<polygon points="0,0 1080,0 1080,460 720,640 340,620 0,480" fill="#0284c7" stroke="{INK}" stroke-width="5"/>')
+                parts.append(f'<polygon points="120,480 180,720 240,480" fill="#bae6fd" stroke="{INK}" stroke-width="4"/>')
+                parts.append(f'<polygon points="820,460 890,760 950,460" fill="#bae6fd" stroke="{INK}" stroke-width="4"/>')
+                parts.append(f'<rect x="0" y="{ground_y}" width="1080" height="460" fill="#bae6fd" stroke="{INK}" stroke-width="5"/>')
+            elif layout == "C":
+                # Frozen cracked lake
+                parts.append(f'<polygon points="40,1460 320,1040 600,1460" fill="#93c5fd" stroke="{INK}" stroke-width="5"/>')
+                parts.append(f'<rect x="0" y="{ground_y}" width="1080" height="460" fill="#7dd3fc" stroke="{INK}" stroke-width="5"/>')
+                parts.append(f'<polyline points="120,1520 340,1640 480,1580 760,1720 960,1610" fill="none" stroke="#0c4a6e" stroke-width="6"/>')
+            else:
+                parts.append(f'<polygon points="40,1460 280,980 540,1460" fill="#bae6fd" stroke="{INK}" stroke-width="5"/>')
+                parts.append(f'<polygon points="460,1460 780,920 1060,1460" fill="#e0f2fe" stroke="{INK}" stroke-width="5"/>')
+                parts.append(f'<rect x="0" y="{ground_y}" width="1080" height="460" fill="#f0f9ff" stroke="{INK}" stroke-width="5"/>')
+        elif theme == "volcano_lava":
+            parts.append(f'<polygon points="{120 if layout=="B" else 180},1460 430,860 650,860 {960 if layout=="B" else 900},1460" fill="#3f2723" stroke="{INK}" stroke-width="6"/>')
+            parts.append('<path d="M460,860 Q540,1140 500,1460 L580,1460 Q610,1160 560,860 Z" fill="#f97316"/>')
+            parts.append(f'<rect x="0" y="{ground_y}" width="1080" height="460" fill="#291a18" stroke="{INK}" stroke-width="5"/>')
+            parts.append('<path d="M80,1640 Q320,1590 560,1660 T1020,1620" fill="none" stroke="#fb923c" stroke-width="26" stroke-linecap="round"/>')
+        elif theme == "ancient_ruins":
+            parts.append(f'<polygon points="120,1460 440,860 760,1460" fill="#d4a359" stroke="{INK}" stroke-width="6"/>')
+            parts.append(f'<polygon points="560,1460 820,980 1060,1460" fill="#c08e44" stroke="{INK}" stroke-width="6"/>')
+            parts.append(f'<rect x="0" y="{ground_y}" width="1080" height="460" fill="#e6be7a" stroke="{INK}" stroke-width="5"/>')
+            for px in (160, 920) if layout in ("A", "C") else (220, 860):
+                parts.append(f'<rect x="{px-28}" y="{ground_y-380}" width="56" height="380" fill="#d6c29f" stroke="{INK}" stroke-width="5"/>')
+        else:
+            # nature_park: 4 layouts
+            m_col = "#1e293b" if is_dark else "#7ca6d8"
+            h_col = "#14532d" if is_dark else "#4ab85b"
+            g_col = "#166534" if is_dark else "#5cd160"
+            parts.append(f'<polygon points="-40,1460 240,940 540,1460" fill="{m_col}" stroke="{INK}" stroke-width="5"/>')
+            parts.append(f'<polygon points="420,1460 780,880 1120,1460" fill="{m_col}" stroke="{INK}" stroke-width="5"/>')
+            parts.append(f'<path d="M0,1460 Q280,1240 580,1410 T1080,1320 L1080,1920 L0,1920 Z" fill="{h_col}" stroke="{INK}" stroke-width="5"/>')
+            parts.append(f'<rect x="0" y="{ground_y}" width="1080" height="460" fill="{g_col}" stroke="{INK}" stroke-width="5"/>')
+            if layout in ("A", "C"):
+                parts.append(f'<polygon points="460,{ground_y} 620,{ground_y} 840,1920 240,1920" fill="#cbd5e1" fill-opacity="0.72" stroke="{INK}" stroke-width="4"/>')
+            else:
+                parts.append(f'<ellipse cx="540" cy="{ground_y+210}" rx="420" ry="120" fill="#0284c7" stroke="{INK}" stroke-width="5"/>')
+            if scene and str(scene.get("scale_mode") or "").lower() == "tiny":
+                # Giant Macro Blades of Grass & Towering Tree Trunks for Tiny Ant-Size Stickman!
+                for gx in range(40, 1060, 120):
+                    parts.append(f'<path d="M{gx},{ground_y+40} Q{gx+35},{ground_y-480} {gx+85},{ground_y-820} Q{gx+75},{ground_y-380} {gx+55},{ground_y+40} Z" fill="#16a34a" stroke="{INK}" stroke-width="5"/>')
+            else:
+                parts.append(_svg_outdoor_tree(160 if layout != "B" else 880, ground_y, 520, "#15803d" if not is_dark else "#064e3b", "#22c55e" if not is_dark else "#065f46"))
+                parts.append(_svg_outdoor_tree(910 if layout != "B" else 180, ground_y, 490, "#15803d" if not is_dark else "#064e3b", "#22c55e" if not is_dark else "#065f46"))
+            bx = 650 if layout in ("A", "D") else 180
+            parts.append(f'<rect x="{bx}" y="{ground_y-125}" width="210" height="48" rx="6" fill="#92400e" stroke="{INK}" stroke-width="4.5"/>')
+            parts.append(f'<rect x="{bx-10}" y="{ground_y-72}" width="230" height="18" rx="4" fill="#b45309" stroke="{INK}" stroke-width="4.5"/>')
+            parts.append(f'<rect x="{bx+15}" y="{ground_y-54}" width="16" height="54" fill="#334155" stroke="{INK}" stroke-width="4"/>')
+            parts.append(f'<rect x="{bx+185}" y="{ground_y-54}" width="16" height="54" fill="#334155" stroke="{INK}" stroke-width="4"/>')
+        return _svg_wrap(sky_defs, "\n".join(parts))
+
+    # ── 3. UNDERWATER OCEAN / LAKEBED & OUTER SPACE & ROOFTOP SKYLINE ─────────
+    if theme == "underwater_ocean":
+        if layout == "A":
+            # Sunlit Clear Lakebed: pebbles, smooth boulders, swaying lake weeds, sunken log & caustic sunbeams
+            defs = '<linearGradient id="ocG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#38bdf8"/><stop offset="35%" stop-color="#0284c7"/><stop offset="100%" stop-color="#0c4a6e"/></linearGradient>'
+            bubbles = "".join(
+                f'<circle cx="{rng.randint(70,1010)}" cy="{rng.randint(140,1420)}" r="{rng.randint(5,16)}" fill="#e0f2fe" fill-opacity="0.28" stroke="#bae6fd" stroke-width="2"/>'
+                for _ in range(18)
+            )
+            body = f'''
+              <rect x="0" y="0" width="1080" height="1920" fill="url(#ocG)"/>
+              <path d="M0,70 Q180,35 360,70 T720,70 T1080,70 L1080,0 L0,0 Z" fill="#e0f2fe" fill-opacity="0.28"/>
+              <polygon points="140,0 360,0 560,1460 40,1460" fill="#bae6fd" fill-opacity="0.16"/>
+              <polygon points="610,0 850,0 1010,1460 460,1460" fill="#bae6fd" fill-opacity="0.13"/>
+              {bubbles}
+              <!-- Distant submerged boulders & ridges -->
+              <path d="M0,1440 Q260,1360 540,1440 T1080,1410 L1080,1920 L0,1920 Z" fill="#0e7490" fill-opacity="0.45"/>
+              <!-- Sandy lakebed floor -->
+              <path d="M0,1480 Q280,1415 560,1475 T1080,1455 L1080,1920 L0,1920 Z" fill="#ca8a04" stroke="{INK}" stroke-width="5"/>
+              <!-- Smooth river rocks & pebbles -->
+              <ellipse cx="180" cy="1490" rx="115" ry="52" fill="#475569" stroke="{INK}" stroke-width="5"/>
+              <ellipse cx="265" cy="1510" rx="70" ry="34" fill="#64748b" stroke="{INK}" stroke-width="4.5"/>
+              <ellipse cx="890" cy="1485" rx="125" ry="56" fill="#475569" stroke="{INK}" stroke-width="5"/>
+              <ellipse cx="785" cy="1512" rx="64" ry="30" fill="#64748b" stroke="{INK}" stroke-width="4.5"/>
+              <!-- Sunken mossy log -->
+              <rect x="650" y="1430" width="230" height="44" rx="18" transform="rotate(-8 765 1452)" fill="#78350f" stroke="{INK}" stroke-width="5"/>
+              <!-- Swaying freshwater aquatic plants -->
+              <path d="M90,1485 C65,1310 135,1230 110,1080 C145,1210 120,1320 135,1485 Z" fill="#16a34a" stroke="{INK}" stroke-width="4.5"/>
+              <path d="M150,1495 C140,1340 195,1270 180,1140 C205,1260 180,1350 195,1495 Z" fill="#22c55e" stroke="{INK}" stroke-width="4.5"/>
+              <path d="M920,1480 C900,1280 965,1200 945,1040 C985,1190 955,1300 968,1480 Z" fill="#16a34a" stroke="{INK}" stroke-width="4.5"/>
+              <path d="M980,1490 C970,1340 1025,1280 1010,1160 C1038,1270 1015,1360 1025,1490 Z" fill="#22c55e" stroke="{INK}" stroke-width="4.5"/>
+              <!-- Fish silhouettes in mid-water -->
+              <path d="M220,460 Q255,438 290,460 Q255,482 220,460 M290,460 L312,445 L312,475 Z" fill="#075985" fill-opacity="0.55"/>
+              <path d="M770,620 Q805,598 840,620 Q805,642 770,620 M770,620 L748,605 L748,635 Z" fill="#075985" fill-opacity="0.55"/>
+            '''
+        elif layout == "B":
+            # Coral Reef & Sandy Ocean Floor
+            defs = '<linearGradient id="ocG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#0284c7"/><stop offset="60%" stop-color="#0369a1"/><stop offset="100%" stop-color="#0c4a6e"/></linearGradient>'
+            body = f'''
+              <rect x="0" y="0" width="1080" height="1920" fill="url(#ocG)"/>
+              <polygon points="180,0 380,0 520,1460 80,1460" fill="#bae6fd" fill-opacity="0.14"/>
+              <polygon points="620,0 840,0 980,1460 480,1460" fill="#bae6fd" fill-opacity="0.12"/>
+              <path d="M0,1460 Q280,1390 560,1460 T1080,1430 L1080,1920 L0,1920 Z" fill="#eab308" stroke="{INK}" stroke-width="5"/>
+              <path d="M80,1460 C70,1260 120,1210 140,1320 C160,1200 210,1240 200,1460 Z" fill="#ec4899" stroke="{INK}" stroke-width="5"/>
+              <path d="M220,1475 C210,1350 250,1310 265,1390 C285,1310 315,1345 305,1475 Z" fill="#f97316" stroke="{INK}" stroke-width="4.5"/>
+              <path d="M860,1460 C840,1220 910,1170 930,1310 C950,1190 1000,1240 990,1460 Z" fill="#22c55e" stroke="{INK}" stroke-width="5"/>
+              <circle cx="805" cy="1475" r="46" fill="#a855f7" stroke="{INK}" stroke-width="4.5"/>
+            '''
+        elif layout == "C":
+            # Deep Dark Abyssal Trench with Bioluminescent Flora
+            defs = '<linearGradient id="ocG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#082f49"/><stop offset="55%" stop-color="#0f172a"/><stop offset="100%" stop-color="#020617"/></linearGradient>'
+            glows = "".join(
+                f'<circle cx="{rng.randint(60,1020)}" cy="{rng.randint(180,1420)}" r="{rng.randint(3,8)}" fill="#22d3ee" fill-opacity="0.65"/>'
+                for _ in range(28)
+            )
+            body = f'''
+              <rect x="0" y="0" width="1080" height="1920" fill="url(#ocG)"/>
+              <polygon points="320,0 760,0 640,1480 440,1480" fill="#38bdf8" fill-opacity="0.07"/>
+              {glows}
+              <!-- Jagged trench rock walls -->
+              <polygon points="0,720 145,860 110,1140 220,1480 0,1480" fill="#1e293b" stroke="{INK}" stroke-width="5"/>
+              <polygon points="1080,680 930,840 970,1130 860,1480 1080,1480" fill="#1e293b" stroke="{INK}" stroke-width="5"/>
+              <path d="M0,1480 Q320,1430 620,1490 T1080,1470 L1080,1920 L0,1920 Z" fill="#334155" stroke="{INK}" stroke-width="5"/>
+              <!-- Bioluminescent cyan stalks -->
+              <path d="M160,1480 Q140,1320 175,1210" fill="none" stroke="#06b6d4" stroke-width="8" stroke-linecap="round"/>
+              <circle cx="175" cy="1205" r="22" fill="#22d3ee" stroke="{INK}" stroke-width="4"/>
+              <path d="M915,1475 Q935,1310 895,1195" fill="none" stroke="#06b6d4" stroke-width="8" stroke-linecap="round"/>
+              <circle cx="895" cy="1190" r="22" fill="#22d3ee" stroke="{INK}" stroke-width="4"/>
+            '''
+        else:
+            # Layout D: Crystal Lake Cross-Section (Sky & distant mountain shoreline at top + Deep Lakebed below)
+            defs = '<linearGradient id="ocG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#0ea5e9"/><stop offset="55%" stop-color="#0369a1"/><stop offset="100%" stop-color="#082f49"/></linearGradient>'
+            sky_top, sky_mid, sky_bot, _ = _sky_palette(mood)
+            defs += f'<linearGradient id="lkSky" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="{sky_top}"/><stop offset="100%" stop-color="{sky_bot}"/></linearGradient>'
+            body = f'''
+              <rect x="0" y="0" width="1080" height="440" fill="url(#lkSky)"/>
+              <polygon points="0,440 240,250 480,440" fill="#475569" stroke="{INK}" stroke-width="4"/>
+              <polygon points="320,440 620,210 920,440" fill="#64748b" stroke="{INK}" stroke-width="4"/>
+              <polygon points="740,440 960,275 1080,440" fill="#475569" stroke="{INK}" stroke-width="4"/>
+              <rect x="0" y="425" width="1080" height="1495" fill="url(#ocG)"/>
+              <path d="M0,425 Q180,395 360,425 T720,425 T1080,425" fill="none" stroke="#e0f2fe" stroke-width="7"/>
+              <polygon points="220,425 460,425 600,1480 120,1480" fill="#bae6fd" fill-opacity="0.14"/>
+              <path d="M0,1480 Q320,1425 620,1480 T1080,1460 L1080,1920 L0,1920 Z" fill="#b45309" stroke="{INK}" stroke-width="5"/>
+              <ellipse cx="210" cy="1490" rx="95" ry="44" fill="#475569" stroke="{INK}" stroke-width="4.5"/>
+              <ellipse cx="870" cy="1490" rx="105" ry="46" fill="#475569" stroke="{INK}" stroke-width="4.5"/>
+              <path d="M120,1485 C100,1300 165,1230 140,1110 C180,1220 155,1320 165,1485 Z" fill="#15803d" stroke="{INK}" stroke-width="4.5"/>
+              <path d="M930,1485 C910,1290 970,1220 945,1090 C988,1210 965,1320 975,1485 Z" fill="#16a34a" stroke="{INK}" stroke-width="4.5"/>
+            '''
+        return _svg_wrap(defs, body)
+
+    if theme == "outer_space":
+        stars = "".join(
+            f'<circle cx="{rng.randint(15,1065)}" cy="{rng.randint(20,1780)}" r="{rng.choice((1.8,2.6,3.8))}" fill="#fef9c3" fill-opacity="{rng.uniform(0.45,1.0):.2f}"/>'
+            for _ in range(135)
+        )
+        if layout == "A":
+            # Low Earth Orbit (Earth curved far below so floating stickman isn't standing on it!)
+            defs = '<linearGradient id="spG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#040612"/><stop offset="60%" stop-color="#0f172a"/><stop offset="100%" stop-color="#1e3a8a"/></linearGradient>'
+            body = f'''
+              <rect x="0" y="0" width="1080" height="1920" fill="url(#spG)"/>
+              {stars}
+              <circle cx="540" cy="2120" r="590" fill="#38bdf8" fill-opacity="0.24"/>
+              <circle cx="540" cy="2120" r="550" fill="#2563eb" stroke="{INK}" stroke-width="6"/>
+              <ellipse cx="420" cy="1790" rx="145" ry="68" transform="rotate(14 420 1790)" fill="#22c55e" stroke="{INK}" stroke-width="5"/>
+              <ellipse cx="690" cy="1840" rx="120" ry="54" transform="rotate(-12 690 1840)" fill="#4ade80" stroke="{INK}" stroke-width="5"/>
+            '''
+        elif layout == "B":
+            # Deep Space Vacuum Void (nebula glow + zero ground)
+            defs = '<linearGradient id="spG" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#030510"/><stop offset="55%" stop-color="#111827"/><stop offset="100%" stop-color="#1e1b4b"/></linearGradient>'
+            body = f'''
+              <rect x="0" y="0" width="1080" height="1920" fill="url(#spG)"/>
+              <ellipse cx="260" cy="640" rx="420" ry="260" fill="#7c3aed" fill-opacity="0.16"/>
+              <ellipse cx="820" cy="1280" rx="380" ry="240" fill="#0284c7" fill-opacity="0.15"/>
+              {stars}
+            '''
+        elif layout == "C":
+            # Extreme Thermal Split: Blazing Sun left (+120C) vs Deep Freezing Shadow right (-100C)
+            defs = '<linearGradient id="spG" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#7c2d12"/><stop offset="48%" stop-color="#0f172a"/><stop offset="100%" stop-color="#020617"/></linearGradient>'
+            body = f'''
+              <rect x="0" y="0" width="1080" height="1920" fill="url(#spG)"/>
+              {stars}
+              <circle cx="-110" cy="740" r="410" fill="#fb923c" fill-opacity="0.28"/>
+              <circle cx="-110" cy="740" r="300" fill="#facc15" stroke="#ea580c" stroke-width="8"/>
+              <polygon points="150,420 1080,180 1080,1480 150,1040" fill="#38bdf8" fill-opacity="0.06"/>
+            '''
+        else:
+            # Layout D: Solar Orbit (distant blazing Sun center-top + orbital rings + Milky Way)
+            defs = '<linearGradient id="spG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#050714"/><stop offset="50%" stop-color="#0c1428"/><stop offset="100%" stop-color="#172554"/></linearGradient>'
+            body = f'''
+              <rect x="0" y="0" width="1080" height="1920" fill="url(#spG)"/>
+              <path d="M-80,1420 Q480,820 1160,320" fill="none" stroke="#818cf8" stroke-opacity="0.16" stroke-width="240"/>
+              {stars}
+              <circle cx="540" cy="480" r="175" fill="#fb923c" fill-opacity="0.26"/>
+              <circle cx="540" cy="480" r="118" fill="#fde047" stroke="#ea580c" stroke-width="6"/>
+              <ellipse cx="540" cy="480" rx="460" ry="185" fill="none" stroke="#38bdf8" stroke-opacity="0.35" stroke-width="3" stroke-dasharray="14 10"/>
+              <ellipse cx="540" cy="480" rx="680" ry="270" fill="none" stroke="#94a3b8" stroke-opacity="0.25" stroke-width="2.5" stroke-dasharray="10 14"/>
+            '''
+        return _svg_wrap(defs, body)
+
+    if theme == "rooftop_skyline":
+        ground_y = 1460
+        parts = [_svg_sky_backdrop(mood, rng, ground_y)]
+        is_balcony = layout == "D" or (scene and "balcony" in str(scene.get("narration") or "").lower())
+        for bx in range(0, 1080, 130):
+            bh = rng.randint(460, 920)
+            b_col = "#334155" if not is_dark else "#1e293b"
+            parts.append(f'<rect x="{bx}" y="{ground_y - bh}" width="118" height="{bh}" fill="{b_col}" stroke="{INK}" stroke-width="4"/>')
+            for wy in range(ground_y - bh + 30, ground_y - 40, 56):
+                if rng.random() < 0.55:
+                    w_fill = "#bae6fd" if not is_dark else "#fde047"
+                    parts.append(f'<rect x="{bx+22}" y="{wy}" width="24" height="28" fill="{w_fill}" fill-opacity="0.82"/>')
+                    parts.append(f'<rect x="{bx+68}" y="{wy}" width="24" height="28" fill="{w_fill}" fill-opacity="0.82"/>')
+        if is_balcony:
+            # Apartment Balcony glass railing + potted plant
+            parts.append(f'<rect x="0" y="{ground_y-165}" width="1080" height="165" fill="#bae6fd" fill-opacity="0.32" stroke="{INK}" stroke-width="5"/>')
+            parts.append(f'<rect x="0" y="{ground_y-175}" width="1080" height="20" fill="#cbd5e1" stroke="{INK}" stroke-width="4.5"/>')
+            for rx in range(80, 1080, 220):
+                parts.append(f'<rect x="{rx}" y="{ground_y-165}" width="16" height="165" fill="#64748b" stroke="{INK}" stroke-width="3.5"/>')
+            parts.append(f'<rect x="0" y="{ground_y}" width="1080" height="460" fill="#94a3b8" stroke="{INK}" stroke-width="5"/>')
+            parts.append(_svg_potted_plant(140, ground_y, 1.15))
+        else:
+            parts.append(f'<rect x="0" y="{ground_y-140}" width="1080" height="140" fill="#475569" stroke="{INK}" stroke-width="5"/>')
+            parts.append(f'<rect x="0" y="{ground_y}" width="1080" height="460" fill="#334155" stroke="{INK}" stroke-width="5"/>')
+            parts.append(f'<rect x="760" y="{ground_y-210}" width="220" height="210" rx="10" fill="#94a3b8" stroke="{INK}" stroke-width="5"/>')
+            parts.append(f'<circle cx="870" cy="{ground_y-105}" r="62" fill="#1e293b" stroke="{INK}" stroke-width="5"/>')
+        return _svg_wrap(sky_defs, "\n".join(parts))
+
+    # ── 4. INDOOR ENVIRONMENTS (Perspective-Aware + Mood-Lit) ─────────────────
+    persp = _resolve_perspective_mode(scene, theme)
+    floor_y = 1040 if persp == "high_floor" else (1580 if persp == "low_dramatic" else 1460)
+    is_dark_room = mood in ("3am_dark", "starry_night", "backlit_nightmare", "storm_overcast")
+    room_fx = _svg_room_lighting_overlay(mood, theme, floor_y)
+
+    if theme == "living_room":
+        w_top, w_bot, w_side = ("#1a2238", "#273452", "#101728") if is_dark_room else ("#f3eadc", "#e4d5be", "#cdb899")
+        f_top, f_bot = ("#4a3022", "#2b1a12") if is_dark_room else ("#a06f49", "#6e462b")
+        defs = (
+            f'<linearGradient id="backWallG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="{w_top}"/><stop offset="100%" stop-color="{w_bot}"/></linearGradient>'
+            f'<linearGradient id="floorG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="{f_top}"/><stop offset="100%" stop-color="{f_bot}"/></linearGradient>'
+        )
+        shell = _svg_perspective_room(w_top, w_bot, w_side, f_top, f_bot, floor_y=floor_y)
+        win = _svg_window(660, max(380, floor_y - 720), 300, 380, "starry_night" if is_dark_room else mood, rng, blinds=True)
+        sofa = f'''
+          <ellipse cx="540" cy="{floor_y+140}" rx="340" ry="62" fill="#334155" fill-opacity="0.55" stroke="{INK}" stroke-width="5"/>
+          <rect x="130" y="{floor_y-210}" width="420" height="145" rx="18" fill="#475569" stroke="{INK}" stroke-width="6"/>
+          <rect x="115" y="{floor_y-140}" width="450" height="105" rx="14" fill="#64748b" stroke="{INK}" stroke-width="6"/>
+          <rect x="105" y="{floor_y-170}" width="44" height="150" rx="10" fill="#334155" stroke="{INK}" stroke-width="5"/>
+          <rect x="530" y="{floor_y-170}" width="44" height="150" rx="10" fill="#334155" stroke="{INK}" stroke-width="5"/>
+          <rect x="260" y="{floor_y+15}" width="260" height="24" rx="6" fill="#7c4a2d" stroke="{INK}" stroke-width="5"/>
+          <rect x="285" y="{floor_y+39}" width="18" height="72" fill="#451a03" stroke="{INK}" stroke-width="4"/>
+          <rect x="475" y="{floor_y+39}" width="18" height="72" fill="#451a03" stroke="{INK}" stroke-width="4"/>
+          <line x1="870" y1="{floor_y}" x2="870" y2="{floor_y-360}" stroke="{INK}" stroke-width="7"/>
+          <polygon points="820,{floor_y-420} 920,{floor_y-420} 945,{floor_y-355} 795,{floor_y-355}" fill="#fef08a" stroke="{INK}" stroke-width="4.5"/>
+        '''
+        return _svg_wrap(defs, shell + win + sofa + room_fx)
+
+    if theme == "work_office":
+        if persp == "top_desk":
+            defs = (
+                '<linearGradient id="deskTopG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#3a2318"/><stop offset="100%" stop-color="#5c3825"/></linearGradient>'
+                '<linearGradient id="darkRoomBg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#060914"/><stop offset="100%" stop-color="#111827"/></linearGradient>'
+            )
+            desk_top = f'''
+              <rect x="0" y="0" width="1080" height="1920" fill="url(#darkRoomBg)"/>
+              <polygon points="0,980 1080,980 1080,1920 0,1920" fill="url(#deskTopG)" stroke="{INK}" stroke-width="8"/>
+              <!-- Scattered messy documents + empty coffee mug + dim monitor glow -->
+              <rect x="190" y="1140" width="190" height="240" rx="4" transform="rotate(-12 280 1260)" fill="#cbd5e1" stroke="{INK}" stroke-width="4"/>
+              <rect x="260" y="1180" width="190" height="240" rx="4" transform="rotate(8 350 1300)" fill="#e2e8f0" stroke="{INK}" stroke-width="4"/>
+              <line x1="285" y1="1220" x2="415" y2="1235" stroke="#64748b" stroke-width="5"/>
+              <line x1="280" y1="1255" x2="405" y2="1270" stroke="#64748b" stroke-width="5"/>
+              <ellipse cx="810" cy="1260" rx="54" ry="42" fill="#f8fafc" stroke="{INK}" stroke-width="5"/>
+              <ellipse cx="810" cy="1252" rx="38" ry="26" fill="#1e1b18"/>
+              <path d="M862,1245 C892,1245 892,1282 860,1280" fill="none" stroke="{INK}" stroke-width="6"/>
+              <rect x="410" y="920" width="320" height="165" rx="10" fill="#0f172a" stroke="{INK}" stroke-width="6"/>
+              <rect x="428" y="936" width="284" height="132" fill="#1e293b"/>
+              <circle cx="570" cy="1002" r="220" fill="#38bdf8" fill-opacity="0.14"/>
+            '''
+            return _svg_wrap(defs, desk_top + room_fx)
+        w_top, w_bot, w_side = ("#161f33", "#23304d", "#0e1524") if is_dark_room else ("#dbe7f5", "#c4d6eb", "#94a8c4")
+        f_top, f_bot = ("#472d20", "#291810") if is_dark_room else ("#9e6d4b", "#6b442b")
+        defs = (
+            f'<linearGradient id="backWallG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="{w_top}"/><stop offset="100%" stop-color="{w_bot}"/></linearGradient>'
+            f'<linearGradient id="floorG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="{f_top}"/><stop offset="100%" stop-color="{f_bot}"/></linearGradient>'
+        )
+        shell = _svg_perspective_room(w_top, w_bot, w_side, f_top, f_bot, floor_y=floor_y)
+        win_y = max(360, floor_y - 720)
+        whiteboard = (
+            f'<rect x="465" y="{win_y + 30}" width="280" height="175" rx="8" fill="#f8fafc" stroke="{INK}" stroke-width="5"/>'
+            f'<line x1="490" y1="{win_y + 72}" x2="670" y2="{win_y + 72}" stroke="#3b82f6" stroke-width="6" stroke-linecap="round"/>'
+            f'<line x1="490" y1="{win_y + 106}" x2="620" y2="{win_y + 106}" stroke="#94a3b8" stroke-width="5" stroke-linecap="round"/>'
+            f'<rect x="680" y="{win_y + 125}" width="38" height="38" rx="3" fill="#fde047" stroke="{INK}" stroke-width="3"/>'
+            f'<rect x="630" y="{win_y + 132}" width="36" height="36" rx="3" fill="#fb7185" stroke="{INK}" stroke-width="3"/>'
+        )
+        water_cooler = (
+            f'<rect x="920" y="{floor_y - 185}" width="72" height="185" rx="8" fill="#e2e8f0" stroke="{INK}" stroke-width="5"/>'
+            f'<rect x="932" y="{floor_y - 255}" width="48" height="72" rx="14" fill="#38bdf8" fill-opacity="0.78" stroke="{INK}" stroke-width="4.5"/>'
+            f'<rect x="942" y="{floor_y - 145}" width="28" height="22" rx="4" fill="#475569"/>'
+        )
+        if layout in ("A", "C"):
+            win = _svg_window(110, win_y, 320, 440, mood, rng, blinds=True)
+            shelf = _svg_bookshelf(775, floor_y, 210, 415, rng)
+            desk = _svg_desk_and_chair(230, 500, floor_y, 500, rng)
+            extra = _svg_potted_plant(130, floor_y, 1.25) + whiteboard
+        elif layout == "B":
+            win = _svg_window(660, win_y, 310, 420, mood, rng, blinds=False)
+            shelf = _svg_bookshelf(80, floor_y, 240, 420, rng)
+            desk = _svg_desk_and_chair(360, 500, floor_y, 540, rng)
+            extra = whiteboard.replace('x="465"', 'x="355"') + water_cooler
+        else:
+            win = _svg_window(340, win_y - 20, 400, 430, mood, rng, blinds=True)
+            shelf = _svg_bookshelf(80, floor_y, 220, 400, rng)
+            desk = _svg_desk_and_chair(330, 460, floor_y, 540, rng)
+            extra = _svg_potted_plant(940, floor_y, 1.35) + water_cooler.replace('x="920"', 'x="820"').replace('x="932"', 'x="832"').replace('x="942"', 'x="842"')
+        return _svg_wrap(defs, shell + win + extra + shelf + desk + room_fx)
+
+    if theme == "bedroom_night":
+        is_morning = mood in ("day_sunny", "morning_sun", "golden_sunset")
+        w_top, w_bot, w_side = ("#fef3c7", "#fde68a", "#fcd34d") if is_morning else ("#141b3d", "#232f63", "#0f1530")
+        f_top, f_bot = ("#b45309", "#78350f") if is_morning else ("#5c382a", "#382017")
+        defs = (
+            f'<linearGradient id="backWallG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="{w_top}"/><stop offset="100%" stop-color="{w_bot}"/></linearGradient>'
+            f'<linearGradient id="floorG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="{f_top}"/><stop offset="100%" stop-color="{f_bot}"/></linearGradient>'
+        )
+        shell = _svg_perspective_room(w_top, w_bot, w_side, f_top, f_bot, floor_y=floor_y)
+        win_mood = mood if is_morning else "starry_night"
+        win_y = max(360, floor_y - 720)
+        win = _svg_window(650 if layout in ("A", "C") else 140, win_y, 290, 400, win_mood, rng)
+        shelf = _svg_bookshelf(80 if layout in ("A", "C") else 780, floor_y, 210, 390, rng)
+        bx = 160 if layout != "B" else 520
+        bed = f'''
+          <!-- Bedside rug & posters -->
+          <ellipse cx="540" cy="{floor_y+145}" rx="280" ry="52" fill="#4338ca" fill-opacity="0.65" stroke="{INK}" stroke-width="5"/>
+          <ellipse cx="540" cy="{floor_y+145}" rx="230" ry="38" fill="none" stroke="#a5b4fc" stroke-width="3"/>
+          <rect x="330" y="{win_y+10}" width="140" height="185" rx="6" fill="#334155" stroke="{INK}" stroke-width="5"/>
+          <rect x="346" y="{win_y+26}" width="108" height="153" fill="#38bdf8" stroke="{INK}" stroke-width="2"/>
+          <circle cx="400" cy="{win_y+102}" r="32" fill="#facc15"/>
+          <!-- Human-scale bed (headboard 235px, mattress 115px) -->
+          <ellipse cx="{bx+185}" cy="{floor_y}" rx="195" ry="18" fill="#05070e" fill-opacity="0.35"/>
+          <rect x="{bx}" y="{floor_y-235}" width="44" height="235" rx="8" fill="#7c4a2d" stroke="{INK}" stroke-width="6"/>
+          <rect x="{bx+44}" y="{floor_y-115}" width="330" height="115" rx="10" fill="#f1f5f9" stroke="{INK}" stroke-width="6"/>
+          <rect x="{bx+130}" y="{floor_y-115}" width="244" height="115" rx="10" fill="#e11d48" stroke="{INK}" stroke-width="6"/>
+          <path d="M{bx+140},{floor_y-90} Q{bx+240},{floor_y-75} {bx+360},{floor_y-92}" fill="none" stroke="#9f1239" stroke-width="3"/>
+          <rect x="{bx+54}" y="{floor_y-146}" width="84" height="36" rx="14" fill="#ffffff" stroke="{INK}" stroke-width="4.5"/>
+          <!-- Nightstand & warm lamp -->
+          <rect x="{bx+394}" y="{floor_y-135}" width="130" height="135" rx="8" fill="#6d4026" stroke="{INK}" stroke-width="5"/>
+          <line x1="{bx+404}" y1="{floor_y-68}" x2="{bx+514}" y2="{floor_y-68}" stroke="{INK}" stroke-width="3"/>
+          <circle cx="{bx+459}" cy="{floor_y-100}" r="6" fill="#fde047"/>
+          <polygon points="{bx+424},{floor_y-185} {bx+494},{floor_y-185} {bx+510},{floor_y-155} {bx+408},{floor_y-155}" fill="#fef08a" stroke="{INK}" stroke-width="4"/>
+          <rect x="{bx+452}" y="{floor_y-155}" width="14" height="20" fill="#94a3b8" stroke="{INK}" stroke-width="3"/>
+          <circle cx="{bx+459}" cy="{floor_y-170}" r="95" fill="#fde047" fill-opacity="0.14"/>
+        '''
+        return _svg_wrap(defs, shell + win + shelf + bed + room_fx)
+
+    if theme == "kitchen_fridge":
+        defs = (
+            '<linearGradient id="backWallG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#e2ecf6"/><stop offset="100%" stop-color="#cbd8e8"/></linearGradient>'
+            '<linearGradient id="floorG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#94a3b8"/><stop offset="100%" stop-color="#64748b"/></linearGradient>'
+        )
+        shell = _svg_perspective_room("#e2ecf6", "#cbd8e8", "#a8bad1", "#94a3b8", "#64748b", tile_lines=True)
+        tiles = "".join(f'<line x1="{x}" y1="1040" x2="{x}" y2="{floor_y-160}" stroke="#94a3b8" stroke-opacity="0.45" stroke-width="2"/>' for x in range(80, 720, 70))
+        tiles += "".join(f'<line x1="80" y1="{y}" x2="720" y2="{y}" stroke="#94a3b8" stroke-opacity="0.45" stroke-width="2"/>' for y in range(1040, floor_y-160, 55))
+        props = f'''
+          {tiles}
+          <!-- Upper cabinets + range hood -->
+          <rect x="85" y="720" width="220" height="175" rx="8" fill="#a86b3e" stroke="{INK}" stroke-width="6"/>
+          <line x1="195" y1="720" x2="195" y2="895" stroke="{INK}" stroke-width="3"/>
+          <rect x="176" y="795" width="8" height="36" rx="3" fill="#e2e8f0"/><rect x="206" y="795" width="8" height="36" rx="3" fill="#e2e8f0"/>
+          <polygon points="370,840 530,840 570,920 330,920" fill="#64748b" stroke="{INK}" stroke-width="5"/>
+          <rect x="420" y="690" width="60" height="150" fill="#94a3b8" stroke="{INK}" stroke-width="4"/>
+          <!-- Lower counter (160px waist-high) + stove + pot + microwave -->
+          <rect x="65" y="{floor_y-160}" width="520" height="160" rx="8" fill="#b4784c" stroke="{INK}" stroke-width="6"/>
+          <line x1="238" y1="{floor_y-150}" x2="238" y2="{floor_y}" stroke="{INK}" stroke-width="3"/>
+          <line x1="412" y1="{floor_y-150}" x2="412" y2="{floor_y}" stroke="{INK}" stroke-width="3"/>
+          <rect x="50" y="{floor_y-178}" width="550" height="24" rx="6" fill="#f8fafc" stroke="{INK}" stroke-width="5"/>
+          <rect x="380" y="{floor_y-184}" width="140" height="12" rx="4" fill="#1e293b"/>
+          <rect x="410" y="{floor_y-238}" width="80" height="54" rx="6" fill="#ef4444" stroke="{INK}" stroke-width="4"/>
+          <rect x="120" y="{floor_y-248}" width="145" height="70" rx="8" fill="#334155" stroke="{INK}" stroke-width="4.5"/>
+          <rect x="132" y="{floor_y-236}" width="84" height="46" rx="4" fill="#38bdf8"/>
+          <!-- Tall 2-door Fridge (415px tall!) with glowing interior -->
+          <rect x="740" y="{floor_y-415}" width="240" height="415" rx="16" fill="#f1f5f9" stroke="{INK}" stroke-width="6"/>
+          <rect x="760" y="{floor_y-392}" width="200" height="225" rx="8" fill="#bae6fd" stroke="{INK}" stroke-width="3"/>
+          <line x1="760" y1="{floor_y-315}" x2="960" y2="{floor_y-315}" stroke="{INK}" stroke-width="3"/>
+          <line x1="760" y1="{floor_y-240}" x2="960" y2="{floor_y-240}" stroke="{INK}" stroke-width="3"/>
+          <rect x="780" y="{floor_y-365}" width="32" height="48" rx="4" fill="#ef4444" stroke="{INK}" stroke-width="2.5"/>
+          <rect x="824" y="{floor_y-372}" width="38" height="55" rx="4" fill="#facc15" stroke="{INK}" stroke-width="2.5"/>
+          <rect x="874" y="{floor_y-355}" width="44" height="38" rx="4" fill="#22c55e" stroke="{INK}" stroke-width="2.5"/>
+          <rect x="782" y="{floor_y-285}" width="52" height="42" rx="4" fill="#ffffff" stroke="{INK}" stroke-width="2.5"/>
+          <rect x="850" y="{floor_y-292}" width="34" height="49" rx="4" fill="#3b82f6" stroke="{INK}" stroke-width="2.5"/>
+          <line x1="740" y1="{floor_y-145}" x2="980" y2="{floor_y-145}" stroke="{INK}" stroke-width="5"/>
+          <rect x="758" y="{floor_y-120}" width="14" height="68" rx="5" fill="#94a3b8" stroke="{INK}" stroke-width="2.5"/>
+        '''
+        return _svg_wrap(defs, shell + props)
+
+    if theme in ("dining_room", "supermarket_pizza"):
+        w1, w2 = ("#f5e3cc", "#e8ceb0") if theme == "dining_room" else ("#fff2dc", "#f3d5ae")
+        f1, f2 = ("#945b3b", "#6e4026") if theme == "dining_room" else ("#e2e8f0", "#cbd5e1")
+        defs = (
+            f'<linearGradient id="backWallG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="{w1}"/><stop offset="100%" stop-color="{w2}"/></linearGradient>'
+            f'<linearGradient id="floorG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="{f1}"/><stop offset="100%" stop-color="{f2}"/></linearGradient>'
+        )
+        shell = _svg_perspective_room(w1, w2, "#7c4a2d", f1, f2, tile_lines=(theme == "supermarket_pizza"))
+        if theme == "dining_room":
+            props = f'''
+              {_svg_window(660, 740, 290, 380, mood, rng, blinds=False)}
+              <rect x="130" y="770" width="210" height="160" rx="8" fill="#d97706" stroke="{INK}" stroke-width="5.5"/>
+              <rect x="148" y="788" width="174" height="124" fill="#fef3c7" stroke="{INK}" stroke-width="2"/>
+              <!-- Pendant lamp + dining table (y=1300) + chairs -->
+              <line x1="540" y1="0" x2="540" y2="700" stroke="{INK}" stroke-width="5"/>
+              <polygon points="460,700 620,700 650,765 430,765" fill="#dc2626" stroke="{INK}" stroke-width="5"/>
+              <polygon points="430,765 650,765 820,{floor_y} 260,{floor_y}" fill="#fef08a" fill-opacity="0.14"/>
+              <rect x="260" y="{floor_y-160}" width="560" height="26" rx="6" fill="#9a5b36" stroke="{INK}" stroke-width="6"/>
+              <rect x="295" y="{floor_y-134}" width="28" height="134" fill="#6e3d21" stroke="{INK}" stroke-width="5"/>
+              <rect x="757" y="{floor_y-134}" width="28" height="134" fill="#6e3d21" stroke="{INK}" stroke-width="5"/>
+              <ellipse cx="540" cy="{floor_y-166}" rx="68" ry="14" fill="#ffffff" stroke="{INK}" stroke-width="4"/>
+              <rect x="650" y="{floor_y-212}" width="32" height="52" rx="6" fill="#22c55e" stroke="{INK}" stroke-width="3.5"/>
+            '''
+        else:
+            # supermarket_pizza: colorful shelves + PIZZA neon + checkered counter
+            shelves = ""
+            for sx_sh in (80, 750):
+                shelves += f'<rect x="{sx_sh}" y="{floor_y-420}" width="250" height="420" rx="10" fill="#334155" stroke="{INK}" stroke-width="6"/>'
+                for sy_sh in range(floor_y-380, floor_y-60, 95):
+                    shelves += f'<line x1="{sx_sh+10}" y1="{sy_sh+58}" x2="{sx_sh+240}" y2="{sy_sh+58}" stroke="#94a3b8" stroke-width="6"/>'
+                    for k, bc in enumerate(("#ef4444", "#facc15", "#22c55e", "#38bdf8")):
+                        shelves += f'<rect x="{sx_sh+24+k*52}" y="{sy_sh+10}" width="38" height="46" rx="4" fill="{bc}" stroke="{INK}" stroke-width="2.5"/>'
+            props = f'''
+              {shelves}
+              <rect x="330" y="650" width="420" height="110" rx="14" fill="#dc2626" stroke="{INK}" stroke-width="6"/>
+              <text x="540" y="724" text-anchor="middle" font-family="sans-serif" font-weight="900" font-size="52" fill="#fef08a">PIZZA MART</text>
+              <rect x="355" y="{floor_y-160}" width="370" height="160" rx="8" fill="#fbbf24" stroke="{INK}" stroke-width="6"/>
+              <rect x="345" y="{floor_y-176}" width="390" height="22" rx="6" fill="#ffffff" stroke="{INK}" stroke-width="4.5"/>
+            '''
+        return _svg_wrap(defs, shell + props)
+
+    if theme in ("hospital_room", "science_lab", "human_body_inside", "inside_brain", "bloodstream", "stomach_interior", "lungs_airway", "cellular_micro", "server_datacenter"):
+        if theme == "inside_brain":
+            defs = (
+                '<linearGradient id="brBg" x1="0" y1="0" x2="0" y2="1">'
+                '<stop offset="0%" stop-color="#1e1b4b"/><stop offset="52%" stop-color="#312e81"/><stop offset="100%" stop-color="#0f0a2a"/>'
+                '</linearGradient>'
+                '<radialGradient id="brCore" cx="50%" cy="48%" r="52%">'
+                '<stop offset="0%" stop-color="#c084fc" stop-opacity="0.45"/><stop offset="100%" stop-color="#0f0a2a" stop-opacity="0"/>'
+                '</radialGradient>'
+                '<linearGradient id="brLobe" x1="0" y1="0" x2="1" y2="1">'
+                '<stop offset="0%" stop-color="#a855f7" stop-opacity="0.34"/><stop offset="100%" stop-color="#6d28d9" stop-opacity="0.22"/>'
+                '</linearGradient>'
+            )
+            # Unmistakable Brain Hemisphere Silhouette + Sulci/Gyri Folds framing the neural network
+            brain_shell = (
+                f'<path d="M540,260 C340,240 160,360 120,560 C70,760 110,980 190,1150 C250,1270 390,1340 535,1310 '
+                f'C680,1340 830,1270 890,1150 C970,980 1010,760 960,560 C920,360 740,240 540,260 Z" '
+                f'fill="url(#brLobe)" stroke="#c4b5fd" stroke-width="10" stroke-opacity="0.55"/>'
+                f'<path d="M540,275 C532,560 548,960 540,1295" fill="none" stroke="#ddd6fe" stroke-width="6" stroke-opacity="0.42" stroke-dasharray="18 10"/>'
+                f'<path d="M240,460 Q360,410 460,490 T320,640" fill="none" stroke="#c4b5fd" stroke-width="8" stroke-opacity="0.38" stroke-linecap="round"/>'
+                f'<path d="M840,460 Q720,410 620,490 T760,640" fill="none" stroke="#c4b5fd" stroke-width="8" stroke-opacity="0.38" stroke-linecap="round"/>'
+                f'<path d="M210,820 Q340,770 430,860 T270,1040" fill="none" stroke="#c4b5fd" stroke-width="8" stroke-opacity="0.35" stroke-linecap="round"/>'
+                f'<path d="M870,820 Q740,770 650,860 T810,1040" fill="none" stroke="#c4b5fd" stroke-width="8" stroke-opacity="0.35" stroke-linecap="round"/>'
+            )
+            axons = []
+            nodes_pts = [
+                (230, 420), (850, 400), (540, 490),
+                (310, 660), (550, 720), (770, 680),
+                (240, 890), (430, 880), (650, 910), (840, 870),
+                (350, 1080), (540, 1060), (730, 1100),
+                (310, 1220), (770, 1210), (540, 1280),
+            ]
+            for idx_a, (x1, y1) in enumerate(nodes_pts):
+                for x2, y2 in nodes_pts[idx_a + 1: idx_a + 5]:
+                    bend = 42 if (idx_a % 2 == 0) else -42
+                    axons.append(f'<path d="M{x1},{y1} Q{(x1+x2)//2 + bend},{(y1+y2)//2 - bend} {x2},{y2}" fill="none" stroke="#818cf8" stroke-width="7" stroke-opacity="0.58"/>')
+                    axons.append(f'<path d="M{x1},{y1} Q{(x1+x2)//2 + bend},{(y1+y2)//2 - bend} {x2},{y2}" fill="none" stroke="#e0e7ff" stroke-width="2.4" stroke-opacity="0.82"/>')
+            dendrites = "".join(
+                f'<path d="M{nx},{ny} L{nx + rng.randint(-85,85)},{ny + rng.randint(-85,85)}" stroke="#a5b4fc" stroke-width="3.5" stroke-opacity="0.55" stroke-linecap="round"/>'
+                for nx, ny in nodes_pts for _ in range(3)
+            )
+            somas = "".join(
+                f'<circle cx="{nx}" cy="{ny}" r="{rng.randint(22, 36)}" fill="#7c3aed" stroke="{INK}" stroke-width="5"/>'
+                f'<circle cx="{nx}" cy="{ny}" r="{rng.randint(10, 15)}" fill="#fde047" fill-opacity="0.92"/>'
+                for nx, ny in nodes_pts
+            )
+            folds = f'<path d="M0,1470 Q240,1380 540,1455 T1080,1430 L1080,1920 L0,1920 Z" fill="#4c1d95" stroke="{INK}" stroke-width="6"/>'
+            return _svg_wrap(defs, f'<rect x="0" y="0" width="1080" height="1920" fill="url(#brBg)"/><rect x="0" y="0" width="1080" height="1920" fill="url(#brCore)"/>' + brain_shell + dendrites + "".join(axons) + somas + folds)
+        if theme == "stomach_interior":
+            defs = (
+                '<linearGradient id="stBg" x1="0" y1="0" x2="0" y2="1">'
+                '<stop offset="0%" stop-color="#6b0f2b"/><stop offset="52%" stop-color="#9f1239"/><stop offset="100%" stop-color="#4c0519"/>'
+                '</linearGradient>'
+                '<linearGradient id="stAcid" x1="0" y1="0" x2="0" y2="1">'
+                '<stop offset="0%" stop-color="#bef264"/><stop offset="45%" stop-color="#84cc16"/><stop offset="100%" stop-color="#3f6212"/>'
+                '</linearGradient>'
+            )
+            # Clear J-Shaped Gastric Pouch, Esophagus Entry, Thick Fleshy Rugae Folds & Acid Pool
+            rugae = (
+                f'<path d="M0,0 H410 Q435,230 330,360 Q140,560 155,950 Q165,1230 300,1360 L0,1480 Z" fill="#be123c" stroke="{INK}" stroke-width="7"/>'
+                f'<path d="M1080,0 H670 Q645,230 755,375 Q950,620 935,980 Q925,1235 810,1360 L1080,1480 Z" fill="#be123c" stroke="{INK}" stroke-width="7"/>'
+                f'<ellipse cx="540" cy="145" rx="140" ry="62" fill="#4c0519" stroke="#fda4af" stroke-width="8"/>'
+                f'<path d="M150,520 Q360,445 540,535 T920,505" fill="none" stroke="#fda4af" stroke-width="18" stroke-opacity="0.46" stroke-linecap="round"/>'
+                f'<path d="M170,710 Q380,635 570,730 T915,695" fill="none" stroke="#fda4af" stroke-width="20" stroke-opacity="0.50" stroke-linecap="round"/>'
+                f'<path d="M185,905 Q410,825 600,925 T905,885" fill="none" stroke="#fecdd3" stroke-width="18" stroke-opacity="0.45" stroke-linecap="round"/>'
+                f'<path d="M220,1085 Q430,1020 605,1105 T875,1075" fill="none" stroke="#fecdd3" stroke-width="14" stroke-opacity="0.40" stroke-linecap="round"/>'
+            )
+            acid = (
+                f'<path d="M0,1215 Q270,1140 540,1230 T1080,1195 L1080,1920 L0,1920 Z" fill="url(#stAcid)" stroke="{INK}" stroke-width="6"/>'
+                f'<path d="M0,1285 Q270,1235 540,1305 T1080,1270" fill="none" stroke="#ecfccb" stroke-width="9" stroke-opacity="0.78"/>'
+                + "".join(f'<ellipse cx="{cx}" cy="{cy}" rx="{rx}" ry="{int(rx*0.68)}" fill="#facc15" fill-opacity="0.88" stroke="{INK}" stroke-width="4"/>' for cx, cy, rx in [(320, 1235, 48), (690, 1255, 56), (490, 1345, 42)])
+                + "".join(f'<circle cx="{rng.randint(180,900)}" cy="{rng.randint(860,1720)}" r="{rng.randint(14,34)}" fill="#bef264" fill-opacity="0.82" stroke="{INK}" stroke-width="3.5"/>' for _ in range(14))
+            )
+            return _svg_wrap(defs, f'<rect x="0" y="0" width="1080" height="1920" fill="url(#stBg)"/>{rugae}{acid}')
+        if theme == "lungs_airway":
+            defs = '<linearGradient id="luBg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#4c0519"/><stop offset="55%" stop-color="#881337"/><stop offset="100%" stop-color="#3b0712"/></linearGradient>'
+            trachea = (
+                f'<path d="M475,0 V520 L230,860 M605,0 V520 L850,860" fill="none" stroke="#fda4af" stroke-width="46" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.52"/>'
+                f'<path d="M495,0 V520 L230,860 M585,0 V520 L850,860" fill="none" stroke="#fecdd3" stroke-width="18" stroke-linecap="round" stroke-opacity="0.68"/>'
+            )
+            rings = "".join(f'<ellipse cx="540" cy="{150 + k*92}" rx="95" ry="22" fill="none" stroke="#ffe4e6" stroke-width="10" stroke-opacity="0.55"/>' for k in range(5))
+            alveoli = "".join(f'<circle cx="{cx}" cy="{cy}" r="{r}" fill="#fb7185" fill-opacity="0.72" stroke="{INK}" stroke-width="4.5"/><circle cx="{cx-r*0.25}" cy="{cy-r*0.25}" r="{r*0.32}" fill="#ffe4e6" fill-opacity="0.65"/>' for cx, cy, r in [(180, 740, 68), (290, 860, 74), (170, 960, 62), (890, 750, 72), (790, 870, 70), (900, 980, 64), (420, 980, 64), (660, 990, 66), (540, 1080, 76)])
+            floor_p = f'<path d="M0,1460 Q280,1405 540,1455 T1080,1445 L1080,1920 L0,1920 Z" fill="#be123c" stroke="{INK}" stroke-width="6"/>'
+            return _svg_wrap(defs, f'<rect x="0" y="0" width="1080" height="1920" fill="url(#luBg)"/>{trachea}{rings}{alveoli}{floor_p}')
+        if theme == "cellular_micro":
+            defs = (
+                '<linearGradient id="ceBg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#042f2e"/><stop offset="55%" stop-color="#115e59"/><stop offset="100%" stop-color="#021f1e"/></linearGradient>'
+                '<radialGradient id="ceScope" cx="50%" cy="48%" r="48%"><stop offset="0%" stop-color="#2dd4bf" stop-opacity="0.34"/><stop offset="100%" stop-color="#042f2e" stop-opacity="0"/></radialGradient>'
+            )
+            main_cell = (
+                f'<ellipse cx="540" cy="840" rx="410" ry="490" fill="#0f766e" fill-opacity="0.58" stroke="#5eead4" stroke-width="14"/>'
+                f'<ellipse cx="540" cy="840" rx="382" ry="460" fill="none" stroke="#99f6e4" stroke-width="4" stroke-dasharray="16 12" stroke-opacity="0.6"/>'
+                f'<circle cx="540" cy="810" r="135" fill="#14b8a6" fill-opacity="0.82" stroke="{INK}" stroke-width="6"/>'
+                f'<circle cx="515" cy="785" r="52" fill="#99f6e4" fill-opacity="0.85"/>'
+            )
+            cent_pts = [(300, 600), (760, 630), (320, 1060), (750, 1050)]
+            organelles = "".join(
+                f'<ellipse cx="{cx}" cy="{cy}" rx="68" ry="34" transform="rotate({rng.randint(-35,35)} {cx} {cy})" fill="#f59e0b" fill-opacity="0.85" stroke="{INK}" stroke-width="4.5"/>'
+                for cx, cy in cent_pts
+            )
+            membrane = f'<path d="M0,1470 Q280,1410 540,1475 T1080,1445 L1080,1920 L0,1920 Z" fill="#0f766e" stroke="{INK}" stroke-width="6"/>'
+            return _svg_wrap(defs, f'<rect x="0" y="0" width="1080" height="1920" fill="url(#ceBg)"/><rect x="0" y="0" width="1080" height="1920" fill="url(#ceScope)"/>{main_cell}{organelles}{membrane}')
+        if theme in ("human_body_inside", "bloodstream"):
+            # Rich 3D Artery Tunnel + Branching Capillaries + Cholesterol Plaques + Biconcave RBCs
+            c1, c2, c3 = ("#7f1d1d", "#450a0a", "#b91c1c") if (theme == "bloodstream" or layout in ("A", "C")) else (("#1e3a8a", "#0f172a", "#1d4ed8") if layout == "B" else ("#4c1d95", "#1e1b4b", "#6d28d9"))
+            defs = f'<linearGradient id="ocG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="{c1}"/><stop offset="55%" stop-color="{c2}"/><stop offset="100%" stop-color="#140404"/></linearGradient>'
+            plaques = (
+                f'<path d="M85,560 Q235,640 195,880 Q155,1070 90,1150 Z" fill="#facc15" fill-opacity="0.86" stroke="{INK}" stroke-width="5"/>'
+                f'<path d="M995,620 Q855,700 885,930 Q915,1120 990,1190 Z" fill="#eab308" fill-opacity="0.84" stroke="{INK}" stroke-width="5"/>'
+                f'<circle cx="235" cy="790" r="34" fill="#fde047" stroke="{INK}" stroke-width="4"/>'
+                f'<circle cx="850" cy="860" r="30" fill="#fde047" stroke="{INK}" stroke-width="4"/>'
+            )
+            cells = "".join(
+                f'<ellipse cx="{cx}" cy="{cy}" rx="{rx}" ry="{int(rx*0.62)}" transform="rotate({rot_a} {cx} {cy})" fill="#ef4444" fill-opacity="0.90" stroke="{INK}" stroke-width="4.5"/>'
+                f'<ellipse cx="{cx}" cy="{cy}" rx="{int(rx*0.52)}" ry="{int(rx*0.30)}" transform="rotate({rot_a} {cx} {cy})" fill="#7f1d1d" fill-opacity="0.78"/>'
+                for cx, cy, rx, rot_a in [
+                    (310, 580, 56, -18), (540, 720, 66, 12), (760, 610, 52, -28),
+                    (380, 910, 68, 22), (650, 970, 58, -14), (500, 1150, 64, 8),
+                    (270, 1180, 48, 30), (790, 1210, 54, -22), (560, 490, 48, 15),
+                ]
+            )
+            body = f'''
+              <rect x="0" y="0" width="1080" height="1920" fill="url(#ocG)"/>
+              <ellipse cx="540" cy="880" rx="465" ry="635" fill="{c2}" fill-opacity="0.58" stroke="{c3}" stroke-width="24"/>
+              <ellipse cx="540" cy="880" rx="295" ry="405" fill="#090306" fill-opacity="0.50" stroke="#f87171" stroke-width="10" stroke-opacity="0.45"/>
+              <path d="M0,1460 Q280,1410 540,1465 T1080,1440 L1080,1920 L0,1920 Z" fill="{c3}" stroke="{INK}" stroke-width="5"/>
+              {plaques}{cells}
+            '''
+            return _svg_wrap(defs, body)
+        if theme == "server_datacenter":
+            defs = (
+                '<linearGradient id="backWallG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#090d1a"/><stop offset="100%" stop-color="#111827"/></linearGradient>'
+                '<linearGradient id="floorG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#1e293b"/><stop offset="100%" stop-color="#0f172a"/></linearGradient>'
+            )
+            shell = _svg_perspective_room("#090d1a", "#111827", "#05070e", "#1e293b", "#0f172a", tile_lines=True)
+            racks = ""
+            rack_xs = (85, 765) if layout in ("A", "C") else (65, 315, 785)
+            for rx in rack_xs:
+                racks += f'<rect x="{rx}" y="{floor_y-440}" width="220" height="440" rx="10" fill="#1e293b" stroke="{INK}" stroke-width="6"/>'
+                for ly in range(floor_y-400, floor_y-40, 48):
+                    led_c = "#22d3ee" if (ly // 48) % 2 == 0 else ("#ef4444" if layout == "D" else "#34d399")
+                    racks += f'<rect x="{rx+22}" y="{ly}" width="176" height="24" rx="4" fill="#0f172a"/><circle cx="{rx+42}" cy="{ly+12}" r="6" fill="{led_c}"/><circle cx="{rx+66}" cy="{ly+12}" r="6" fill="#38bdf8"/>'
+            term = f'<rect x="360" y="680" width="360" height="240" rx="12" fill="#020617" stroke="#22d3ee" stroke-width="5"/><text x="540" y="812" text-anchor="middle" font-family="monospace" font-weight="700" font-size="38" fill="#22d3ee">AI CORE // SYS</text>'
+            return _svg_wrap(defs, shell + term + racks)
+
+        w1, w2 = ("#d9f0f5", "#b7e1eb") if theme == "hospital_room" else ("#0f1f36", "#1a3556")
+        f1, f2 = ("#9bc4d1", "#6ea0b0") if theme == "hospital_room" else ("#1e293b", "#0f172a")
+        defs = (
+            f'<linearGradient id="backWallG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="{w1}"/><stop offset="100%" stop-color="{w2}"/></linearGradient>'
+            f'<linearGradient id="floorG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="{f1}"/><stop offset="100%" stop-color="{f2}"/></linearGradient>'
+        )
+        shell = _svg_perspective_room(w1, w2, "#0d1b2a", f1, f2, tile_lines=True)
+        if theme == "hospital_room":
+            bed_x = 96 if layout in ("A", "C") else 640
+            ecg_x = 775 if layout in ("A", "C") else 100
+            win_x = 380 if layout != "B" else 650
+            xray = '<rect x="420" y="720" width="240" height="280" rx="10" fill="#0f172a" stroke="#e2e8f0" stroke-width="6"/><ellipse cx="540" cy="830" rx="68" ry="82" fill="none" stroke="#94a3b8" stroke-width="8"/>' if layout == "C" else ""
+            props = f'''
+              {_svg_window(win_x, 720, 290, 360, mood, rng, blinds=True)}
+              <rect x="120" y="750" width="120" height="120" rx="12" fill="#ffffff" stroke="{INK}" stroke-width="5"/>
+              <rect x="144" y="796" width="72" height="26" fill="#ef4444"/><rect x="167" y="773" width="26" height="72" fill="#ef4444"/>
+              {xray}
+              <rect x="{bed_x-26}" y="{floor_y-220}" width="26" height="190" rx="6" fill="#94a3b8" stroke="{INK}" stroke-width="5"/>
+              <rect x="{bed_x}" y="{floor_y-145}" width="320" height="92" rx="10" fill="#f8fafc" stroke="{INK}" stroke-width="5.5"/>
+              <rect x="{bed_x+94}" y="{floor_y-145}" width="226" height="92" rx="10" fill="#38bdf8" stroke="{INK}" stroke-width="5.5"/>
+              <rect x="{bed_x+12}" y="{floor_y-172}" width="72" height="32" rx="12" fill="#ffffff" stroke="{INK}" stroke-width="4"/>
+              <line x1="720" y1="{floor_y}" x2="720" y2="{floor_y-440}" stroke="{INK}" stroke-width="7"/>
+              <rect x="692" y="{floor_y-410}" width="44" height="76" rx="8" fill="#bae6fd" stroke="{INK}" stroke-width="4"/>
+              <rect x="{ecg_x}" y="{floor_y-280}" width="205" height="145" rx="14" fill="#1e293b" stroke="{INK}" stroke-width="6"/>
+              <rect x="{ecg_x+20}" y="{floor_y-260}" width="165" height="105" rx="6" fill="#0f172a"/>
+              <polyline points="{ecg_x+30},{floor_y-200} {ecg_x+70},{floor_y-200} {ecg_x+87},{floor_y-242} {ecg_x+103},{floor_y-172} {ecg_x+119},{floor_y-218} {ecg_x+175},{floor_y-200}" fill="none" stroke="#34d399" stroke-width="5"/>
+              <rect x="{ecg_x+92}" y="{floor_y-135}" width="22" height="135" fill="#64748b" stroke="{INK}" stroke-width="4"/>
+            '''
+        else:
+            bench_x = 90 if layout in ("A", "C") else 590
+            tank_x = 770 if layout in ("A", "C") else 130
+            props = f'''
+              <rect x="240" y="680" width="600" height="320" rx="18" fill="#0891b2" fill-opacity="0.35" stroke="#22d3ee" stroke-width="5.5"/>
+              <circle cx="400" cy="840" r="88" fill="none" stroke="#67e8f9" stroke-width="5" stroke-dasharray="20 10"/>
+              <circle cx="400" cy="840" r="52" fill="#22d3ee" fill-opacity="0.3"/>
+              <rect x="530" y="750" width="250" height="22" rx="6" fill="#38bdf8"/><rect x="530" y="795" width="190" height="18" rx="6" fill="#818cf8"/><rect x="530" y="838" width="220" height="18" rx="6" fill="#34d399"/>
+              <rect x="{bench_x}" y="{floor_y-160}" width="370" height="160" rx="8" fill="#334155" stroke="{INK}" stroke-width="6"/>
+              <rect x="{bench_x-12}" y="{floor_y-176}" width="394" height="22" rx="5" fill="#64748b" stroke="{INK}" stroke-width="4.5"/>
+              <path d="M{bench_x+70},{floor_y-176} L{bench_x+70},{floor_y-260} L{bench_x+110},{floor_y-260}" fill="none" stroke="#cbd5e1" stroke-width="14" stroke-linecap="round"/>
+              <rect x="{bench_x+165}" y="{floor_y-242}" width="32" height="66" rx="10" fill="#22c55e" fill-opacity="0.8" stroke="{INK}" stroke-width="3.5"/>
+              <rect x="{bench_x+212}" y="{floor_y-256}" width="32" height="80" rx="10" fill="#a855f7" fill-opacity="0.8" stroke="{INK}" stroke-width="3.5"/>
+              <rect x="{tank_x}" y="{floor_y-410}" width="150" height="410" rx="70" fill="#0f172a" stroke="{INK}" stroke-width="6"/>
+              <rect x="{tank_x+20}" y="{floor_y-360}" width="110" height="310" rx="52" fill="#22c55e" fill-opacity="0.45" stroke="#4ade80" stroke-width="4"/>
+            '''
+        return _svg_wrap(defs, shell + props)
+
+    if theme in ("school_classroom", "gym_fitness", "subway_train", "bathroom_mirror", "underground_bunker", "bathroom_bathtub", "swimming_pool", "flooded_room", "elevator_cabin", "bank_vault", "courtroom_trial", "airplane_cabin"):
+        pal_map = {
+            "school_classroom": ("#efe3ca", "#dcc8a4", "#9e7049", "#754f30"),
+            "gym_fitness":      ("#1e293b", "#334155", "#0f172a", "#1e293b"),
+            "subway_train":     ("#cbd5e1", "#94a3b8", "#334155", "#1e293b"),
+            "bathroom_mirror":  ("#cce8f4", "#b4d9ec", "#d8e6f0", "#adc4d4"),
+            "bathroom_bathtub": ("#bae6fd", "#93d5f5", "#e2f1f8", "#cbd5e1"),
+            "swimming_pool":    ("#38bdf8", "#bae6fd", "#e2e8f0", "#cbd5e1"),
+            "flooded_room":     ("#64748b", "#475569", "#0ea5e9", "#0369a1"),
+            "elevator_cabin":   ("#475569", "#334155", "#1e293b", "#0f172a"),
+            "underground_bunker": ("#242933", "#323947", "#181c24", "#0f1218"),
+            "bank_vault":       ("#334155", "#1e293b", "#0f172a", "#020617"),
+            "courtroom_trial":  ("#78350f", "#451a03", "#92400e", "#78350f"),
+            "airplane_cabin":   ("#e2e8f0", "#cbd5e1", "#334155", "#1e293b"),
+        }
+        w1, w2, f1, f2 = pal_map[theme]
+        defs = (
+            f'<linearGradient id="backWallG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="{w1}"/><stop offset="100%" stop-color="{w2}"/></linearGradient>'
+            f'<linearGradient id="floorG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="{f1}"/><stop offset="100%" stop-color="{f2}"/></linearGradient>'
+        )
+        shell = _svg_perspective_room(w1, w2, "#1e2433", f1, f2, tile_lines=(theme != "school_classroom"))
+        if theme == "bathroom_bathtub":
+            tiles = "".join(f'<line x1="{x}" y1="680" x2="{x}" y2="{floor_y}" stroke="#7dd3fc" stroke-opacity="0.45" stroke-width="2"/>' for x in range(80, 1020, 90))
+            tiles += "".join(f'<line x1="80" y1="{y}" x2="1000" y2="{y}" stroke="#7dd3fc" stroke-opacity="0.45" stroke-width="2"/>' for y in range(680, floor_y, 75))
+            props = f'''
+              {tiles}
+              <!-- Frosted window + Showerhead + Shampoo Shelf + Towel Rack -->
+              {_svg_window(120, 720, 230, 310, mood, rng, blinds=True)}
+              <line x1="780" y1="680" x2="780" y2="920" stroke="#94a3b8" stroke-width="12"/>
+              <polygon points="735,920 825,920 845,952 715,952" fill="#cbd5e1" stroke="{INK}" stroke-width="4.5"/>
+              <rect x="850" y="990" width="130" height="20" rx="5" fill="#f8fafc" stroke="{INK}" stroke-width="4"/>
+              <rect x="865" y="930" width="32" height="60" rx="6" fill="#38bdf8" stroke="{INK}" stroke-width="3"/>
+              <rect x="910" y="915" width="36" height="75" rx="6" fill="#f472b6" stroke="{INK}" stroke-width="3"/>
+              <rect x="115" y="1140" width="130" height="190" rx="8" fill="#fb7185" stroke="{INK}" stroke-width="4.5"/>
+            '''
+        elif theme == "swimming_pool":
+            props = f'''
+              {_svg_sky_backdrop(mood, rng, 1060)}
+              <rect x="0" y="1060" width="1080" height="400" fill="#e2e8f0" stroke="{INK}" stroke-width="5"/>
+              <rect x="85" y="760" width="190" height="300" rx="10" fill="#334155" stroke="{INK}" stroke-width="5"/>
+              <rect x="850" y="980" width="24" height="360" fill="#94a3b8" stroke="{INK}" stroke-width="4"/>
+              <rect x="920" y="980" width="24" height="360" fill="#94a3b8" stroke="{INK}" stroke-width="4"/>
+              <rect x="0" y="1360" width="1080" height="560" fill="#0284c7" stroke="{INK}" stroke-width="5"/>
+            '''
+        elif theme == "flooded_room":
+            props = f'''
+              {_svg_window(370, 720, 340, 380, "storm_overcast", rng)}
+              <rect x="90" y="880" width="180" height="140" rx="8" fill="#64748b" stroke="{INK}" stroke-width="5"/>
+              <rect x="810" y="920" width="170" height="160" rx="8" fill="#92400e" stroke="{INK}" stroke-width="5"/>
+            '''
+        elif theme == "elevator_cabin":
+            props = f'''
+              <rect x="280" y="700" width="520" height="760" fill="#94a3b8" stroke="{INK}" stroke-width="6"/>
+              <line x1="540" y1="700" x2="540" y2="1460" stroke="{INK}" stroke-width="6"/>
+              <rect x="470" y="610" width="140" height="64" rx="8" fill="#0f172a" stroke="{INK}" stroke-width="4"/>
+              <rect x="845" y="960" width="85" height="220" rx="8" fill="#1e293b" stroke="{INK}" stroke-width="4.5"/>
+              <circle cx="888" cy="1020" r="14" fill="#ef4444"/><circle cx="888" cy="1070" r="14" fill="#fde047"/>
+            '''
+        elif theme == "school_classroom":
+            props = f'''
+              <rect x="170" y="680" width="740" height="360" rx="10" fill="#1e5631" stroke="#7c4a2d" stroke-width="14"/>
+              <line x1="230" y1="780" x2="480" y2="780" stroke="#fef9c3" stroke-opacity="0.7" stroke-width="6" stroke-linecap="round"/>
+              <line x1="230" y1="835" x2="640" y2="835" stroke="#fef9c3" stroke-opacity="0.55" stroke-width="5" stroke-linecap="round"/>
+              <circle cx="750" cy="840" r="64" fill="none" stroke="#38bdf8" stroke-width="5"/>
+              <rect x="90" y="{floor_y-160}" width="250" height="160" rx="6" fill="#c48a58" stroke="{INK}" stroke-width="5.5"/>
+              <rect x="740" y="{floor_y-160}" width="250" height="160" rx="6" fill="#c48a58" stroke="{INK}" stroke-width="5.5"/>
+              <rect x="140" y="{floor_y-210}" width="90" height="50" rx="4" fill="#ef4444" stroke="{INK}" stroke-width="3.5"/>
+              {_svg_bookshelf(780, floor_y-160, 170, 150, rng)}
+            '''
+        elif theme == "gym_fitness":
+            props = f'''
+              <rect x="130" y="720" width="820" height="460" rx="12" fill="#475569" fill-opacity="0.55" stroke="{INK}" stroke-width="6"/>
+              <polygon points="150,740 420,740 240,1160 150,1160" fill="#ffffff" fill-opacity="0.10"/>
+              <!-- Treadmill + Weight Rack -->
+              <rect x="85" y="{floor_y-235}" width="24" height="235" rx="6" fill="#334155" stroke="{INK}" stroke-width="5"/>
+              <rect x="70" y="{floor_y-260}" width="120" height="46" rx="8" fill="#0f172a" stroke="{INK}" stroke-width="4.5"/>
+              <rect x="85" y="{floor_y-48}" width="290" height="48" rx="10" fill="#0f172a" stroke="{INK}" stroke-width="5"/>
+              <rect x="735" y="{floor_y-190}" width="265" height="190" rx="8" fill="#1e293b" stroke="{INK}" stroke-width="5.5"/>
+              <line x1="755" y1="{floor_y-125}" x2="980" y2="{floor_y-125}" stroke="#94a3b8" stroke-width="8"/>
+              <line x1="755" y1="{floor_y-65}" x2="980" y2="{floor_y-65}" stroke="#94a3b8" stroke-width="8"/>
+            '''
+        elif theme == "subway_train":
+            props = f'''
+              {_svg_window(110, 730, 270, 290, "cyber_neon", rng)}
+              {_svg_window(700, 730, 270, 290, "cyber_neon", rng)}
+              <rect x="425" y="730" width="230" height="620" rx="8" fill="#94a3b8" stroke="{INK}" stroke-width="5"/>
+              <line x1="540" y1="730" x2="540" y2="1350" stroke="{INK}" stroke-width="5"/>
+              <line x1="40" y1="670" x2="1040" y2="670" stroke="#e2e8f0" stroke-width="12"/>
+              <rect x="80" y="{floor_y-125}" width="320" height="125" rx="10" fill="#2563eb" stroke="{INK}" stroke-width="5.5"/>
+              <rect x="680" y="{floor_y-125}" width="320" height="125" rx="10" fill="#2563eb" stroke="{INK}" stroke-width="5.5"/>
+            '''
+        elif theme == "bathroom_mirror":
+            props = f'''
+              <ellipse cx="540" cy="910" rx="185" ry="235" fill="#bae6fd" stroke="{INK}" stroke-width="6"/>
+              <polygon points="410,770 500,720 620,1040 520,1090" fill="#ffffff" fill-opacity="0.32"/>
+              <rect x="300" y="{floor_y-160}" width="480" height="160" rx="10" fill="#f8fafc" stroke="{INK}" stroke-width="6"/>
+              <rect x="490" y="{floor_y-225}" width="100" height="65" rx="6" fill="#cbd5e1" stroke="{INK}" stroke-width="4"/>
+              <rect x="340" y="{floor_y-215}" width="32" height="55" rx="6" fill="#38bdf8" stroke="{INK}" stroke-width="3"/>
+              <rect x="705" y="{floor_y-225}" width="36" height="65" rx="6" fill="#f472b6" stroke="{INK}" stroke-width="3"/>
+            '''
+        elif theme == "bank_vault":
+            props = f'''
+              <!-- Giant Circular Steel Vault Door + Gold Bullion Shelf -->
+              <circle cx="540" cy="{floor_y-250}" r="250" fill="#64748b" stroke="{INK}" stroke-width="8"/>
+              <circle cx="540" cy="{floor_y-250}" r="185" fill="#475569" stroke="{INK}" stroke-width="5"/>
+              <circle cx="540" cy="{floor_y-250}" r="62" fill="#94a3b8" stroke="{INK}" stroke-width="5"/>
+              <line x1="540" y1="{floor_y-380}" x2="540" y2="{floor_y-120}" stroke="#cbd5e1" stroke-width="14"/>
+              <line x1="410" y1="{floor_y-250}" x2="670" y2="{floor_y-250}" stroke="#cbd5e1" stroke-width="14"/>
+              <rect x="85" y="{floor_y-210}" width="180" height="210" rx="8" fill="#1e293b" stroke="{INK}" stroke-width="5"/>
+              <rect x="105" y="{floor_y-170}" width="140" height="32" rx="4" fill="#facc15" stroke="{INK}" stroke-width="3"/>
+              <rect x="105" y="{floor_y-120}" width="140" height="32" rx="4" fill="#eab308" stroke="{INK}" stroke-width="3"/>
+            '''
+        elif theme == "courtroom_trial":
+            props = f'''
+              <!-- Judge Bench + Scales of Justice Emblem + Wooden Paneling -->
+              <rect x="260" y="{floor_y-270}" width="560" height="270" rx="8" fill="#7c4a2d" stroke="{INK}" stroke-width="6"/>
+              <rect x="245" y="{floor_y-290}" width="590" height="26" rx="6" fill="#9a5b36" stroke="{INK}" stroke-width="5"/>
+              <circle cx="540" cy="790" r="95" fill="#fbbf24" fill-opacity="0.2" stroke="#fbbf24" stroke-width="5"/>
+              <line x1="470" y1="790" x2="610" y2="790" stroke="#fbbf24" stroke-width="7"/>
+              <line x1="540" y1="730" x2="540" y2="855" stroke="#fbbf24" stroke-width="7"/>
+            '''
+        elif theme == "airplane_cabin":
+            props = f'''
+              <!-- Airplane Cabin Windows + Overhead Bins + Passenger Seats -->
+              <rect x="120" y="680" width="840" height="90" rx="18" fill="#f1f5f9" stroke="{INK}" stroke-width="5"/>
+              <rect x="150" y="830" width="110" height="160" rx="45" fill="#38bdf8" stroke="{INK}" stroke-width="6"/>
+              <rect x="485" y="830" width="110" height="160" rx="45" fill="#38bdf8" stroke="{INK}" stroke-width="6"/>
+              <rect x="820" y="830" width="110" height="160" rx="45" fill="#38bdf8" stroke="{INK}" stroke-width="6"/>
+              <rect x="100" y="{floor_y-180}" width="210" height="180" rx="16" fill="#1d4ed8" stroke="{INK}" stroke-width="5"/>
+              <rect x="770" y="{floor_y-180}" width="210" height="180" rx="16" fill="#1d4ed8" stroke="{INK}" stroke-width="5"/>
+            '''
+        else:
+            props = f'''
+              <!-- Blast Door with gear rivets + pipes + hazard stripe -->
+              <circle cx="540" cy="{floor_y-235}" r="235" fill="#475569" stroke="{INK}" stroke-width="8"/>
+              <circle cx="540" cy="{floor_y-235}" r="165" fill="#334155" stroke="{INK}" stroke-width="5"/>
+              <line x1="540" y1="{floor_y-370}" x2="540" y2="{floor_y-100}" stroke="#94a3b8" stroke-width="14"/>
+              <line x1="405" y1="{floor_y-235}" x2="675" y2="{floor_y-235}" stroke="#94a3b8" stroke-width="14"/>
+              <rect x="85" y="720" width="52" height="720" fill="#64748b" stroke="{INK}" stroke-width="5"/>
+              <rect x="945" y="720" width="52" height="720" fill="#64748b" stroke="{INK}" stroke-width="5"/>
+              <rect x="0" y="{floor_y-24}" width="1080" height="24" fill="#eab308" stroke="{INK}" stroke-width="4.5"/>
+            '''
+        return _svg_wrap(defs, shell + props)
+
+    # ── 4B. HAUNTED MANSION & PITCH BLACK VOID (Gothic Cinema) ───────────────
+    if theme == "pitch_black_void":
+        defs = (
+            '<linearGradient id="backWallG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#020308"/><stop offset="100%" stop-color="#090c18"/></linearGradient>'
+            '<linearGradient id="floorG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#110e16"/><stop offset="100%" stop-color="#040407"/></linearGradient>'
+            '<radialGradient id="spotGlow" cx="50%" cy="62%" r="44%"><stop offset="0%" stop-color="#38bdf8" stop-opacity="0.18"/><stop offset="100%" stop-color="#000000" stop-opacity="0"/></radialGradient>'
+        )
+        shell = _svg_perspective_room("#020308", "#090c18", "#020205", "#110e16", "#040407", trim_col="#0c0a12")
+        cone = '<polygon points="480,0 600,0 840,1580 240,1580" fill="#bae6fd" fill-opacity="0.07"/><rect x="0" y="0" width="1080" height="1920" fill="url(#spotGlow)"/>'
+        return _svg_wrap(defs, shell + cone)
+
+    if theme == "haunted_mansion":
+        narr_low = f"{scene.get('narration', '')} {scene.get('bg_description', '')}".lower() if scene else ""
+        defs = (
+            '<linearGradient id="backWallG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#0c1022"/><stop offset="100%" stop-color="#1e162b"/></linearGradient>'
+            '<linearGradient id="floorG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#3b2316"/><stop offset="100%" stop-color="#180d08"/></linearGradient>'
+        )
+        shell = _svg_perspective_room("#0c1022", "#1e162b", "#090b18", "#3b2316", "#180d08", trim_col="#291711")
+        # Wainscoting dark wood paneling + cobwebs
+        wainscot = (
+            f'<rect x="108" y="1120" width="864" height="314" fill="#24140e" stroke="{INK}" stroke-width="5"/>'
+            + "".join(f'<rect x="{138 + k*140}" y="1150" width="110" height="250" rx="4" fill="#1b0f0a" stroke="{INK}" stroke-width="3.5"/>' for k in range(6))
+            + '<path d="M108,82 Q210,140 280,82 M108,160 Q190,190 230,82" fill="none" stroke="#94a3b8" stroke-opacity="0.32" stroke-width="3"/>'
+            + '<path d="M972,82 Q870,140 800,82 M972,160 Q890,190 850,82" fill="none" stroke="#94a3b8" stroke-opacity="0.32" stroke-width="3"/>'
+        )
+        if "mirror" in narr_low or "crimson" in narr_low or "gương" in narr_low:
+            # Cracked Antique Ornate Vanity Mirror dripping crimson liquid
+            focal = (
+                f'<ellipse cx="640" cy="790" rx="205" ry="285" fill="#92400e" stroke="{INK}" stroke-width="7"/>'
+                f'<ellipse cx="640" cy="790" rx="172" ry="250" fill="#1e293b" stroke="#b45309" stroke-width="6"/>'
+                '<polygon points="530,610 620,560 735,950 645,1000" fill="#93c5fd" fill-opacity="0.16"/>'
+                '<polyline points="560,620 645,765 745,720 635,890 690,1010" fill="none" stroke="#e2e8f0" stroke-width="4.5"/>'
+                '<path d="M585,990 L585,1135 Q585,1155 597,1135 L597,1005 Z" fill="#dc2626" stroke="#450a0a" stroke-width="3"/>'
+                '<path d="M642,1025 L642,1210 Q642,1235 658,1210 L658,1025 Z" fill="#b91c1c" stroke="#450a0a" stroke-width="3"/>'
+                '<path d="M695,985 L695,1105 Q695,1122 708,1105 L708,992 Z" fill="#ef4444" stroke="#450a0a" stroke-width="3"/>'
+                '<circle cx="650" cy="1265" r="9" fill="#dc2626"/>'
+                f'<rect x="470" y="1190" width="340" height="245" rx="8" fill="#3f2014" stroke="{INK}" stroke-width="6"/>'
+            )
+        elif "brick" in narr_low or "door" in narr_low or "entrance" in narr_low or "cửa" in narr_low:
+            # Heavy wooden front entrance completely bricked over!
+            bricks = []
+            for row_i, by in enumerate(range(620, 1430, 54)):
+                off = 32 if row_i % 2 else 0
+                for bx in range(365, 705, 72):
+                    w_b = min(68, 715 - (bx + off))
+                    if w_b > 18:
+                        bricks.append(f'<rect x="{bx + off}" y="{by}" width="{w_b}" height="48" rx="3" fill="#7f1d1d" stroke="{INK}" stroke-width="3.5"/>')
+            focal = (
+                f'<rect x="335" y="585" width="410" height="850" rx="14" fill="#451a03" stroke="{INK}" stroke-width="8"/>'
+                + "".join(bricks)
+                + f'<rect x="315" y="565" width="450" height="34" rx="6" fill="#291509" stroke="{INK}" stroke-width="6"/>'
+            )
+        elif layout in ("B", "D") or "upstairs" in narr_low or "stair" in narr_low:
+            # Grand creaking wooden staircase + flickering wall sconces
+            steps = "".join(
+                f'<rect x="{440 + s_i*48}" y="{1410 - s_i*52}" width="{490 - s_i*48}" height="52" fill="#4a2818" stroke="{INK}" stroke-width="5"/>'
+                for s_i in range(8)
+            )
+            focal = (
+                steps
+                + f'<line x1="440" y1="1410" x2="824" y2="994" stroke="#78350f" stroke-width="18"/>'
+                + f'<rect x="210" y="650" width="150" height="210" rx="6" fill="#1e1b4b" stroke="#92400e" stroke-width="8"/>'
+                + '<circle cx="265" cy="735" r="7" fill="#ef4444"/><circle cx="305" cy="735" r="7" fill="#ef4444"/>'
+            )
+        else:
+            # Gothic Grand Hallway: Moonlit tall arched window + brass chandelier + moonlight floor shaft
+            focal = (
+                f'<path d="M400,980 L400,520 Q540,340 680,520 L680,980 Z" fill="#0f172a" stroke="{INK}" stroke-width="8"/>'
+                '<circle cx="585" cy="535" r="46" fill="#e2e8f0" fill-opacity="0.9"/>'
+                f'<line x1="540" y1="415" x2="540" y2="980" stroke="{INK}" stroke-width="6"/>'
+                f'<line x1="400" y1="710" x2="680" y2="710" stroke="{INK}" stroke-width="6"/>'
+                '<polygon points="400,980 680,980 860,1680 220,1680" fill="#38bdf8" fill-opacity="0.11"/>'
+                f'<line x1="540" y1="0" x2="540" y2="210" stroke="{INK}" stroke-width="7"/>'
+                f'<path d="M410,210 Q540,280 670,210" fill="none" stroke="#b45309" stroke-width="10"/>'
+                '<circle cx="410" cy="192" r="12" fill="#fde047" fill-opacity="0.8"/><circle cx="670" cy="192" r="12" fill="#fde047" fill-opacity="0.8"/>'
+            )
+        return _svg_wrap(defs, shell + wainscot + focal)
+
+    # ── 5. DRAMATIC VOID ──────────────────────────────────────────────────────
+    defs = '<linearGradient id="backWallG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#090b14"/><stop offset="100%" stop-color="#171c30"/></linearGradient><linearGradient id="floorG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#1a2038"/><stop offset="100%" stop-color="#0b0e1a"/></linearGradient>'
+    shell = _svg_perspective_room("#090b14", "#171c30", "#080a12", "#1a2038", "#0b0e1a")
+    beam = '<polygon points="440,0 640,0 880,1520 200,1520" fill="#fde047" fill-opacity="0.12"/>'
+    return _svg_wrap(defs, shell + beam)
+
+
+def rasterize_scene_vector_base(
+    scene: dict,
+    project_dir: Optional[Path] = None,
+    canvas_size: tuple[int, int] = (1188, 2112),
+) -> Image.Image:
+    """
+    Rasterize the Human-Scale Modular SVG background cleanly (NEVER baking animated sprites).
+    """
+    W, H = canvas_size
+    theme = str(scene.get("world_theme") or "city_street").strip()
+    mood = _detect_lighting_mood(scene, theme)
+    layout, seed = _resolve_layout_and_seed(scene)
+
+    sg_sig = ""
+    if isinstance(scene.get("scene_graph"), dict) and scene["scene_graph"].get("mode") == "custom_scene_graph":
+        from modules.scene_architect import scene_graph_signature
+        sg_sig = scene_graph_signature(scene["scene_graph"])
+
+    hints_sig = ""
+    if isinstance(scene.get("bg_detail_hints"), dict) and scene["bg_detail_hints"]:
+        hints_sig = json.dumps(scene["bg_detail_hints"], sort_keys=True)
+
+    wr_sig = ""
+    if isinstance(scene.get("world_recipe"), dict) and scene["world_recipe"]:
+        from modules.world_composer import world_recipe_signature
+        wr_sig = world_recipe_signature(scene["world_recipe"], str(scene.get("shot_type") or "medium"))
+
+    sig_parts = [
+        "v11_0",
+        theme,
+        str(scene.get("shot_type") or "medium"),
+        layout,
+        mood,
+        str(scene.get("scale_mode") or "normal"),
+        sg_sig,
+        wr_sig,
+        hints_sig,
+        str(seed),
+        f"{W}x{H}",
+    ]
+    key = hashlib.sha1("|".join(sig_parts).encode("utf-8")).hexdigest()
+
+    with _SVG_CACHE_LOCK:
+        cached = _SVG_RASTER_CACHE.get(key)
+        if cached is not None:
+            _SVG_RASTER_CACHE.move_to_end(key)
+            return cached.copy()
+
+    svg_text = build_scene_svg(scene, theme)
+    img = render_svg_string_to_pil(svg_text, W, H)
+    img = _add_subtle_grain(img)
+
+    with _SVG_CACHE_LOCK:
+        _SVG_RASTER_CACHE[key] = img
+        while len(_SVG_RASTER_CACHE) > _MAX_CACHE_ITEMS:
+            _SVG_RASTER_CACHE.popitem(last=False)
+
+    return img.copy()
+
+
+def generate_scene_vector_bgs_batch(
+    scenes: list[dict],
+    project_dir: Path,
+    only_scene_id: Optional[str] = None,
+    use_ai_svg: bool = False,
+    force_reroll: bool = False,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> list[dict]:
+    """
+    Assign modular layout_variant, lighting_mood, bg_seed, and anchor-safe animated_assets
+    in 0.1s without overwriting with crude raw LLM-SVG boxes.
+    """
+    _check_cancel(cancel_event)
+    targets = [
+        (idx, sc)
+        for idx, sc in enumerate(scenes)
+        if (not only_scene_id or sc["id"] == only_scene_id)
+        and not (sc.get("bg_mode") == "uploaded_video" and not only_scene_id)
+    ]
+    total = max(len(targets), 1)
+    prev_layout = None
+
+    for done_idx, (idx, sc) in enumerate(targets):
+        _check_cancel(cancel_event)
+        if progress_cb:
+            pct = int(round(100 * done_idx / total))
+            progress_cb(pct, f"Đang dựng Vector 2D chuẩn tỷ lệ {done_idx + 1}/{len(targets)}: {sc.get('title', sc['id'])}")
+
+        if force_reroll or not sc.get("bg_seed"):
+            sc["bg_seed"] = random.randint(100, 99999)
+        if force_reroll or not sc.get("layout_variant") or sc.get("layout_variant") == "auto":
+            choices = [v for v in LAYOUT_VARIANTS if v != prev_layout]
+            sc["layout_variant"] = choices[(idx + int(sc["bg_seed"])) % len(choices)]
+        prev_layout = sc["layout_variant"]
+
+        if not sc.get("lighting_mood"):
+            sc["lighting_mood"] = "auto"
+
+        from modules.vector_assets import infer_animated_assets
+        sc["animated_assets"] = infer_animated_assets(sc)
+        sc["bg_mode"] = "vector_2d"
+        sc["bg_file"] = None
+        sc["vector_svg_file"] = None
+        sc["bg_provider"] = "svg-modular-v3"
+        sc["image_seed"] = int(sc.get("image_seed") or 1) + 1
+
+    _check_cancel(cancel_event)
+    if progress_cb:
+        progress_cb(100, "Hoàn tất dựng Vector 2D chuẩn tỷ lệ & đa biến thể!")
+    return scenes
