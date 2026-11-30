@@ -1979,6 +1979,26 @@ def _apply_shot_camera(
     x1 = max(0.0, min(W - cw, focus_x - cw / 2.0))
     y1 = max(0.0, min(H - ch, focus_y - ch / 2.0))
 
+    # Head safety margin (QA R2): when the actor is visible, keep the
+    # whole head circle inside the crop window. Without this, OTS /
+    # worm-eye / wide-giant framings push the head off the left/top
+    # edge (head radius grows with s_scale while the focus sits
+    # elsewhere). When the head is larger than the crop itself
+    # (extreme closeup) the crop is centred on the face instead —
+    # the closeup framing itself, not an edge cut.
+    if actor_visible:
+        head_r = 59.0 * (W / 1080.0) * max(s_scale, 0.0) * 1.15 + 0.02 * W
+
+        def _clamp_head_axis(c1: float, csize: float, f: float, total: float) -> float:
+            lo = max(0.0, f + head_r - csize)
+            hi = min(total - csize, f - head_r)
+            if lo <= hi:
+                return min(max(c1, lo), hi)
+            return max(0.0, min(total - csize, f - csize / 2.0))
+
+        x1 = _clamp_head_axis(x1, cw, hx, W)
+        y1 = _clamp_head_axis(y1, ch, hy, H)
+
     framed = working.crop((int(x1), int(y1), int(x1 + cw), int(y1 + ch)))
     if framed.size != (out_w, out_h):
         framed = framed.resize((out_w, out_h), Image.Resampling.BILINEAR)

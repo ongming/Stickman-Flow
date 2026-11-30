@@ -1960,8 +1960,18 @@ def draw_stickman_on_image(
         _draw_mouth(d, pose.get("mouth_mode", "none"), hx + mouth_off_x, hy, eye_ang, s, t, OUTLINE)
         _draw_accessory(d, accessory, hx, hy, head_r, eye_ang, s, OUTLINE, hoodie_main, hoodie_dark)
         if has_phone_glow:
-            # Cold cyan light cast from smartphone screen onto front of face & hoodie
-            d.ellipse([hx - head_r * 0.65, hy - head_r * 0.55, hx + head_r * 1.05, hy + head_r * 0.95], fill=(56, 189, 248, 52))
+            # Cold cyan light cast from smartphone screen onto front of face & hoodie.
+            # Drawn on a separate overlay and alpha-composited: drawing it
+            # directly on the actor overlay with ImageDraw would REPLACE
+            # the head/face pixels with translucent cyan, so the final
+            # composite showed the background through the face as a
+            # saturated disc, erasing eyes/mouth (QA R2). Compositing
+            # washes over the face instead, matching the JS canvas
+            # preview (rgba wash).
+            _glow_ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+            _gd = ImageDraw.Draw(_glow_ov)
+            _gd.ellipse([hx - head_r * 0.65, hy - head_r * 0.55, hx + head_r * 1.05, hy + head_r * 0.95], fill=(56, 189, 248, 52))
+            overlay.alpha_composite(_glow_ov)
 
     # 7. Stylized Action FX
     fx = pose["fx"]

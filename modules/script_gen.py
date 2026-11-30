@@ -434,7 +434,14 @@ def parse_director_cues_from_script(scene: dict, index: int = 0) -> dict:
     if scene.get("world_theme") in ("inside_brain", "bloodstream", "stomach_interior", "lungs_airway", "cellular_micro") or scene.get("shot_type") in ("over_the_shoulder", "silhouette_backlit", "bird_eye_down", "closeup", "extreme_closeup"):
         scene["visual_callout"] = "none"
 
-    if has_kw(low, ("màn hình điện thoại", "ánh sáng xanh")):
+    # Phone-screen glow only: bare "ánh sáng xanh" (blue/green ambient
+    # light — portal, tower, crystal glow) must NOT trigger it. That
+    # false trigger painted a cyan disc over the actor's face (QA R2:
+    # T1 S04, T2 S04, T4 S01/S09 all carry "ánh sáng xanh" in the
+    # director cue and no phone anywhere).
+    if has_kw(low, ("màn hình điện thoại", "ánh sáng điện thoại",
+                    "ánh sáng từ điện thoại", "phone screen",
+                    "smartphone screen", "phone glow")):
         scene["phone_glow"] = True
 
     # 5. Explicit dive transitions + camera motion cues
