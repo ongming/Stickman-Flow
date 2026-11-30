@@ -84,6 +84,40 @@ def get_scene_actor_scale(theme: str, base_scale: float = 1.05, shot_type: Optio
         factor = max(factor, 0.85)
     return max(0.25, min(3.20, float(base_scale) * factor))
 
+
+# ── Phase 8: keep the actor off the shot-intent hero ──────────────────────
+# In the Python composite (render_unified_2d_frame, used by the video
+# renderer) the actor is drawn ON TOP of the background, so on macro /
+# closeup / silhouette shots it covers the hero prop (the captain's face,
+# the glowing eyes, the monsters). Hide the actor when a hero prop owns
+# the frame; on a silhouette monster/entity shot shrink it and push it to
+# the screen edge instead, as the cue directs ("ép nhân vật lùi sát mép").
+# Shots WITHOUT a hero (walking, watchful eyes, smoke, collapse, pointing)
+# are carried by the actor and are never hidden. An explicit
+# force_actor_visible flag on the scene opts out.
+def resolve_hero_actor_adjustment(scene: dict) -> tuple[bool, float, Optional[float]]:
+    """Return (hide_actor, scale_multiplier, edge_x_or_None)."""
+    if not isinstance(scene, dict) or scene.get("force_actor_visible"):
+        return False, 1.0, None
+    intent = scene.get("shot_intent") if isinstance(scene.get("shot_intent"), dict) else {}
+    hero_prop = str(intent.get("hero_prop") or "")
+    if not hero_prop:
+        return False, 1.0, None
+    framing = str(intent.get("framing") or "medium").lower()
+    subject = str(intent.get("subject") or "")
+    if framing == "silhouette" and (hero_prop == "monster_silhouettes" or subject == "entity"):
+        try:
+            sx0 = float(scene.get("stickman_x", 0.5))
+        except (TypeError, ValueError):
+            sx0 = 0.5
+        edge_x = 0.86 if 0.35 <= sx0 <= 0.65 else None
+        return False, 0.45, edge_x
+    if framing in ("macro", "closeup", "silhouette") or hero_prop in (
+        "captain_face", "glowing_eyes", "monster_silhouettes",
+    ):
+        return True, 1.0, None
+    return False, 1.0, None
+
 WORLD_PHYSICS = {
     "normal": "Trọng lực chuẩn",
     "zero_gravity": "Không trọng lực (Trôi nổi)",
@@ -1541,15 +1575,23 @@ def render_bg_layer(
 
     eff_t = 0.35 if physics == "time_freeze" else t
     try:
-        from modules.svg_vector_engine import rasterize_scene_vector_base
+        from modules.svg_vector_engine import rasterize_scene_vector_base, render_time_deduped_scene
         from modules.vector_assets import composite_animated_assets, infer_animated_assets
 
         anim_assets = scene.get("animated_assets")
         if anim_assets is None:
             anim_assets = infer_animated_assets(scene)
 
+        # Phase 8: render-time dedup by subject (copy only; the caller's
+        # scene is never mutated). The rasterized backdrop and the live
+        # sprite composite both use the filtered list, so a hero ship /
+        # chest is drawn exactly once.
+        eff_scene = render_time_deduped_scene({**scene, "animated_assets": anim_assets})
+        if isinstance(eff_scene, dict):
+            anim_assets = eff_scene.get("animated_assets")
+
         pdir = Path(project_dir) if project_dir else None
-        stage = rasterize_scene_vector_base({**scene, "animated_assets": anim_assets}, project_dir=pdir, canvas_size=canvas_size)
+        stage = rasterize_scene_vector_base(eff_scene, project_dir=pdir, canvas_size=canvas_size)
         if include_animated:
             stage = _draw_scene_props_layer(stage, scene, "bg", eff_t, cam_dx_norm=cam_dx_norm)
             stage = composite_animated_assets(stage, anim_assets, "behind", t, dur, physics, cam_dx_norm=cam_dx_norm)
@@ -2058,6 +2100,14 @@ def render_unified_2d_frame(
         else:
             facing = str((character_cfg or {}).get("facing") or "front").lower()
 
+    # Phase 8: a hero prop that owns the frame hides/shrinks the actor so
+    # it cannot cover the hero. Hero-less shots keep the actor untouched.
+    hide_actor, actor_mult, actor_edge_x = resolve_hero_actor_adjustment(scene)
+    if actor_edge_x is not None and not has_fg_lock:
+        sx = actor_edge_x
+    if actor_mult != 1.0:
+        s_scale *= actor_mult
+
     eff_t = (dur * 0.35) if (cam_motion == "freeze_punch" and 0.35 <= prog <= 0.55) else t
 
     cam_dx_norm = 0.0
@@ -2091,7 +2141,7 @@ def render_unified_2d_frame(
     actor_mode = str(scene.get("actor_mode") or "auto").lower()
     if actor_mode == "auto" and theme in ("inside_brain", "bloodstream", "stomach_interior", "lungs_airway", "cellular_micro") and str(scene.get("stickman_anim") or "") == "none":
         actor_mode = "hidden"
-    show_actor = bool(anim and anim != "none" and actor_mode != "hidden")
+    show_actor = bool(anim and anim != "none" and actor_mode != "hidden" and not hide_actor)
 
     face_x, face_y, _ = _compute_face_anchor(anim, eff_t, (sx, sy), s_scale, canvas_size[0], canvas_size[1])
     if show_actor:

@@ -744,6 +744,254 @@ def _svg_wrap(defs_inner: str, body: str) -> str:
     )
 
 
+# ── Phase 8: render-time dedup by SUBJECT (not by id) ────────────────────
+# Recipe focal_props bypass merge_render_assets, so a chest / coin / ship
+# sprite drawn by the recipe compiler duplicates the shot-intent hero drawn
+# on top of it (two ships in S02, a small chest in every shot). This filter
+# runs ONLY at render time, on a COPY of the scene: the saved scene dict is
+# never mutated, and scenes without a shot_intent are returned untouched
+# (identical object), so legacy renders stay byte-identical.
+
+_HERO_ALIAS_ASSETS = {
+    "ghost_ship": {"ghost_ship_sea"},
+    "torn_map": {"ancient_scroll"},
+    "skull_island": {"skull_danger"},
+    "bone_hand_lock": {"padlock_security"},
+    "sand_dust": {"gold_coins"},
+    "treasure_chest": {"treasure_chest"},
+}
+
+_HERO_ALIAS_QUERY_WORDS = {
+    "ghost_ship": ("ship", "sail", "ghost ship", "pirate ship"),
+    "torn_map": ("map", "scroll", "parchment"),
+    "skull_island": ("skull", "island"),
+    "island_wide": ("skull", "island"),
+    "bone_hand_lock": ("lock", "padlock", "hand", "skeleton hand", "bone hand"),
+    "sand_dust": ("dust", "sand"),
+    "curse_tablet": ("tablet", "curse"),
+    "spike_trap": ("spike", "trap"),
+    "fire_sword": ("sword", "blade", "flame", "fire"),
+    "monster_silhouettes": ("monster", "skeleton", "jaws"),
+    "glowing_eyes": ("eye", "eyes"),
+    "captain_face": ("captain", "face"),
+    "treasure_chest": ("chest", "treasure", "gold", "coin"),
+}
+
+# Subjects whose shot is carried by the actor / the fx overlay: any stray
+# chest or coin prop would steal the subject, so it is suppressed.
+_NO_HERO_CHEST_SUBJECTS = frozenset(
+    {"walking", "entity", "smoke", "collapse", "pointing", "face"}
+)
+
+
+def _norm_query(q: object) -> str:
+    return str(q or "").strip().lower().replace("_", " ").replace("-", " ")
+
+
+def _is_chest_query(q: str) -> bool:
+    toks = set(q.split())
+    return bool(toks & {"chest", "treasure", "coins", "coin", "gem", "jewel", "crown", "gold"})
+
+
+def _is_chest_asset(aid: str) -> bool:
+    return bool(set(aid.split("_")) & {"chest", "treasure", "gold", "coin", "coins", "gem", "jewel", "crown"})
+
+
+def _is_ship_query(q: str) -> bool:
+    toks = set(q.split())
+    return "ship" in toks or "sail" in toks or "boat" in toks or "ghost ship" in q or "pirate ship" in q
+
+
+def _is_ship_asset(aid: str) -> bool:
+    toks = set(aid.split("_"))
+    return "ship" in toks or "sail" in toks or aid == "ghost_ship_sea"
+
+
+def _dedup_decision(hero_prop: str, subject: str, fx_tokens: list) -> Optional[dict]:
+    """Return the suppression decision, or None when nothing is filtered."""
+    if hero_prop:
+        return {
+            "suppress_chest": True,
+            "suppress_ship": hero_prop == "ghost_ship",
+            "alias_assets": set(_HERO_ALIAS_ASSETS.get(hero_prop, ())),
+            "alias_words": tuple(_HERO_ALIAS_QUERY_WORDS.get(hero_prop, ())),
+        }
+    if subject in _NO_HERO_CHEST_SUBJECTS or "black_smoke" in fx_tokens or "collapse" in fx_tokens:
+        return {"suppress_chest": True, "suppress_ship": False, "alias_assets": set(), "alias_words": ()}
+    return None
+
+
+def _focal_suppressed(fp: object, decision: dict) -> bool:
+    if not isinstance(fp, dict):
+        return False
+    q = _norm_query(fp.get("query"))
+    if not q:
+        return False
+    if decision["suppress_chest"] and _is_chest_query(q):
+        return True
+    if decision["suppress_ship"] and _is_ship_query(q):
+        return True
+    return any(w in q for w in decision["alias_words"])
+
+
+def _asset_suppressed(item: object, decision: dict) -> bool:
+    if not isinstance(item, dict):
+        return False
+    aid = str(item.get("asset") or "")
+    if not aid:
+        return False
+    if aid in decision["alias_assets"]:
+        return True
+    if decision["suppress_chest"] and _is_chest_asset(aid):
+        return True
+    if decision["suppress_ship"] and _is_ship_asset(aid):
+        return True
+    return any(w in aid for w in decision["alias_words"])
+
+
+def render_time_deduped_scene(scene: Optional[dict]) -> Optional[dict]:
+    """Render-time copy of ``scene`` with duplicate-subject props removed.
+
+    Filters ``world_recipe.focal_props`` and ``animated_assets`` that
+    duplicate the shot-intent hero (same subject) or leak a chest/coins
+    into a shot carried by the actor / an fx overlay. Returns the original
+    scene object unchanged when there is no shot intent or nothing to
+    filter, so caching and legacy renders are unaffected.
+    """
+    if not isinstance(scene, dict):
+        return scene
+    intent = scene.get("shot_intent") if isinstance(scene.get("shot_intent"), dict) else {}
+    hero_prop = str(intent.get("hero_prop") or "")
+    subject = str(intent.get("subject") or "")
+    decision = _dedup_decision(hero_prop, subject, _resolve_overlay_fx(scene, intent))
+    if decision is None:
+        return scene
+    out = dict(scene)
+    changed = False
+    recipe = scene.get("world_recipe")
+    if isinstance(recipe, dict) and isinstance(recipe.get("focal_props"), list):
+        kept = [fp for fp in recipe["focal_props"] if not _focal_suppressed(fp, decision)]
+        if len(kept) != len(recipe["focal_props"]):
+            new_recipe = dict(recipe)
+            new_recipe["focal_props"] = kept
+            out["world_recipe"] = new_recipe
+            changed = True
+    assets = scene.get("animated_assets")
+    if isinstance(assets, list):
+        kept_a = [a for a in assets if not _asset_suppressed(a, decision)]
+        if len(kept_a) != len(assets):
+            out["animated_assets"] = kept_a
+            changed = True
+    return out if changed else scene
+
+
+# ── Phase 8: full-frame fx overlays ─────────────────────────────────────────
+# Drawn from shot_intent.fx (or the subject-implied fx) on top of / behind
+# the hero. Every fragment carries a data-fx marker so tests and QA can
+# verify the effect exists. Pure SVG, no new dependency. Only scenes with
+# a structured shot_intent reach this code.
+
+_FX_OVERLAY_TOKENS = ("black_smoke", "collapse", "burn_ash", "green_glow")
+
+
+def _resolve_overlay_fx(scene: dict, intent: dict) -> list[str]:
+    """Fx tokens to draw: intent fx + subject-implied + narration fallback.
+
+    Smoke / collapse subjects imply their own overlay even when an older
+    stored intent has no fx tokens. The narration fallback only fires on
+    narrow burn / green-light phrases ("burns away", "charred", "green
+    lights") — "burning in his eyes" must NOT trigger a burn overlay.
+    """
+    tokens: list[str] = []
+    for tok in (intent.get("fx") or []):
+        if tok in _FX_OVERLAY_TOKENS and tok not in tokens:
+            tokens.append(tok)
+    subject = str(intent.get("subject") or "")
+    if subject == "smoke" and "black_smoke" not in tokens:
+        tokens.append("black_smoke")
+    if subject == "collapse" and "collapse" not in tokens:
+        tokens.append("collapse")
+    narr = f"{scene.get('narration') or ''} {scene.get('title') or ''}".lower()
+    if "burn_ash" not in tokens and any(
+        k in narr for k in ("burns away", "burnt", "burning map", "charred", "cháy", "tro tàn", "ashes", " ash ")
+    ):
+        tokens.append("burn_ash")
+    if "green_glow" not in tokens and any(
+        k in narr for k in ("green light", "green lights", "emerald", "ánh sáng xanh")
+    ):
+        tokens.append("green_glow")
+    return tokens
+
+
+def _fx_fragment(token: str, rng: random.Random) -> str:
+    """Return a full-frame (1080x1920) fx fragment with a data-fx marker."""
+    if token == "black_smoke":
+        embers = "".join(
+            f'<circle cx="{rng.randint(180, 900)}" cy="{rng.randint(880, 1420)}" r="{rng.randint(6, 14)}" fill="#f97316" fill-opacity="0.85"/>'
+            for _ in range(9)
+        )
+        inner = (
+            '<rect x="0" y="0" width="1080" height="520" fill="#0f172a" fill-opacity="0.45"/>'
+            '<rect x="0" y="420" width="1080" height="420" fill="#0f172a" fill-opacity="0.28"/>'
+            '<ellipse cx="250" cy="430" rx="250" ry="130" fill="#1e293b" fill-opacity="0.72"/>'
+            '<ellipse cx="540" cy="300" rx="290" ry="150" fill="#334155" fill-opacity="0.68"/>'
+            '<ellipse cx="810" cy="450" rx="240" ry="125" fill="#1e293b" fill-opacity="0.72"/>'
+            '<ellipse cx="400" cy="660" rx="270" ry="130" fill="#475569" fill-opacity="0.55"/>'
+            '<ellipse cx="680" cy="700" rx="250" ry="120" fill="#334155" fill-opacity="0.55"/>'
+            '<path d="M300,900 Q360,700 300,520 Q250,360 330,220" fill="none" stroke="#475569" stroke-width="26" stroke-linecap="round" stroke-opacity="0.5"/>'
+            '<path d="M740,920 Q700,720 760,540 Q810,380 750,240" fill="none" stroke="#475569" stroke-width="26" stroke-linecap="round" stroke-opacity="0.5"/>'
+            + embers
+        )
+        return f'<g data-fx="black_smoke">{inner}</g>'
+    if token == "collapse":
+        rocks = "".join(
+            f'<polygon points="{cx},{cy} {cx + 52},{cy - 34} {cx + 96},{cy + 18} {cx + 40},{cy + 62}" fill="#475569" stroke="{INK}" stroke-width="5"/>'
+            for cx, cy in ((180, 620), (760, 480), (480, 820), (880, 900), (300, 1080), (640, 1180))
+        )
+        inner = (
+            '<polyline points="60,80 300,520 240,900 520,1320 460,1700" fill="none" stroke="#0f172a" stroke-width="11" stroke-opacity="0.85"/>'
+            '<polyline points="1020,140 780,560 860,940 580,1340 640,1720" fill="none" stroke="#0f172a" stroke-width="8" stroke-opacity="0.8"/>'
+            '<polyline points="540,0 500,420 580,820 520,1240" fill="none" stroke="#0f172a" stroke-width="6" stroke-opacity="0.7"/>'
+            + rocks
+            + '<rect x="0" y="1620" width="1080" height="300" fill="#0369a1" fill-opacity="0.78"/>'
+            '<path d="M0,1620 Q135,1580 270,1620 T540,1620 T810,1620 T1080,1620" fill="none" stroke="#e0f2fe" stroke-width="8" stroke-linecap="round"/>'
+            '<path d="M0,1740 Q180,1700 360,1740 T720,1740 T1080,1740" fill="none" stroke="#bae6fd" stroke-width="6" stroke-opacity="0.7"/>'
+        )
+        return f'<g data-fx="collapse">{inner}</g>'
+    if token == "burn_ash":
+        ash = "".join(
+            f'<circle cx="{rng.randint(60, 1020)}" cy="{rng.randint(120, 1800)}" r="{rng.randint(4, 12)}" fill="#e2e8f0" fill-opacity="{rng.uniform(0.3, 0.6):.2f}"/>'
+            for _ in range(24)
+        )
+        embers = "".join(
+            f'<circle cx="{cx}" cy="{cy}" r="10" fill="#f97316" fill-opacity="0.9"/>'
+            for cx, cy in ((90, 1800), (180, 1720), (920, 1780), (990, 1680), (540, 1840), (70, 240), (1010, 300))
+        )
+        inner = (
+            '<rect x="10" y="10" width="1060" height="1900" fill="none" stroke="#05070e" stroke-width="46" stroke-opacity="0.8"/>'
+            '<ellipse cx="80" cy="90" rx="190" ry="110" fill="#05070e" fill-opacity="0.7"/>'
+            '<ellipse cx="1000" cy="80" rx="180" ry="105" fill="#05070e" fill-opacity="0.7"/>'
+            '<ellipse cx="90" cy="1840" rx="200" ry="110" fill="#05070e" fill-opacity="0.7"/>'
+            '<ellipse cx="990" cy="1850" rx="190" ry="105" fill="#05070e" fill-opacity="0.7"/>'
+            + ash + embers
+        )
+        return f'<g data-fx="burn_ash">{inner}</g>'
+    if token == "green_glow":
+        inner = (
+            '<ellipse cx="540" cy="900" rx="480" ry="560" fill="#34d399" fill-opacity="0.10"/>'
+            '<ellipse cx="540" cy="900" rx="340" ry="400" fill="#34d399" fill-opacity="0.16"/>'
+            '<ellipse cx="540" cy="900" rx="200" ry="240" fill="#6ee7b7" fill-opacity="0.22"/>'
+            '<rect x="0" y="700" width="1080" height="120" fill="#a7f3d0" fill-opacity="0.10"/>'
+            '<rect x="0" y="1060" width="1080" height="110" fill="#a7f3d0" fill-opacity="0.08"/>'
+            + "".join(
+                f'<polygon points="{cx},{cy - 26} {cx + 8},{cy - 8} {cx + 26},{cy} {cx + 8},{cy + 8} {cx},{cy + 26} {cx - 8},{cy + 8} {cx - 26},{cy} {cx - 8},{cy - 8}" fill="#6ee7b7" fill-opacity="0.85"/>'
+                for cx, cy in ((300, 620), (760, 560), (540, 420), (380, 1150), (700, 1220), (240, 900), (840, 880))
+            )
+        )
+        return f'<g data-fx="green_glow">{inner}</g>'
+    return ""
+
+
 # ── Phase 6: shot-intent compositions ─────────────────────────────────────
 # Hand-drawn hero props (pure SVG, no network, seeded only for dust).
 # Every hero fragment carries data-hero / data-hero-w so QA and tests can
@@ -755,8 +1003,14 @@ def _hero_group(name: str, width: int, inner: str) -> str:
     return f'<g data-hero="{name}" data-hero-w="{width}">{inner}</g>'
 
 
-def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.Random) -> tuple[str, int]:
-    """Return (svg_fragment, hero_width_px) for a hero prop key."""
+def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.Random, anchor: Optional[tuple[float, float]] = None) -> tuple[str, int]:
+    """Return (svg_fragment, hero_width_px) for a hero prop key.
+
+    ``anchor`` is the actor hand position in 1080x1920 pixels (from the
+    scene's stickman_x/y); only the fire_sword slash uses it, to seat a
+    small hilt near the actor's hand. Without an anchor the slash is
+    drawn hilt-less.
+    """
     if hero_prop == "captain_face":
         x, y = cx, cy
         inner = (
@@ -782,7 +1036,16 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
                 f'<circle cx="{ex - 32 * s:.0f}" cy="{y - 32 * s:.0f}" r="{18 * s:.0f}" fill="#ffffff"/>'
                 f'<polyline points="{ex - 190 * s:.0f},{y - 190 * s:.0f} {ex},{y - 230 * s:.0f} {ex + 190 * s:.0f},{y - 180 * s:.0f}" fill="none" stroke="{INK}" stroke-width="10" stroke-linecap="round"/>'
             )
-        inner = _eye(-1) + _eye(1) + f'<ellipse cx="{x}" cy="{y}" rx="{430 * s:.0f}" ry="{240 * s:.0f}" fill="#ef4444" fill-opacity="0.12"/>'
+        # Phase 8 grounding: the eyes sit INSIDE a dark face / rock-wall
+        # mass instead of floating disembodied in the frame. The mass is
+        # drawn first so the eyes and their glow sit on top of it.
+        mass = (
+            f'<ellipse cx="{x}" cy="{y + 50 * s:.0f}" rx="{470 * s:.0f}" ry="{300 * s:.0f}" fill="#05070e" stroke="{INK}" stroke-width="7"/>'
+            f'<path d="M{x - 470 * s:.0f},{y - 120 * s:.0f} L{x - 380 * s:.0f},{y - 260 * s:.0f} L{x - 250 * s:.0f},{y - 190 * s:.0f} L{x - 120 * s:.0f},{y - 280 * s:.0f} L{x + 40 * s:.0f},{y - 200 * s:.0f} L{x + 190 * s:.0f},{y - 270 * s:.0f} L{x + 320 * s:.0f},{y - 180 * s:.0f} L{x + 470 * s:.0f},{y - 110 * s:.0f}" fill="none" stroke="{INK}" stroke-width="6" stroke-linecap="round"/>'
+            f'<ellipse cx="{x}" cy="{y}" rx="{430 * s:.0f}" ry="{240 * s:.0f}" fill="none" stroke="#ef4444" stroke-width="5" stroke-opacity="0.35"/>'
+            f'<polyline points="{x - 300 * s:.0f},{y + 260 * s:.0f} {x - 200 * s:.0f},{y + 150 * s:.0f} {x - 240 * s:.0f},{y + 60 * s:.0f}" fill="none" stroke="#1e293b" stroke-width="6"/>'
+        )
+        inner = mass + _eye(-1) + _eye(1) + f'<ellipse cx="{x}" cy="{y}" rx="{430 * s:.0f}" ry="{240 * s:.0f}" fill="#ef4444" fill-opacity="0.12"/>'
         return _hero_group("glowing_eyes", int(880 * s), inner), int(880 * s)
     if hero_prop == "torn_map":
         x, y = cx, cy
@@ -857,7 +1120,8 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
                 f'<path d="M{x + 270 * s:.0f},{y - 400 * s:.0f} Q{x + 270 + dx * s:.0f},{y - 470 * s:.0f} {x + 270 + dx2 * s:.0f},{y - 430 * s:.0f}" fill="none" stroke="#16a34a" stroke-width="10" stroke-linecap="round"/>'
                 for dx, dx2 in ((-110, -170), (100, 170), (0, -20))
             )
-            + f'<ellipse cx="{x}" cy="{y}" rx="{470 * s:.0f}" ry="{330 * s:.0f}" fill="none" stroke="#e0f2fe" stroke-width="6" stroke-opacity="0.55" stroke-dasharray="26 18"/>'
+            + f'<ellipse cx="{x}" cy="{y + 265 * s:.0f}" rx="{380 * s:.0f}" ry="{38 * s:.0f}" fill="#d9a066" fill-opacity="0.55"/>'
+            + f'<path d="M{x - 430 * s:.0f},{y + 250 * s:.0f} Q{x - 200 * s:.0f},{y + 205 * s:.0f} {x},{y + 250 * s:.0f} T{x + 430 * s:.0f},{y + 250 * s:.0f}" fill="none" stroke="#e0f2fe" stroke-width="7" stroke-linecap="round"/>'
         )
         return _hero_group(name, int(720 * s), inner), int(720 * s)
     if hero_prop == "spike_trap":
@@ -884,8 +1148,18 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
                 f'<rect x="{x + (dx - 42) * s:.0f}" y="{y - fh * s:.0f}" width="{84 * s:.0f}" height="{fh * s:.0f}" rx="40" fill="#f8fafc" stroke="{INK}" stroke-width="6"/>'
                 f'<line x1="{x + (dx - 42) * s:.0f}" y1="{y - fh * s * 0.55:.0f}" x2="{x + (dx + 42) * s:.0f}" y2="{y - fh * s * 0.55:.0f}" stroke="{INK}" stroke-width="4"/>'
             )
+        # Phase 8 grounding: the hand grows out of a forearm + sleeve so it
+        # reads as a reaching arm, not a floating hand. Drawn first so the
+        # palm, fingers and lock sit on top of it.
+        forearm = (
+            f'<rect x="{x - 115 * s:.0f}" y="{y + 200 * s:.0f}" width="{230 * s:.0f}" height="{330 * s:.0f}" rx="50" fill="#f8fafc" stroke="{INK}" stroke-width="6"/>'
+            f'<line x1="{x - 115 * s:.0f}" y1="{y + 340 * s:.0f}" x2="{x + 115 * s:.0f}" y2="{y + 340 * s:.0f}" stroke="{INK}" stroke-width="4"/>'
+            f'<rect x="{x - 155 * s:.0f}" y="{y + 440 * s:.0f}" width="{310 * s:.0f}" height="{150 * s:.0f}" rx="40" fill="#1e293b" stroke="{INK}" stroke-width="6"/>'
+            f'<line x1="{x - 155 * s:.0f}" y1="{y + 470 * s:.0f}" x2="{x + 155 * s:.0f}" y2="{y + 470 * s:.0f}" stroke="#64748b" stroke-width="5"/>'
+        )
         inner = (
-            f'<rect x="{x - 190 * s:.0f}" y="{y - 40 * s:.0f}" width="{380 * s:.0f}" height="{300 * s:.0f}" rx="60" fill="#f8fafc" stroke="{INK}" stroke-width="7"/>'
+            forearm
+            + f'<rect x="{x - 190 * s:.0f}" y="{y - 40 * s:.0f}" width="{380 * s:.0f}" height="{300 * s:.0f}" rx="60" fill="#f8fafc" stroke="{INK}" stroke-width="7"/>'
             + fingers
             + f'<g transform="rotate(38 {x - 230 * s:.0f} {y + 40 * s:.0f})"><rect x="{x - 280 * s:.0f}" y="{y - 20 * s:.0f}" width="{110 * s:.0f}" height="{260 * s:.0f}" rx="50" fill="#f8fafc" stroke="{INK}" stroke-width="6"/></g>'
             + f'<path d="M{x + 60 * s:.0f},{y + 40 * s:.0f} a{110 * s:.0f},{110 * s:.0f} 0 0 1 {220 * s:.0f},0" fill="none" stroke="#94a3b8" stroke-width="26"/>'
@@ -926,27 +1200,50 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
         )
         return _hero_group("sand_dust", int(760 * s), inner), int(760 * s)
     if hero_prop == "fire_sword":
+        # Phase 8: a SLASH, not a static sword. One tapered arc sweeping
+        # diagonally across the frame; flame runs ONLY along the trailing
+        # (lower) edge of the arc — no symmetric flame slabs on both sides
+        # of a blade, no tip flame, no wide guard, no loose red gem. Coins
+        # and embers fly along the arc. A small hilt is drawn only when an
+        # actor anchor is near the arc's start (the hilt seats by the
+        # actor's hand); otherwise the slash stands alone. No nested <g>:
+        # QA regexes read the whole hero group in one match.
         x, y = cx, cy
+        start_x, start_y = x - 390 * s, y + 330 * s
+        tip_x, tip_y = x + 390 * s, y - 330 * s
+        slash = (
+            f'<path d="M{start_x:.0f},{start_y:.0f} Q{x - 60 * s:.0f},{y - 260 * s:.0f} {tip_x:.0f},{tip_y:.0f} '
+            f'L{x + 330 * s:.0f},{y - 210 * s:.0f} Q{x + 20 * s:.0f},{y - 40 * s:.0f} {x - 330 * s:.0f},{y + 430 * s:.0f} Z" '
+            f'fill="#e2e8f0" stroke="{INK}" stroke-width="6"/>'
+            f'<path d="M{x - 360 * s:.0f},{y + 300 * s:.0f} Q{x},{y - 160 * s:.0f} {x + 360 * s:.0f},{y - 300 * s:.0f}" fill="none" stroke="#ffffff" stroke-width="10" stroke-opacity="0.8" stroke-linecap="round"/>'
+        )
+        # Flame tongues along the TRAILING edge only (the lower edge of
+        # the band), licking away from the cut direction.
+        flames = ""
+        for fx0, fy0, fl in (
+            (-300, 250, 150), (-170, 130, 175), (-30, 20, 160), (110, -80, 140), (230, -170, 115),
+        ):
+            px, py = x + fx0 * s, y + fy0 * s
+            flames += (
+                f'<path d="M{px - 34 * s:.0f},{py:.0f} Q{px},{py + fl * s:.0f} {px + 34 * s:.0f},{py:.0f} Q{px},{py + 52 * s:.0f} {px - 34 * s:.0f},{py:.0f} Z" fill="#f97316" stroke="{INK}" stroke-width="4"/>'
+                f'<path d="M{px - 14 * s:.0f},{py + 8 * s:.0f} Q{px},{py + (fl * 0.55) * s:.0f} {px + 14 * s:.0f},{py + 8 * s:.0f} Q{px},{py + 26 * s:.0f} {px - 14 * s:.0f},{py + 8 * s:.0f} Z" fill="#fbbf24"/>'
+            )
         coins = "".join(
             f'<circle cx="{x + dx * s:.0f}" cy="{y + dy * s:.0f}" r="{26 * s:.0f}" fill="#fbbf24" stroke="{INK}" stroke-width="4"/>'
-            for dx, dy in ((-360, -240), (-320, 260), (340, -280), (370, 220), (0, -430))
+            for dx, dy in ((-330, -40), (-180, -190), (30, -260), (220, -300), (340, -160))
+        ) + "".join(
+            f'<circle cx="{x + dx * s:.0f}" cy="{y + dy * s:.0f}" r="{10 * s:.0f}" fill="#f97316" fill-opacity="0.9"/>'
+            for dx, dy in ((-260, 120), (-60, -60), (150, -190), (300, -260))
         )
-        inner = (
-            f'<g transform="rotate(-38 {x} {y})">'
-            f'<polygon points="{x},{y - 400 * s:.0f} {x + 44 * s:.0f},{y + 30 * s:.0f} {x - 44 * s:.0f},{y + 30 * s:.0f}" fill="#e2e8f0" stroke="{INK}" stroke-width="6"/>'
-            f'<line x1="{x}" y1="{y - 340 * s:.0f}" x2="{x}" y2="{y + 20 * s:.0f}" stroke="{INK}" stroke-width="4"/>'
-            f'<path d="M{x - 44 * s:.0f},{y - 120 * s:.0f} Q{x - 130 * s:.0f},{y - 200 * s:.0f} {x - 70 * s:.0f},{y - 300 * s:.0f} Q{x - 30 * s:.0f},{y - 200 * s:.0f} {x - 44 * s:.0f},{y - 120 * s:.0f} Z" fill="#f97316" stroke="{INK}" stroke-width="4"/>'
-            f'<path d="M{x + 44 * s:.0f},{y - 120 * s:.0f} Q{x + 130 * s:.0f},{y - 200 * s:.0f} {x + 70 * s:.0f},{y - 300 * s:.0f} Q{x + 30 * s:.0f},{y - 200 * s:.0f} {x + 44 * s:.0f},{y - 120 * s:.0f} Z" fill="#f97316" stroke="{INK}" stroke-width="4"/>'
-            f'<path d="M{x},{y - 400 * s:.0f} Q{x - 70 * s:.0f},{y - 480 * s:.0f} {x},{y - 540 * s:.0f} Q{x + 70 * s:.0f},{y - 480 * s:.0f} {x},{y - 400 * s:.0f} Z" fill="#fbbf24" stroke="{INK}" stroke-width="4"/>'
-            f'<path d="M{x},{y - 330 * s:.0f} Q{x - 34 * s:.0f},{y - 390 * s:.0f} {x},{y - 440 * s:.0f} Q{x + 34 * s:.0f},{y - 390 * s:.0f} {x},{y - 330 * s:.0f} Z" fill="#fde047"/>'
-            f'<rect x="{x - 140 * s:.0f}" y="{y + 30 * s:.0f}" width="{280 * s:.0f}" height="{36 * s:.0f}" rx="16" fill="#78350f" stroke="{INK}" stroke-width="6"/>'
-            f'<rect x="{x - 26 * s:.0f}" y="{y + 66 * s:.0f}" width="{52 * s:.0f}" height="{140 * s:.0f}" rx="22" fill="#451a03" stroke="{INK}" stroke-width="6"/>'
-            f'<circle cx="{x}" cy="{y + 240 * s:.0f}" r="{36 * s:.0f}" fill="#dc2626" stroke="{INK}" stroke-width="6"/>'
-            "</g>"
-            + coins
-            + f'<path d="M{x - 360 * s:.0f},{y + 120 * s:.0f} Q{x},{y - 80 * s:.0f} {x + 360 * s:.0f},{y - 160 * s:.0f}" fill="none" stroke="#fde047" stroke-width="7" stroke-opacity="0.8"/>'
-            + f'<path d="M{x - 340 * s:.0f},{y + 220 * s:.0f} Q{x},{y + 40 * s:.0f} {x + 340 * s:.0f},{y - 40 * s:.0f}" fill="none" stroke="#fef9c3" stroke-width="5" stroke-opacity="0.7"/>'
-        )
+        hilt = ""
+        if anchor is not None:
+            ax, ay = float(anchor[0]), float(anchor[1])
+            if (ax - start_x) ** 2 + (ay - start_y) ** 2 <= (420 * s) ** 2:
+                hilt = (
+                    f'<rect x="{start_x - 26 * s:.0f}" y="{start_y - 40 * s:.0f}" width="{52 * s:.0f}" height="{150 * s:.0f}" rx="22" '
+                    f'fill="#451a03" stroke="{INK}" stroke-width="6" transform="rotate(-38 {start_x:.0f} {start_y:.0f})"/>'
+                )
+        inner = slash + flames + coins + hilt
         return _hero_group("fire_sword", int(780 * s), inner), int(780 * s)
     if hero_prop == "monster_silhouettes":
         x, y = cx, cy
@@ -1006,14 +1303,29 @@ def _build_recipe_hero_overlay(scene: dict, base_svg: str, mood: str, rng: rando
     from below, thirds offset by ``shot_type``, silhouette dark veil +
     rim glow behind the hero, OTS foreground shoulder). Fog is left to
     the recipe; only the lightning ``flash`` effect is drawn here.
-    Scenes without a truthy ``hero_prop`` get ``base_svg`` back
-    untouched. Deterministic: ``rng`` is seeded from the scene.
+
+    Phase 8: full-frame fx overlays (black_smoke / collapse / burn_ash /
+    green_glow) are drawn too, so an fx-only shot (no hero_prop) still
+    gets its overlay instead of the untouched recipe. The dark veil is
+    strengthened ONLY for dark/backlit moods and monster/entity heroes
+    (0.72); golden/epic shots and the neutral-mood eyes silhouette keep
+    the old 0.42 so their framing is not crushed. Deterministic: ``rng``
+    is seeded from the scene.
     """
     intent = scene.get("shot_intent") if isinstance(scene.get("shot_intent"), dict) else {}
     hero_prop = str(intent.get("hero_prop") or "")
-    if not hero_prop or "</svg>" not in base_svg:
+    # No structured intent at all (including an empty intent dict): the
+    # recipe SVG is returned untouched, byte-identical. In particular the
+    # narration fallback in _resolve_overlay_fx must NOT fire here —
+    # "green lights" / "burns away" in a narration is not a shot intent.
+    if not intent:
+        return base_svg
+    overlay_fx = _resolve_overlay_fx(scene, intent)
+    if (not hero_prop and not overlay_fx) or "</svg>" not in base_svg:
         return base_svg
     framing = str(intent.get("framing") or "medium")
+    intent_mood = str(intent.get("mood") or "neutral")
+    subject = str(intent.get("subject") or "")
     fx = intent.get("fx") or []
     shot_type = str(scene.get("shot_type") or "medium").lower()
 
@@ -1029,6 +1341,12 @@ def _build_recipe_hero_overlay(scene: dict, base_svg: str, mood: str, rng: rando
     else:
         hero_cx, hero_cy, hero_s = hero_cx, 1125.0, 1.0
 
+    anchor: Optional[tuple[float, float]] = None
+    try:
+        anchor = (float(scene.get("stickman_x", 0.5)) * 1080.0, float(scene.get("stickman_y", 0.67)) * 1920.0)
+    except (TypeError, ValueError):
+        anchor = None
+
     parts: list[str] = []
     if "flash" in fx:
         lx = rng.randint(280, 800)
@@ -1037,15 +1355,28 @@ def _build_recipe_hero_overlay(scene: dict, base_svg: str, mood: str, rng: rando
     if framing in ("closeup", "macro"):
         parts.append('<rect x="0" y="0" width="1080" height="1920" fill="#05070e" fill-opacity="0.34"/>')
     if framing == "silhouette":
-        parts.append('<rect x="0" y="0" width="1080" height="1920" fill="#03040a" fill-opacity="0.42"/>')
+        # 0.42 was too weak for monsters on a bright recipe backdrop.
+        # Strong veil only when the intent is actually dark or the hero
+        # is a monster/entity; the neutral eyes silhouette keeps 0.42.
+        strong_veil = intent_mood in ("dark", "backlit") or hero_prop == "monster_silhouettes" or subject in ("monsters", "entity")
+        veil_op = "0.72" if strong_veil else "0.42"
+        parts.append(f'<rect x="0" y="0" width="1080" height="1920" fill="#03040a" fill-opacity="{veil_op}"/>')
         parts.append(f'<circle cx="{hero_cx}" cy="{hero_cy}" r="430" fill="#e2e8f0" fill-opacity="0.16"/>')
-    frag, _hero_w = _hero_fragment(hero_prop, hero_cx, hero_cy, hero_s, rng)
-    parts.append(frag)
+    elif intent_mood in ("dark", "backlit"):
+        parts.append('<rect x="0" y="0" width="1080" height="1920" fill="#03040a" fill-opacity="0.55"/>')
+    if "green_glow" in overlay_fx:
+        parts.append(_fx_fragment("green_glow", rng))
+    if hero_prop:
+        frag, _hero_w = _hero_fragment(hero_prop, hero_cx, hero_cy, hero_s, rng, anchor=anchor)
+        parts.append(frag)
     if framing == "ots":
         parts.append(
             '<circle cx="150" cy="1500" r="430" fill="#0b1220" stroke="#141724" stroke-width="7"/>'
             '<path d="M-80,1920 Q60,1620 420,1700 L540,1920 Z" fill="#0b1220" stroke="#141724" stroke-width="6"/>'
         )
+    for tok in ("black_smoke", "collapse", "burn_ash"):
+        if tok in overlay_fx:
+            parts.append(_fx_fragment(tok, rng))
 
     idx = base_svg.rfind("</svg>")
     return base_svg[:idx] + "\n".join(parts) + "\n</svg>" + base_svg[idx + len("</svg>"):]
@@ -1125,7 +1456,16 @@ def _build_shot_intent_svg(scene: dict, theme: str, mood: str, rng: random.Rando
         hero_cx, hero_cy, hero_s = 540.0, 1080.0, 1.05
     else:
         hero_cx, hero_cy, hero_s = hero_cx, floor_y - 300.0, 1.0
-    frag, _hero_w = _hero_fragment(hero_prop, hero_cx, hero_cy, hero_s, rng)
+    # Phase 8 fx overlays (same tokens/order as the recipe overlay).
+    overlay_fx = _resolve_overlay_fx(scene, intent)
+    anchor: Optional[tuple[float, float]] = None
+    try:
+        anchor = (float(scene.get("stickman_x", 0.5)) * 1080.0, float(scene.get("stickman_y", 0.67)) * 1920.0)
+    except (TypeError, ValueError):
+        anchor = None
+    if "green_glow" in overlay_fx:
+        parts.append(_fx_fragment("green_glow", rng))
+    frag, _hero_w = _hero_fragment(hero_prop, hero_cx, hero_cy, hero_s, rng, anchor=anchor)
     parts.append(frag)
 
     if framing == "ots":
@@ -1136,6 +1476,9 @@ def _build_shot_intent_svg(scene: dict, theme: str, mood: str, rng: random.Rando
     if framing == "silhouette":
         parts.append('<rect x="0" y="0" width="1080" height="1920" fill="#03040a" fill-opacity="0.42"/>')
         parts.append(f'<circle cx="{hero_cx}" cy="{hero_cy}" r="430" fill="#e2e8f0" fill-opacity="0.16"/>')
+    for tok in ("black_smoke", "collapse", "burn_ash"):
+        if tok in overlay_fx:
+            parts.append(_fx_fragment(tok, rng))
 
     tk_defs_inner = _texture_kit_defs_inner(scene)
     defs_inner = sky_defs + tk_defs_inner
@@ -1164,6 +1507,9 @@ def build_scene_svg(scene: Optional[dict], theme: str) -> str:
 
 def _build_scene_svg_core(scene: Optional[dict], theme: str) -> str:
     mood = _detect_lighting_mood(scene, theme)
+    # Phase 8: render-time dedup by subject (copy only; the caller's scene
+    # is never mutated, and no-intent scenes come back identical).
+    scene = render_time_deduped_scene(scene)
     if scene and isinstance(scene.get("world_recipe"), dict) and (scene["world_recipe"].get("shell") or scene["world_recipe"].get("arch_modules")):
         from modules.world_composer import compile_world_recipe_to_svg
         base_svg = compile_world_recipe_to_svg(scene["world_recipe"], scene=scene, mood=mood)

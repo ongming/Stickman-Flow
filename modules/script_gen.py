@@ -809,9 +809,42 @@ def parse_shot_intent(block_text: str, shot_type: Optional[str] = None) -> dict:
     # Subject detection, most specific first. Order matters: e.g. S08
     # "bàn tay xương + khóa rương" must be a hand shot, not a chest shot,
     # and S09 "kho báu hóa cát bụi" must be dust, not a chest shot.
+    #
+    # Phase 8, subject-first: ACTION / SUBJECT rules run BEFORE object-noun
+    # rules. A walking shot must not become a chest shot because a rotten
+    # chest happens to sit nearby; a formless entity must not lose to the
+    # treasure it rises from; watchful eyes (the actor looking, alert) must
+    # not become a floating pair of horror eyes; smoke / collapse are
+    # atmosphere subjects whose fx overlay carries the shot, not an object.
+    _horror = ("kinh dị", "kinh hoàng", "bàng hoàng", "ma quái", "chớp lóe", "lóe lên",
+               "rùng rợn", "ngược sáng", "hoảng sợ", "sợ hãi", "mở lớn", "trợn mắt", "kinh hãi",
+               "horror", "terrified", "dread")
+    _watchful = ("nheo", "cảnh giác", "nhìn chằm chằm", "nhìn chằm", "dõi theo",
+                 "quan sát", "nhìn về", "nhìn thẳng", "chăm chú", "watchful", "wary",
+                 "narrowed eyes", "staring")
     subject = "general"
     hero_prop = None
-    if any(k in text for k in ("đôi mắt", "siêu cận", "macro eye", "extreme close-up of the eyes", "extreme closeup of the eyes", "close-up of the eyes")) and any(k in text for k in ("mắt", "eye", "eyes")):
+    if any(k in text for k in ("mắt", "eye", "eyes")) and any(k in text for k in _watchful) and not any(k in text for k in _horror):
+        # Watchful eyes: the actor's own alert look. No floating-eye hero;
+        # the actor carries the shot, framing stays closeup/thirds.
+        subject, hero_prop = "face", None
+    elif any(k in text for k in ("bước đi", "bước chân", "đi bộ", "bước từng", "walking", "strolls", "strolling")):
+        # Walking / travelling on foot: the actor's movement is the subject.
+        # No hero prop — a nearby chest must not win the shot.
+        subject, hero_prop = "walking", None
+    elif any(k in text for k in ("thực thể", "formless", "entity", "vươn lên từ kho", "vươn lên từ đống", "looming entity", "shadow entity", "thực thể ma")):
+        # A formless / looming entity rising from the treasure: the entity
+        # is the subject; "kho báu" in the same cue must not win as chest.
+        subject, hero_prop = "entity", "monster_silhouettes"
+    elif any(k in text for k in ("khói", "smoke", "bốc khói", "luồng khói")):
+        # Smoke: an atmosphere subject. No object hero; the black_smoke
+        # fx overlay (emitted below) carries the shot.
+        subject, hero_prop = "smoke", None
+    elif any(k in text for k in ("sụp đổ", "collapse", "collapsing", "crumbling", "đổ sập", "sập đổ")):
+        # Collapse: an atmosphere subject. No object hero; the collapse
+        # fx overlay (emitted below) carries the shot.
+        subject, hero_prop = "collapse", None
+    elif any(k in text for k in ("đôi mắt", "siêu cận", "macro eye", "extreme close-up of the eyes", "extreme closeup of the eyes", "close-up of the eyes")) and any(k in text for k in ("mắt", "eye", "eyes")):
         subject, hero_prop = "eyes", "glowing_eyes"
     elif any(k in text for k in ("bản đồ", "treasure map", "torn map", "parchment map", "map ")):
         subject, hero_prop = "map", "torn_map"
@@ -901,6 +934,18 @@ def parse_shot_intent(block_text: str, shot_type: Optional[str] = None) -> dict:
         fx.append("fog")
     if any(k in text for k in ("parallax", "chao đảo", "rocking")):
         fx.append("parallax")
+    # Phase 8 full-frame fx overlays: emitted here from the cue text so the
+    # renderer can draw them even when the shot has no object hero (smoke /
+    # collapse subjects), and alongside a hero (burning map, green glow).
+    if any(k in text for k in ("khói", "smoke", "bốc khói", "luồng khói")):
+        fx.append("black_smoke")
+    if any(k in text for k in ("sụp đổ", "collapse", "collapsing", "crumbling", "đổ sập", "sập đổ")):
+        fx.append("collapse")
+    # NOTE: bare "ash" is NOT a keyword — "flash" would false-match it.
+    if any(k in text for k in ("cháy", "burn", "tro tàn", "đốt cháy", " ash", "ashes")):
+        fx.append("burn_ash")
+    if any(k in text for k in ("ánh sáng xanh", "green light", "emerald", "ánh sáng ngọc", "green glow", "ánh sáng lục")):
+        fx.append("green_glow")
 
     return {"subject": subject, "framing": framing, "mood": mood, "hero_prop": hero_prop, "fx": fx}
 
@@ -1354,6 +1399,19 @@ def _infer_best_theme(raw_theme: str, bg_desc: str, narration: str, title: str =
     valid_themes = set(WORLD_THEMES)
     primary_text = f"{bg_desc} {title} {narration}".lower()
     fallback_text = f"{primary_text} {topic}".lower()
+
+    # Phase 8 narrow cave rule (BEFORE every keyword rule below): a dark
+    # cave / cavern holding treasure is an underground dark space, never a
+    # bright beach/desert preset. Requires BOTH a cave cue AND a treasure
+    # or darkness cue, and no shore/deck cue, so a beach scene that merely
+    # mentions a cave in passing keeps its coastal theme. Maps to the
+    # existing underground_bunker preset (dark, renderable, no new theme).
+    if (
+        has_kw(primary_text, ("hang động", "cave", "cavern", "hang tối", "động tối", "grotto"))
+        and has_kw(primary_text, ("kho báu", "treasure", "gold", "vàng", "tối tăm", "dark", "rương", "ngọc"))
+        and not has_kw(primary_text, ("beach", "shore", "bãi biển", "bờ biển", "on deck", "boong tàu", "island shore", "bãi cát"))
+    ):
+        return "underground_bunker"
 
     if premise in ("water_open", "bathtub_soak", "pool_soak"):
         if has_kw(primary_text, ("hospital", "ambulance", "emergency room", "icu", "paramedics", "bệnh viện", "cấp cứu")):

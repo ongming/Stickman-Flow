@@ -578,6 +578,33 @@ def infer_offline_world_recipe(scene: dict, topic: str = "") -> Optional[dict]:
             "focal_props": shore_props,
         }
 
+    # 1d2. Phase 8 dark cave + treasure (BEFORE the treasure-room rule: a
+    # chest inside a dark cave is a cave first, not a lit vault; the
+    # treasure-room recipe would paint a generic interior). Requires a
+    # cave cue AND a treasure/darkness cue. Reuses the existing
+    # organic_cavity shell + starry_night sky — no new theme. A
+    # shot-intent chest hero with cave words in the cue also qualifies,
+    # so terse cues still land in the cave.
+    _intent_subject = ""
+    if isinstance(scene.get("shot_intent"), dict):
+        _intent_subject = str(scene["shot_intent"].get("subject") or "").lower()
+    if (
+        has_kw(txt, ("cave", "cavern", "hang động", "hang tối", "động tối", "grotto"))
+        and (has_kw(txt, ("treasure", "kho báu", "gold", "vàng", "dark", "tối tăm", "rương")) or _intent_subject == "chest")
+    ):
+        return {
+            "shell": "organic_cavity",
+            "wall_mat": "stone_brick",
+            "floor_mat": "concrete",
+            "horizon": "none",
+            "sky": "starry_night",
+            "arch_modules": ["stalactites", "torches_sconces"],
+            "focal_props": [
+                {"query": "skull", "slot": "left_floor", "scale": 1.1},
+                {"query": "crystal", "slot": "right_floor", "scale": 1.25},
+            ],
+        }
+
     # 1e. Treasure room / vault (BEFORE castle/cave: gold is the subject, not the stone).
     if has_kw(txt, ("treasure room", "treasure vault", "treasure chest", "gold coins", "pile of gold", "phòng kho báu", "kho báu", "rương kho báu", "đống vàng")):
         return {
