@@ -823,6 +823,15 @@ def parse_shot_intent(block_text: str, shot_type: Optional[str] = None) -> dict:
         subject, hero_prop = "dust", "sand_dust"
     elif any(k in text for k in ("đảo hình sọ", "đảo đầu lâu", "skull island", "island shaped like a skull", "skull-shaped island")):
         subject, hero_prop = "island", "skull_island"
+    elif any(k in text for k in ("thanh kiếm", "kiếm lửa", "kiếm bốc lửa", "lưỡi kiếm", "chém kiếm", "cú chém", "fire sword", "flaming sword", "sword slash", "blade")):
+        # Phase 7: sword BEFORE chest — S09 also mentions gold coins.
+        # NOTE: bare "kiếm" is deliberately NOT a keyword — "tìm kiếm"
+        # (search) would false-match it.
+        subject, hero_prop = "sword", "fire_sword"
+    elif any(k in text for k in ("quái vật", "bầy quái", "quái thú", "monster", "monsters", "hàm răng nanh", "răng nanh", "fangs", "glowing crimson jaws")):
+        # Phase 7: monsters BEFORE chest/stone, AFTER eyes — S08 also
+        # mentions a mound of gold ("đống vàng" would win as chest).
+        subject, hero_prop = "monsters", "monster_silhouettes"
     elif any(k in text for k in ("rương", "treasure chest", "chest of gold", "kho báu", "gold coins", "đống vàng", "pile of gold")):
         subject, hero_prop = "chest", "treasure_chest"
     elif any(k in text for k in ("hòn đảo", "đảo hoang", "đảo nhỏ", "trên đảo", "ra đảo", "island", "on the island")):
@@ -833,6 +842,11 @@ def parse_shot_intent(block_text: str, shot_type: Optional[str] = None) -> dict:
         subject, hero_prop = "ship", "ghost_ship"
     elif any(k in text for k in ("bia đá", "stone tablet", "curse tablet", "lời nguyền", "curse stone", "cursed tablet")):
         subject, hero_prop = "stone", "curse_tablet"
+    elif any(k in text for k in ("chỉ về", "chỉ tay", "points toward", "pointing")) or ("tay" in text and "chỉ" in text):
+        # Phase 7: pointing BEFORE face — S04 names the captain ("thuyền
+        # trưởng" would win as face). No hero prop: the pointing gesture
+        # itself is the subject, do not force a face hero.
+        subject, hero_prop = "pointing", None
     elif any(k in text for k in ("cận mặt", "khuôn mặt", "thuyền trưởng", "captain", "captain's face", "face", "silhouette thuyền trưởng")):
         subject, hero_prop = "face", "captain_face"
     elif any(k in text for k in ("mắt", "eye", "eyes")):

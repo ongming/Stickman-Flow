@@ -925,6 +925,66 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
             )
         )
         return _hero_group("sand_dust", int(760 * s), inner), int(760 * s)
+    if hero_prop == "fire_sword":
+        x, y = cx, cy
+        coins = "".join(
+            f'<circle cx="{x + dx * s:.0f}" cy="{y + dy * s:.0f}" r="{26 * s:.0f}" fill="#fbbf24" stroke="{INK}" stroke-width="4"/>'
+            for dx, dy in ((-360, -240), (-320, 260), (340, -280), (370, 220), (0, -430))
+        )
+        inner = (
+            f'<g transform="rotate(-38 {x} {y})">'
+            f'<polygon points="{x},{y - 400 * s:.0f} {x + 44 * s:.0f},{y + 30 * s:.0f} {x - 44 * s:.0f},{y + 30 * s:.0f}" fill="#e2e8f0" stroke="{INK}" stroke-width="6"/>'
+            f'<line x1="{x}" y1="{y - 340 * s:.0f}" x2="{x}" y2="{y + 20 * s:.0f}" stroke="{INK}" stroke-width="4"/>'
+            f'<path d="M{x - 44 * s:.0f},{y - 120 * s:.0f} Q{x - 130 * s:.0f},{y - 200 * s:.0f} {x - 70 * s:.0f},{y - 300 * s:.0f} Q{x - 30 * s:.0f},{y - 200 * s:.0f} {x - 44 * s:.0f},{y - 120 * s:.0f} Z" fill="#f97316" stroke="{INK}" stroke-width="4"/>'
+            f'<path d="M{x + 44 * s:.0f},{y - 120 * s:.0f} Q{x + 130 * s:.0f},{y - 200 * s:.0f} {x + 70 * s:.0f},{y - 300 * s:.0f} Q{x + 30 * s:.0f},{y - 200 * s:.0f} {x + 44 * s:.0f},{y - 120 * s:.0f} Z" fill="#f97316" stroke="{INK}" stroke-width="4"/>'
+            f'<path d="M{x},{y - 400 * s:.0f} Q{x - 70 * s:.0f},{y - 480 * s:.0f} {x},{y - 540 * s:.0f} Q{x + 70 * s:.0f},{y - 480 * s:.0f} {x},{y - 400 * s:.0f} Z" fill="#fbbf24" stroke="{INK}" stroke-width="4"/>'
+            f'<path d="M{x},{y - 330 * s:.0f} Q{x - 34 * s:.0f},{y - 390 * s:.0f} {x},{y - 440 * s:.0f} Q{x + 34 * s:.0f},{y - 390 * s:.0f} {x},{y - 330 * s:.0f} Z" fill="#fde047"/>'
+            f'<rect x="{x - 140 * s:.0f}" y="{y + 30 * s:.0f}" width="{280 * s:.0f}" height="{36 * s:.0f}" rx="16" fill="#78350f" stroke="{INK}" stroke-width="6"/>'
+            f'<rect x="{x - 26 * s:.0f}" y="{y + 66 * s:.0f}" width="{52 * s:.0f}" height="{140 * s:.0f}" rx="22" fill="#451a03" stroke="{INK}" stroke-width="6"/>'
+            f'<circle cx="{x}" cy="{y + 240 * s:.0f}" r="{36 * s:.0f}" fill="#dc2626" stroke="{INK}" stroke-width="6"/>'
+            "</g>"
+            + coins
+            + f'<path d="M{x - 360 * s:.0f},{y + 120 * s:.0f} Q{x},{y - 80 * s:.0f} {x + 360 * s:.0f},{y - 160 * s:.0f}" fill="none" stroke="#fde047" stroke-width="7" stroke-opacity="0.8"/>'
+            + f'<path d="M{x - 340 * s:.0f},{y + 220 * s:.0f} Q{x},{y + 40 * s:.0f} {x + 340 * s:.0f},{y - 40 * s:.0f}" fill="none" stroke="#fef9c3" stroke-width="5" stroke-opacity="0.7"/>'
+        )
+        return _hero_group("fire_sword", int(780 * s), inner), int(780 * s)
+    if hero_prop == "monster_silhouettes":
+        x, y = cx, cy
+        upper_teeth = "".join(
+            f'<polygon points="{x + dx * s:.0f},{y - 215 * s:.0f} {x + (dx + 28) * s:.0f},{y - 215 * s:.0f} {x + (dx + 14) * s:.0f},{y - 168 * s:.0f}" fill="#f8fafc" stroke="{INK}" stroke-width="3"/>'
+            for dx in (-84, -42, 14, 56)
+        )
+        lower_teeth = "".join(
+            f'<polygon points="{x + dx * s:.0f},{y - 130 * s:.0f} {x + (dx + 24) * s:.0f},{y - 130 * s:.0f} {x + (dx + 12) * s:.0f},{y - 172 * s:.0f}" fill="#f8fafc" stroke="{INK}" stroke-width="3"/>'
+            for dx in (-60, -12, 36)
+        )
+        inner = (
+            f'<ellipse cx="{x}" cy="{y + 290 * s:.0f}" rx="{450 * s:.0f}" ry="{60 * s:.0f}" fill="#05070e" fill-opacity="0.55"/>'
+            f'<ellipse cx="{x - 300 * s:.0f}" cy="{y + 90 * s:.0f}" rx="{150 * s:.0f}" ry="{240 * s:.0f}" fill="#0b0f1a" stroke="{INK}" stroke-width="6"/>'
+            f'<polygon points="{x - 360 * s:.0f},{y - 130 * s:.0f} {x - 330 * s:.0f},{y - 230 * s:.0f} {x - 285 * s:.0f},{y - 140 * s:.0f}" fill="#0b0f1a" stroke="{INK}" stroke-width="5"/>'
+            f'<polygon points="{x - 260 * s:.0f},{y - 140 * s:.0f} {x - 225 * s:.0f},{y - 235 * s:.0f} {x - 185 * s:.0f},{y - 135 * s:.0f}" fill="#0b0f1a" stroke="{INK}" stroke-width="5"/>'
+            f'<circle cx="{x - 300 * s:.0f}" cy="{y - 170 * s:.0f}" r="{92 * s:.0f}" fill="#0b0f1a" stroke="{INK}" stroke-width="6"/>'
+            f'<circle cx="{x - 300 * s:.0f}" cy="{y - 180 * s:.0f}" r="{44 * s:.0f}" fill="#ef4444" fill-opacity="0.18"/>'
+            f'<circle cx="{x - 300 * s:.0f}" cy="{y - 180 * s:.0f}" r="{20 * s:.0f}" fill="#ef4444"/>'
+            f'<polygon points="{x - 170 * s:.0f},{y + 300 * s:.0f} {x - 195 * s:.0f},{y - 20 * s:.0f} {x - 110 * s:.0f},{y - 210 * s:.0f} {x + 110 * s:.0f},{y - 210 * s:.0f} {x + 195 * s:.0f},{y - 20 * s:.0f} {x + 170 * s:.0f},{y + 300 * s:.0f}" fill="#05070e" stroke="{INK}" stroke-width="7"/>'
+            f'<polygon points="{x - 120 * s:.0f},{y - 250 * s:.0f} {x - 190 * s:.0f},{y - 400 * s:.0f} {x - 60 * s:.0f},{y - 300 * s:.0f}" fill="#0b0f1a" stroke="{INK}" stroke-width="5"/>'
+            f'<polygon points="{x + 120 * s:.0f},{y - 250 * s:.0f} {x + 190 * s:.0f},{y - 400 * s:.0f} {x + 60 * s:.0f},{y - 300 * s:.0f}" fill="#0b0f1a" stroke="{INK}" stroke-width="5"/>'
+            f'<ellipse cx="{x}" cy="{y - 250 * s:.0f}" rx="{135 * s:.0f}" ry="{110 * s:.0f}" fill="#0b0f1a" stroke="{INK}" stroke-width="6"/>'
+            f'<ellipse cx="{x - 52 * s:.0f}" cy="{y - 280 * s:.0f}" rx="{30 * s:.0f}" ry="{20 * s:.0f}" fill="#dc2626" stroke="{INK}" stroke-width="4"/>'
+            f'<ellipse cx="{x + 52 * s:.0f}" cy="{y - 280 * s:.0f}" rx="{30 * s:.0f}" ry="{20 * s:.0f}" fill="#dc2626" stroke="{INK}" stroke-width="4"/>'
+            f'<polygon points="{x - 95 * s:.0f},{y - 215 * s:.0f} {x + 95 * s:.0f},{y - 215 * s:.0f} {x + 55 * s:.0f},{y - 130 * s:.0f} {x - 55 * s:.0f},{y - 130 * s:.0f}" fill="#7f1d1d" stroke="{INK}" stroke-width="5"/>'
+            + upper_teeth + lower_teeth
+            + f'<ellipse cx="{x + 300 * s:.0f}" cy="{y + 90 * s:.0f}" rx="{145 * s:.0f}" ry="{230 * s:.0f}" fill="#0b0f1a" stroke="{INK}" stroke-width="6"/>'
+            + f'<polygon points="{x + 200 * s:.0f},{y - 90 * s:.0f} {x + 230 * s:.0f},{y - 190 * s:.0f} {x + 260 * s:.0f},{y - 90 * s:.0f}" fill="#0b0f1a" stroke="{INK}" stroke-width="5"/>'
+            + f'<polygon points="{x + 330 * s:.0f},{y - 100 * s:.0f} {x + 370 * s:.0f},{y - 200 * s:.0f} {x + 400 * s:.0f},{y - 100 * s:.0f}" fill="#0b0f1a" stroke="{INK}" stroke-width="5"/>'
+            + f'<circle cx="{x + 300 * s:.0f}" cy="{y - 160 * s:.0f}" r="{88 * s:.0f}" fill="#0b0f1a" stroke="{INK}" stroke-width="6"/>'
+            + f'<circle cx="{x + 300 * s:.0f}" cy="{y - 170 * s:.0f}" r="{20 * s:.0f}" fill="#ef4444"/>'
+            + f'<polygon points="{x + 265 * s:.0f},{y - 118 * s:.0f} {x + 285 * s:.0f},{y - 118 * s:.0f} {x + 275 * s:.0f},{y - 78 * s:.0f}" fill="#f8fafc" stroke="{INK}" stroke-width="3"/>'
+            + f'<polygon points="{x + 315 * s:.0f},{y - 118 * s:.0f} {x + 335 * s:.0f},{y - 118 * s:.0f} {x + 325 * s:.0f},{y - 78 * s:.0f}" fill="#f8fafc" stroke="{INK}" stroke-width="3"/>'
+            + f'<polygon points="{x - 430 * s:.0f},{y + 300 * s:.0f} {x - 400 * s:.0f},{y + 220 * s:.0f} {x - 370 * s:.0f},{y + 300 * s:.0f}" fill="#e2e8f0" stroke="{INK}" stroke-width="4"/>'
+            + f'<polygon points="{x + 380 * s:.0f},{y + 300 * s:.0f} {x + 410 * s:.0f},{y + 230 * s:.0f} {x + 440 * s:.0f},{y + 300 * s:.0f}" fill="#e2e8f0" stroke="{INK}" stroke-width="4"/>'
+        )
+        return _hero_group("monster_silhouettes", int(880 * s), inner), int(880 * s)
     # Fallback: generic wide hero (cliff + sun) for unknown hero_prop values.
     x, y = cx, cy
     inner = (
@@ -933,6 +993,62 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
         f'<path d="M{x - 340 * s:.0f},{y + 240 * s:.0f} L{x + 340 * s:.0f},{y + 240 * s:.0f}" stroke="#e0f2fe" stroke-width="8"/>'
     )
     return _hero_group("scene_wide", int(680 * s), inner), int(680 * s)
+
+
+def _build_recipe_hero_overlay(scene: dict, base_svg: str, mood: str, rng: random.Random) -> str:
+    """Phase 7: overlay the shot-intent hero onto an explicit recipe backdrop.
+
+    The recipe SVG is rendered unchanged first; the hero (via
+    ``_hero_fragment``, so the ``data-hero`` QA marker is present) is
+    inserted before the single closing ``</svg>`` — above the vignette —
+    using the same placement/scale logic as :func:`_build_shot_intent_svg`
+    (closeup/macro centred and large, top_down centred, low_angle large
+    from below, thirds offset by ``shot_type``, silhouette dark veil +
+    rim glow behind the hero, OTS foreground shoulder). Fog is left to
+    the recipe; only the lightning ``flash`` effect is drawn here.
+    Scenes without a truthy ``hero_prop`` get ``base_svg`` back
+    untouched. Deterministic: ``rng`` is seeded from the scene.
+    """
+    intent = scene.get("shot_intent") if isinstance(scene.get("shot_intent"), dict) else {}
+    hero_prop = str(intent.get("hero_prop") or "")
+    if not hero_prop or "</svg>" not in base_svg:
+        return base_svg
+    framing = str(intent.get("framing") or "medium")
+    fx = intent.get("fx") or []
+    shot_type = str(scene.get("shot_type") or "medium").lower()
+
+    hero_cx = 810.0 if shot_type == "rule_thirds_right" else (270.0 if shot_type == "rule_thirds_left" else 540.0)
+    if framing == "closeup":
+        hero_cx, hero_cy, hero_s = 540.0, 880.0, 1.0
+    elif framing == "macro":
+        hero_cx, hero_cy, hero_s = hero_cx, 960.0, 1.0
+    elif framing == "top_down":
+        hero_cx, hero_cy, hero_s = 540.0, 960.0, 1.0
+    elif framing == "low_angle":
+        hero_cx, hero_cy, hero_s = 540.0, 1080.0, 1.05
+    else:
+        hero_cx, hero_cy, hero_s = hero_cx, 1125.0, 1.0
+
+    parts: list[str] = []
+    if "flash" in fx:
+        lx = rng.randint(280, 800)
+        parts.append(f'<polyline points="{lx},120 {lx - 30},420 {lx + 14},420 {lx - 20},760" fill="none" stroke="#fde047" stroke-width="6" stroke-opacity="0.9"/>')
+        parts.append(f'<circle cx="{lx}" cy="200" r="150" fill="#fef9c3" fill-opacity="0.18"/>')
+    if framing in ("closeup", "macro"):
+        parts.append('<rect x="0" y="0" width="1080" height="1920" fill="#05070e" fill-opacity="0.34"/>')
+    if framing == "silhouette":
+        parts.append('<rect x="0" y="0" width="1080" height="1920" fill="#03040a" fill-opacity="0.42"/>')
+        parts.append(f'<circle cx="{hero_cx}" cy="{hero_cy}" r="430" fill="#e2e8f0" fill-opacity="0.16"/>')
+    frag, _hero_w = _hero_fragment(hero_prop, hero_cx, hero_cy, hero_s, rng)
+    parts.append(frag)
+    if framing == "ots":
+        parts.append(
+            '<circle cx="150" cy="1500" r="430" fill="#0b1220" stroke="#141724" stroke-width="7"/>'
+            '<path d="M-80,1920 Q60,1620 420,1700 L540,1920 Z" fill="#0b1220" stroke="#141724" stroke-width="6"/>'
+        )
+
+    idx = base_svg.rfind("</svg>")
+    return base_svg[:idx] + "\n".join(parts) + "\n</svg>" + base_svg[idx + len("</svg>"):]
 
 
 def _build_shot_intent_svg(scene: dict, theme: str, mood: str, rng: random.Random) -> str:
@@ -1050,7 +1166,12 @@ def _build_scene_svg_core(scene: Optional[dict], theme: str) -> str:
     mood = _detect_lighting_mood(scene, theme)
     if scene and isinstance(scene.get("world_recipe"), dict) and (scene["world_recipe"].get("shell") or scene["world_recipe"].get("arch_modules")):
         from modules.world_composer import compile_world_recipe_to_svg
-        return compile_world_recipe_to_svg(scene["world_recipe"], scene=scene, mood=mood)
+        base_svg = compile_world_recipe_to_svg(scene["world_recipe"], scene=scene, mood=mood)
+        # Phase 7: overlay the shot-intent hero on top of the recipe
+        # backdrop (no reorder, no redraw). Without a hero_prop the
+        # recipe SVG is returned untouched (byte-identical).
+        _, seed = _resolve_layout_and_seed(scene)
+        return _build_recipe_hero_overlay(scene, base_svg, mood, random.Random(seed))
     if scene and isinstance(scene.get("scene_graph"), dict) and scene["scene_graph"].get("mode") == "custom_scene_graph":
         from modules.scene_architect import compile_scene_graph_to_svg
         return compile_scene_graph_to_svg(scene["scene_graph"], mood=mood)
@@ -2132,24 +2253,24 @@ def qa_scene_background(scene: dict, svg_text: Optional[str] = None) -> list[str
 
     Checks: the shot-intent hero prop actually rendered (data-hero marker
     spanning >= 45% of the frame width) and the animated-asset count stays
-    within the framing cap. Scenes with an explicit AI world_recipe /
-    scene_graph skip the SVG hero check — their design is not intent-drawn
-    and cannot be verified from the marker. Returns review reasons (may be
-    empty); never raises for malformed scenes.
+    within the framing cap. Only custom scene_graph designs skip the SVG
+    hero check — their design is not intent-drawn and cannot be verified
+    from the marker. Recipe scenes are checked: Phase 7 overlays the
+    hero onto the recipe backdrop, so the marker is present there too.
+    Returns review reasons (may be empty); never raises for malformed scenes.
     """
     reasons: list[str] = []
     try:
         intent = scene.get("shot_intent") if isinstance(scene.get("shot_intent"), dict) else {}
         hero_prop = str(intent.get("hero_prop") or "")
         theme = str(scene.get("world_theme") or "city_street")
-        has_explicit = False
-        recipe = scene.get("world_recipe")
-        if isinstance(recipe, dict) and (recipe.get("shell") or recipe.get("arch_modules")):
-            has_explicit = True
+        # Phase 7: skip only when no overlay can exist (custom scene
+        # graph). An explicit world_recipe no longer skips the check.
+        has_custom_graph = False
         graph = scene.get("scene_graph")
         if isinstance(graph, dict) and graph.get("mode") == "custom_scene_graph":
-            has_explicit = True
-        if hero_prop and not has_explicit:
+            has_custom_graph = True
+        if hero_prop and not has_custom_graph:
             if svg_text is None:
                 svg_text = build_scene_svg(scene, theme)
             m = re.search(r'data-hero="([^"]+)" data-hero-w="(\d+)"', svg_text or "")
