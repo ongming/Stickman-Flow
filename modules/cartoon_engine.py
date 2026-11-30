@@ -1412,11 +1412,28 @@ def _draw_bg_crowd_npcs(
     theme: str,
     actor_x: float = 0.5,
 ) -> Image.Image:
-    """Render 1-2 varied-outfit background NPC stickmen safely away from the protagonist."""
+    """Render 1-2 varied-outfit background NPC stickmen safely away from the protagonist.
+
+    Phase 6: when the scene carries a structured shot_intent, NPCs default
+    OFF — a lone captain on a storm shore must not gain two joggers. They
+    only appear with an explicit opt-in (scene["crowd"] is True, or crowd
+    keywords in the narration / director cue). The loneliness guard below
+    stays as a second layer even after opt-in. Without a shot_intent the
+    legacy behaviour is unchanged.
+    """
     npcs = _CROWD_THEMES.get(theme)
     mood = str(scene.get("lighting_mood") or "auto").lower()
     txt_low = f"{scene.get('narration') or ''} {scene.get('director_cue') or ''}".lower()
     is_lonely = any(k in txt_low for k in ("trống trải", "trống rỗng", "cô đơn", "một mình", "empty", "alone", "lonely", "abandoned", "desolate"))
+    if isinstance(scene.get("shot_intent"), dict):
+        crowd_opt_in = scene.get("crowd") is True or any(
+            k in txt_low for k in (
+                "đám đông", "đông người", "chợ", "lễ hội", "bustling", "crowd",
+                "market", "festival", "nhộn nhịp", "tấp nập",
+            )
+        )
+        if not crowd_opt_in:
+            return stage
     if not npcs or is_lonely or shot_type in ("extreme_closeup", "closeup", "over_the_shoulder", "silhouette_backlit") or mood in ("3am_dark", "backlit_nightmare"):
         return stage
     floor_y = float((WORLD_STAGE_PROFILES.get(theme) or {}).get("floor_y", 0.74))

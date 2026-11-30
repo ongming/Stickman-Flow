@@ -1913,50 +1913,225 @@ def infer_animated_assets(scene: dict) -> list[dict]:
     return selected
 
 
+# ── Phase 6: single asset merge head ─────────────────────────────────────
+# One function owns how animated assets reach the render path. Every caller
+# (assign_episode_assets, the vector-bg batch, the asset-match endpoint)
+# must go through merge_render_assets so LLM-suggested, inferred, focal
+# and theme-default assets are deduplicated once, by asset id AND by
+# semantic slot, capped by framing, with the shot-intent hero first.
+
+_HERO_PROP_TO_ASSET = {
+    "ghost_ship": "ghost_ship_sea",
+    "treasure_chest": "treasure_chest",
+    "skull_island": "skull_danger",
+    "torn_map": "ancient_scroll",
+    "bone_hand_lock": "padlock_security",
+    "sand_dust": "gold_coins",
+}
+
+_SUBJECT_AMBIENT_TOKENS = {
+    "face": {"ghost", "captain", "ship", "storm", "cloud", "fog", "skull", "sea"},
+    "eyes": {"skull", "stone", "curse", "ghost", "storm", "fog", "dark"},
+    "map": {"map", "scroll", "compass", "parchment", "paper", "ink", "skull"},
+    "ship": {"ghost", "storm", "cloud", "rain", "lightning", "ship", "sea", "wave", "fog", "sail"},
+    "chest": {"gold", "coin", "treasure", "chest", "gem", "crown", "jewel"},
+    "island": {"lightning", "storm", "cloud", "sea", "palm", "bird", "skull", "fog", "wave"},
+    "trap": {"skull", "stone", "fire", "spike", "trap", "bone"},
+    "hand": {"lock", "padlock", "skull", "bone", "gold", "key", "chain"},
+    "dust": {"sand", "dust", "gold", "coin", "wind", "hourglass"},
+    "stone": {"skull", "stone", "crystal", "fire", "ghost"},
+}
+
+_THEME_AMBIENT_TOKENS = {
+    "nature_park": {"cloud", "bird", "sky", "sea", "storm", "leaf", "blossom", "wave", "fog"},
+    "underwater_ocean": {"fish", "bubble", "sea", "wave"},
+    "dramatic_void": {"atom", "lightbulb", "star"},
+    "city_street": {"cloud", "car", "bus"},
+}
+
+
+def _asset_tokens(item: dict) -> set[str]:
+    """English keyword tokens for relevance matching.
+
+    The asset *id* is the English vocabulary (cloud_fluffy, bird_flock);
+    catalog labels are Vietnamese, so label words are only used when they
+    yield whole ASCII words of length >= 3 — diacritic fragments must not
+    become tokens.
+    """
+    meta = VECTOR_ASSET_CATALOG.get(str(item.get("asset") or ""), {})
+    tokens = set(str(item.get("asset") or "").lower().split("_")) - {""}
+    tokens.add(str(meta.get("cat") or "").lower())
+    tokens |= set(re.findall(r"[a-z]{3,}", str(meta.get("label") or "").lower()))
+    return tokens - {""}
+
+
+def _semantic_slot_key(item: dict) -> Optional[tuple]:
+    """(zone, x-band, y-band) when the item is explicitly placed, else None."""
+    zone = str(item.get("zone") or "")
+    if not zone or item.get("x") is None or item.get("y") is None:
+        return None
+    try:
+        return (zone, int(float(item["x"]) // 0.25), int(float(item["y"]) // 0.25))
+    except (TypeError, ValueError):
+        return None
+
+
+def merge_render_assets(
+    scene: dict,
+    explicit: Optional[list] = None,
+    inferred: Optional[list] = None,
+    focal_props: Optional[list] = None,
+    theme_defaults: Optional[list] = None,
+    prev_ambient: Optional[set] = None,
+) -> list[dict]:
+    """Merge every asset source for one scene into the single render list.
+
+    Priority: shot-intent hero (never dropped) > explicit LLM list >
+    inferred > theme defaults. Duplicates are removed by asset id and by
+    semantic slot; focal props only participate as dedup tokens (they are
+    drawn separately by the world-recipe compiler). With a shot intent,
+    framing caps the list (closeup/macro: hero only, 0 ambient; otherwise
+    3) and ambient items must share a keyword with the subject/theme.
+    Dropped items are recorded in ``scene["_dropped_assets"]``.
+    """
+    theme = str(scene.get("world_theme") or "city_street").lower()
+    intent = scene.get("shot_intent") if isinstance(scene.get("shot_intent"), dict) else {}
+    framing = str(intent.get("framing") or "")
+    subject = str(intent.get("subject") or "general")
+    hero_prop = str(intent.get("hero_prop") or "")
+    cap = 1 if framing in ("closeup", "macro") else 3
+
+    dropped: list[dict] = []
+
+    def _record(asset_id: str, reason: str) -> None:
+        dropped.append({"keyword": asset_id, "mapped_to": None, "reason": reason})
+
+    # Focal-prop dedup tokens: normalized query + the slot zone it occupies.
+    focal_tokens: set[str] = set()
+    focal_slots: set[str] = set()
+    for fp in (focal_props or []):
+        if not isinstance(fp, dict):
+            continue
+        q = str(fp.get("query") or "").strip().lower().replace(" ", "_")
+        if q:
+            focal_tokens.add(q)
+        slot = str(fp.get("slot") or "")
+        if "floor" in slot:
+            focal_slots.add("floor")
+        elif "wall" in slot:
+            focal_slots.add("wall")
+        elif "ceiling" in slot or "top_center" in slot:
+            focal_slots.add("sky")
+
+    merged: list[dict] = []
+    seen_ids: set[str] = set()
+    seen_slots: set[tuple] = set()
+
+    def _try_add(item: dict, *, is_hero: bool = False, is_explicit: bool = False) -> bool:
+        aid = str(item.get("asset") or "")
+        if not aid or aid in seen_ids:
+            if aid:
+                _record(aid, "asset_merge_duplicate_id")
+            return False
+        skey = _semantic_slot_key(item)
+        if skey is not None and skey in seen_slots:
+            _record(aid, "asset_merge_duplicate_slot")
+            return False
+        merged.append(item)
+        seen_ids.add(aid)
+        if skey is not None:
+            seen_slots.add(skey)
+        return True
+
+    # 1. Hero asset first — always kept, never capped away.
+    hero_aid = _HERO_PROP_TO_ASSET.get(hero_prop)
+    if hero_aid and hero_aid in VECTOR_ASSET_CATALOG and is_asset_allowed_for_theme(hero_aid, theme, scene):
+        meta = VECTOR_ASSET_CATALOG[hero_aid]
+        zone = str(meta.get("zone") or "free")
+        shot = str(scene.get("shot_type") or "")
+        hx = 0.24 if shot == "rule_thirds_left" else (0.76 if shot == "rule_thirds_right" else 0.5)
+        hy = {"floor": 0.72, "sky": 0.25, "wall": 0.30, "table": 0.62}.get(zone, 0.5)
+        hero_item = _make_item(hero_aid, x=hx, y=hy, zone=zone,
+                               size_mult=2.0 if framing in ("closeup", "macro") else 1.6)
+        hero_item["hero"] = True
+        _try_add(hero_item, is_hero=True)
+
+    # 2-4. Explicit, inferred, theme defaults — in priority order.
+    allowed_tokens: Optional[set[str]] = None
+    if subject in _SUBJECT_AMBIENT_TOKENS:
+        allowed_tokens = set(_SUBJECT_AMBIENT_TOKENS[subject])
+        allowed_tokens |= _THEME_AMBIENT_TOKENS.get(theme, set())
+        if str(intent.get("mood") or "") in ("storm", "fog"):
+            allowed_tokens |= {"storm", "cloud", "rain", "lightning", "fog", "wave", "sea"}
+
+    prev_dropped: list[dict] = []
+    for source, is_explicit in ((explicit, True), (inferred, False), (theme_defaults, False)):
+        for raw in (source or []):
+            if not isinstance(raw, dict) or not raw.get("asset"):
+                continue
+            item = dict(raw)
+            aid = str(item["asset"])
+            if aid in seen_ids:
+                _record(aid, "asset_merge_duplicate_id")
+                continue
+            if not is_explicit:
+                if aid in focal_tokens:
+                    _record(aid, "asset_merge_duplicate_focal_prop")
+                    continue
+                if prev_ambient and aid in prev_ambient and merged:
+                    prev_dropped.append(item)
+                    _record(aid, "asset_merge_prev_shot_repeat")
+                    continue
+            if allowed_tokens is not None and aid not in seen_ids:
+                # Ambient relevance: keep only items sharing a keyword with
+                # the subject/theme. Explicit LLM items are exempt — the
+                # author already matched them to the narration.
+                if not is_explicit and not (_asset_tokens(item) & allowed_tokens):
+                    _record(aid, "asset_merge_irrelevant")
+                    continue
+            if len(merged) >= cap:
+                _record(aid, "asset_merge_cap")
+                continue
+            _try_add(item, is_explicit=is_explicit)
+
+    # Anti-repeat fallback (mirrors the old assign_episode_assets): if the
+    # previous shot's repeats emptied the list, keep the first inferred item.
+    if not merged and prev_dropped:
+        merged.append(prev_dropped[0])
+
+    if dropped:
+        existing = scene.get("_dropped_assets")
+        if not isinstance(existing, list):
+            existing = []
+            scene["_dropped_assets"] = existing
+        seen_reasons = {(str(d.get("keyword")), str(d.get("reason"))) for d in existing if isinstance(d, dict)}
+        for d in dropped:
+            if (d["keyword"], d["reason"]) not in seen_reasons:
+                existing.append(d)
+                seen_reasons.add((d["keyword"], d["reason"]))
+    return merged
+
+
 def assign_episode_assets(scenes: list[dict]) -> list[dict]:
     """
     Cross-Shot Anti-Repeat Asset Director:
     Ensures consecutive shots don't show the exact same ambient fallback props in the same spot,
     while preserving explicit narration-matched assets and strict theme whitelists.
 
-    Union semantics: a scene that already carries an explicit animated_assets
-    list (the Phase 1 merge of LLM-suggested + deterministic context assets,
-    with non-catalog keywords rerouted to world_recipe.focal_props and logged
-    in _dropped_assets) KEEPS those items. Inferred items only fill the
-    remaining slots up to the cap of 3, deduplicated by asset id. Previously
-    this function unconditionally overwrote the list, silently discarding the
-    Phase 1 merge at the end of generate_storyboard.
+    Phase 6: this function is now a thin wrapper over the single merge
+    head :func:`merge_render_assets` — the union, anti-repeat, cap and
+    hero-first rules live there, so every render path merges identically.
     """
     prev_ambient: set[str] = set()
     for sc in scenes:
         th = str(sc.get("world_theme") or "city_street").lower()
         items = [it for it in infer_animated_assets(sc) if is_asset_allowed_for_theme(it.get("asset", ""), th, sc)]
-        filtered = []
-        for it in items:
-            aid = it.get("asset")
-            if aid in prev_ambient and len(items) > 1 and len(filtered) >= 1:
-                continue
-            filtered.append(it)
-        if not filtered and items:
-            filtered = items[:1]
-        # Preserve the explicit (Phase 1 merged) list, then fill up with
-        # inferred items that are neither duplicates nor prev-shot repeats.
-        kept: list[dict] = []
-        seen_ids: set[str] = set()
         existing = sc.get("animated_assets")
-        if isinstance(existing, list):
-            for it in existing:
-                if isinstance(it, dict) and it.get("asset") and it.get("asset") not in seen_ids:
-                    seen_ids.add(it["asset"])
-                    kept.append(it)
-        merged = list(kept)
-        for it in filtered:
-            if len(merged) >= 3:
-                break
-            if it.get("asset") in seen_ids:
-                continue
-            merged.append(it)
-            seen_ids.add(it.get("asset"))
-        sc["animated_assets"] = merged[:3]
+        explicit = list(existing) if isinstance(existing, list) else []
+        recipe = sc.get("world_recipe")
+        focal = list(recipe.get("focal_props") or []) if isinstance(recipe, dict) else []
+        sc["animated_assets"] = merge_render_assets(
+            sc, explicit=explicit, inferred=items, focal_props=focal, prev_ambient=prev_ambient,
+        )
         prev_ambient = {it.get("asset") for it in sc["animated_assets"] if it.get("asset")}
     return scenes

@@ -771,6 +771,7 @@ def _render_scene_vector_jpeg(scene: dict, project_dir: Optional[Path] = None) -
         str(project_dir.name) if project_dir else "",
         str(scene.get("world_theme") or ""),
         str(scene.get("world_physics") or ""),
+        str(scene.get("shot_type") or "medium"),
         str(scene.get("layout_variant") or "auto"),
         str(scene.get("lighting_mood") or "auto"),
         str(scene.get("bg_seed") or ""),
@@ -780,6 +781,11 @@ def _render_scene_vector_jpeg(scene: dict, project_dir: Optional[Path] = None) -
         str(scene.get("stickman_x") or 0.5),
         str(scene.get("stickman_y") or 0.67),
         str(scene.get("image_seed") or ""),
+        # Phase 6: a preview must change when only the shot intent, the
+        # recipe or the detail hints change — the old key ignored all three.
+        json.dumps(scene.get("shot_intent") or {}, sort_keys=True, default=str),
+        json.dumps(scene.get("world_recipe") or {}, sort_keys=True, default=str),
+        json.dumps(scene.get("bg_detail_hints") or {}, sort_keys=True, default=str),
     ])
     key = hashlib.sha1(sig_src.encode("utf-8")).hexdigest()
     with _VEC_PREVIEW_LOCK:
@@ -858,10 +864,14 @@ async def api_match_vector_assets(request):
     body = await request.json() if request.headers.get("content-length") else {}
     only_sid = body.get("scene_id")
     seed_bump = int(time.time() * 100) % 100000
+    from modules.vector_assets import merge_render_assets
     for idx, sc in enumerate(proj.get("scenes", [])):
         if only_sid and sc.get("id") != only_sid:
             continue
-        sc["animated_assets"] = infer_animated_assets(sc)
+        # Phase 6: route through the single merge head so the hero-first /
+        # framing-cap rules match the other render paths.
+        explicit = list(sc.get("animated_assets")) if isinstance(sc.get("animated_assets"), list) else []
+        sc["animated_assets"] = merge_render_assets(sc, explicit=explicit, inferred=infer_animated_assets(sc))
         sc["image_seed"] = seed_bump + idx
     saved = _save_project(proj)
     return JSONResponse(saved)

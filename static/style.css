@@ -759,6 +759,14 @@ textarea.inp { resize: vertical; line-height: 1.4; }
   cursor: pointer;
 }
 .actor-play-btn:hover { background: var(--text); color: var(--bg-canvas); }
+.actor-replay-btn { right: 34px; }
+.review-badge {
+  background: #7c2d12; color: #fdba74; border: 1px solid #ea580c;
+  padding: 1px 4px; border-radius: 2px; font-size: 9px; font-weight: 700; white-space: nowrap;
+}
+.theme-thumb-tag { display: none; color: var(--text-dim); font-size: 9px; white-space: nowrap; }
+.bg-thumb-card.is-theme-thumb .theme-thumb-tag { display: inline; }
+.bg-thumb-card.is-theme-thumb .bg-thumb-frame { outline: 1px dashed var(--border-hi); }
 
 /* ── NODE 03: BACKGROUND GALLERY ────────────────────────────────────────── */
 .bg-thumb-grid {

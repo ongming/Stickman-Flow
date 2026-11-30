@@ -1600,7 +1600,7 @@ function getSubtitleFonts() {
 function getVectorPreviewSig(sc) {
   if (!sc) return "0";
   const h = sc.bg_detail_hints || {};
-  const rawKey = `v6|${sc.world_theme || ""}|${sc.shot_type || "medium"}|${sc.layout_variant || "auto"}|${sc.lighting_mood || "auto"}|${sc.bg_seed || ""}|${sc.image_seed || ""}|${h.weather || ""}|${h.color_palette || ""}|${h.atmosphere || ""}`;
+  const rawKey = `v7|${sc.world_theme || ""}|${sc.shot_type || "medium"}|${sc.layout_variant || "auto"}|${sc.lighting_mood || "auto"}|${sc.bg_seed || ""}|${sc.image_seed || ""}|${h.weather || ""}|${h.color_palette || ""}|${h.atmosphere || ""}|${JSON.stringify(sc.shot_intent || {})}|${JSON.stringify(h.special_elements || [])}`;
   if (sc._sigKey === rawKey && sc._sigVal) return sc._sigVal;
   let hash = 2166136261;
   for (let i = 0; i < rawKey.length; i++) {
@@ -1893,6 +1893,9 @@ let html = "";
           <button id="btnToggleActorPlay" class="actor-play-btn" title="Play / Pause Preview">
             ${state.actorPlaying ? ICONS.pause : ICONS.play}
           </button>
+          <button id="btnActorReplay" class="actor-play-btn actor-replay-btn" title="Replay actor preview from the start">
+            ${ICONS.refresh}
+          </button>
         </div>
         <div>
           <label class="field-lbl">GÓC QUAY NHÂN VẬT (CHÍNH DIỆN / NGHIÊNG / SAU LƯNG)</label>
@@ -1969,19 +1972,27 @@ let html = "";
   const bgThumbsHtml = scenes
     .map((sc, i) => {
       const sceneBgUrl = getSceneBgUrl(sc);
-      // Fallback is the generic theme thumbnail from /api/backgrounds/preview,
-      // NOT this scene's actual background — label it honestly.
-      const isThemeThumb = !sceneBgUrl;
-      const thumbSrc = sceneBgUrl || `/api/backgrounds/preview/${encodeURIComponent(sc.world_theme || "city_street")}`;
+      // The per-scene vector preview URL above is always truthy while a
+      // project is open, so the old `!sceneBgUrl` fallback branch was dead
+      // code and its "Theme thumbnail" label could never appear. The theme
+      // thumbnail (/api/backgrounds/preview/{theme}) is now the real
+      // onerror fallback: when the per-scene preview fails to load, the
+      // image swaps to it and the card gains a visible "Theme thumbnail"
+      // tag instead of silently showing a generic picture.
+      const themeThumbUrl = `/api/backgrounds/preview/${encodeURIComponent(sc.world_theme || "city_street")}`;
+      const thumbSrc = sceneBgUrl || themeThumbUrl;
       const animCount = Array.isArray(sc.animated_assets) ? sc.animated_assets.length : 0;
       const badge = sc.bg_mode === "ai_flat_2d" ? "AI" : sc.bg_mode === "uploaded_video" ? "VID" : sc.bg_mode === "uploaded_image" ? "IMG" : `VEC${animCount ? " · " + animCount + "A" : ""}`;
+      const reviewBadge = sc.needs_review ? `<span class="review-badge" title="${esc((sc.review_reasons || ["Needs review"]).join("; "))}">REVIEW</span>` : "";
       return `
-        <div class="bg-thumb-card" title="${esc((isThemeThumb ? "Theme thumbnail — " : "") + (sc.bg_description || sc.world_theme))}">
+        <div class="bg-thumb-card" title="${esc(sc.bg_description || sc.world_theme)}">
           <div class="bg-thumb-frame">
-            <img src="${thumbSrc}" alt="${isThemeThumb ? "Theme thumbnail" : "BG"} S0${i + 1}" loading="lazy" />
+            <img src="${thumbSrc}" data-theme-thumb="${themeThumbUrl}" alt="BG S0${i + 1}" loading="lazy" onerror="this.onerror=null;this.src=this.dataset.themeThumb;this.alt='Theme thumbnail S0${i + 1}';this.closest('.bg-thumb-card')?.classList.add('is-theme-thumb');" />
           </div>
           <div class="bg-thumb-foot">
             <span>S0${i + 1}</span>
+            <span class="theme-thumb-tag">Theme thumbnail</span>
+            ${reviewBadge}
             <span class="muted">${badge}</span>
           </div>
         </div>
@@ -2040,6 +2051,7 @@ let html = "";
             <span class="mono-tag">SHOT 0${i + 1}</span>
             <div style="display:flex; align-items:center; gap:5px;">
               <span class="node-meta">${durStr}</span>
+              ${sc.needs_review ? `<span class="review-badge" title="${esc((sc.review_reasons || ["Needs review"]).join("; "))}">REVIEW</span>` : ""}
               <button class="btn-icon-sq btn-inspect-shot" data-idx="${i}" title="Mở Shot Inspector" style="width:20px; height:20px;">${ICONS.edit}</button>
             </div>
           </div>
@@ -3631,6 +3643,14 @@ function bindNodeEvents() {
       if (state.actorPlaying && window.StickmanPreview?.replayActor) window.StickmanPreview.replayActor();
       else if (window.StickmanPreview) window.StickmanPreview.pokeAll();
     });
+    // Dedicated replay button (Phase 6): Play/Pause used to double as the
+    // only replay affordance, so no replay control was ever visible.
+    if ($("btnActorReplay")) {
+      $("btnActorReplay").addEventListener("click", () => {
+        if (window.StickmanPreview?.replayActor) window.StickmanPreview.replayActor();
+        else if (window.StickmanPreview) window.StickmanPreview.pokeAll();
+      });
+    }
     document.querySelectorAll(".actor-facing-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         const f = btn.dataset.facing || "front";

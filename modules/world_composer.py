@@ -432,7 +432,14 @@ def compile_world_recipe_to_svg(
         q = str(fp.get("query") or "").strip()
         if not q:
             continue
-        px, py = _resolve_prop_slot_xy(str(fp.get("slot") or "right_floor"), hy)
+        # Phase 6 ground anchoring: a ceiling slot has no ceiling outdoors.
+        # Remap it to a grounded slot unless the prop is genuinely a sky
+        # asset (cloud / bird / sun / moon / star — zone sky by nature).
+        slot_name = str(fp.get("slot") or "right_floor")
+        if shell in ("outdoor_open", "elevated_deck") and slot_name.strip().lower() in ("ceiling_center", "top_center"):
+            if not any(k in q.lower() for k in ("cloud", "bird", "seagull", "sun", "moon", "star", "kite", "airplane")):
+                slot_name = "center_back"
+        px, py = _resolve_prop_slot_xy(slot_name, hy)
         sc_f = max(0.5, min(2.6, float(fp.get("scale") or 1.15)))
         g_xml = embed_iconify_into_svg(q, px, py, size_px=210.0 * sc_f, flip_x=bool(fp.get("flip_x", False)))
         if g_xml:
@@ -456,6 +463,53 @@ def infer_offline_world_recipe(scene: dict, topic: str = "") -> Optional[dict]:
         return None
     scene_txt = f"{scene.get('narration', '')} {scene.get('bg_description', '')} {scene.get('title', '')}".lower()
     txt = scene_txt if scene_txt.strip() else str(topic or "").lower()
+
+    # 1a. Phase 6 narrow rules (BEFORE the generic ghost-ship / shore rules):
+    # a storm-tossed ghost ship, a torn treasure map, and a skull-shaped
+    # island each get their own recipe. All map onto existing shells /
+    # materials / arch modules — no new theme is invented. A matching
+    # shot_intent hero_prop forces the rule even when the prose is terse.
+    _intent_hero = ""
+    if isinstance(scene.get("shot_intent"), dict):
+        _intent_hero = str(scene["shot_intent"].get("hero_prop") or "").lower()
+    if _intent_hero == "ghost_ship" or (has_kw(txt, ("ghost ship", "tàu ma", "pirate ship")) and has_kw(txt, ("storm", "bão", "giông", "fog", "sương", "mist"))):
+        return {
+            "shell": "outdoor_open",
+            "wall_mat": "none",
+            "floor_mat": "water_surface",
+            "horizon": "ocean_waves",
+            "sky": "storm_overcast",
+            "arch_modules": ["ship_mast_sail"],
+            "focal_props": [
+                {"query": "ghost ship", "slot": "center_back", "scale": 1.6},
+            ],
+        }
+    if _intent_hero == "torn_map" or has_kw(txt, ("treasure map", "torn map", "bản đồ rách", "map on the table", "bản đồ trên bàn")):
+        return {
+            "shell": "outdoor_open",
+            "wall_mat": "none",
+            "floor_mat": "sand_dune",
+            "horizon": "ocean_waves",
+            "sky": "storm_overcast" if has_kw(txt, ("storm", "bão", "giông")) else "day_sunny",
+            "arch_modules": [],
+            "focal_props": [
+                {"query": "treasure map", "slot": "center_back", "scale": 1.8},
+                {"query": "compass", "slot": "right_floor", "scale": 1.1},
+            ],
+        }
+    if _intent_hero == "skull_island" or has_kw(txt, ("skull island", "đảo hình sọ", "đảo đầu lâu", "island shaped like a skull", "skull-shaped island")):
+        return {
+            "shell": "outdoor_open",
+            "wall_mat": "none",
+            "floor_mat": "sand_dune",
+            "horizon": "ocean_waves",
+            "sky": "storm_overcast",
+            "arch_modules": [],
+            "focal_props": [
+                {"query": "skull", "slot": "center_back", "scale": 1.5},
+                {"query": "palm tree", "slot": "left_floor", "scale": 1.1},
+            ],
+        }
 
     # 1. Open-sea exterior ship view (looking AT the ghost/pirate ship sailing on waves)
     if has_kw(txt, ("ghost ship", "pirate ship", "ship drifts", "ship sails", "ruined ship", "battered ship", "tàu ma", "con tàu")) and not has_kw(scene_txt, ("at the bow", "on deck", "on the deck", "boong tàu", "mũi tàu", "standing", "đứng sừng sững")):
