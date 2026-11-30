@@ -791,6 +791,106 @@ def build_camera_motion_plan_text(scenes: list[dict], language: str = "English",
     return "\n\n".join(lines)
 
 
+def parse_shot_intent(block_text: str, shot_type: Optional[str] = None) -> dict:
+    """Parse one [Sxx] camera-plan block (VI or EN) into a structured shot intent.
+
+    Deterministic keyword extraction only — no LLM call. The returned dict is
+    stored as ``scene["shot_intent"]`` by :func:`apply_camera_plan_to_scenes`;
+    the raw ``director_cue`` string and every legacy field are left untouched.
+    ``subject`` is drawn from a fixed keyword set, ``framing`` reuses the
+    already-parsed ``shot_type`` plus macro/top-down/low-angle keywords,
+    ``mood`` is a single primary mood token, ``hero_prop`` is the renderer
+    prop key for the dominant object, and ``fx`` only records camera/weather
+    effects mentioned in the block (shake/flash/zoom/pan/fog/parallax).
+    """
+    text = str(block_text or "").lower()
+    shot = str(shot_type or "").lower()
+
+    # Subject detection, most specific first. Order matters: e.g. S08
+    # "bàn tay xương + khóa rương" must be a hand shot, not a chest shot,
+    # and S09 "kho báu hóa cát bụi" must be dust, not a chest shot.
+    subject = "general"
+    hero_prop = None
+    if any(k in text for k in ("đôi mắt", "siêu cận", "macro eye", "extreme close-up of the eyes", "extreme closeup of the eyes", "close-up of the eyes")) and any(k in text for k in ("mắt", "eye", "eyes")):
+        subject, hero_prop = "eyes", "glowing_eyes"
+    elif any(k in text for k in ("bản đồ", "treasure map", "torn map", "parchment map", "map ")):
+        subject, hero_prop = "map", "torn_map"
+    elif any(k in text for k in ("cạm bẫy", "chông gai", "spike trap", "spikes", "bẫy chông", "booby trap")):
+        subject, hero_prop = "trap", "spike_trap"
+    elif any(k in text for k in ("bàn tay", "tay xương", "skeleton hand", "bone hand", "bony hand", "skeletal hand")):
+        subject, hero_prop = "hand", "bone_hand_lock"
+    elif any(k in text for k in ("cát bụi", "hóa cát", "tan thành bụi", "turns to dust", "turning to dust", "sand dust", "crumbles to dust", "dust and sand")):
+        subject, hero_prop = "dust", "sand_dust"
+    elif any(k in text for k in ("đảo hình sọ", "đảo đầu lâu", "skull island", "island shaped like a skull", "skull-shaped island")):
+        subject, hero_prop = "island", "skull_island"
+    elif any(k in text for k in ("rương", "treasure chest", "chest of gold", "kho báu", "gold coins", "đống vàng", "pile of gold")):
+        subject, hero_prop = "chest", "treasure_chest"
+    elif any(k in text for k in ("hòn đảo", "đảo hoang", "đảo nhỏ", "trên đảo", "ra đảo", "island", "on the island")):
+        # NOTE: bare "đảo" is deliberately NOT a keyword — "chao đảo"
+        # (rocking) would false-match it and steal ghost-ship shots.
+        subject, hero_prop = "island", "skull_island" if any(k in text for k in ("sọ", "skull", "đầu lâu")) else "island_wide"
+    elif any(k in text for k in ("tàu ma", "ghost ship", "pirate ship", "con tàu", "battered ship", "ruined ship", "ship ")):
+        subject, hero_prop = "ship", "ghost_ship"
+    elif any(k in text for k in ("bia đá", "stone tablet", "curse tablet", "lời nguyền", "curse stone", "cursed tablet")):
+        subject, hero_prop = "stone", "curse_tablet"
+    elif any(k in text for k in ("cận mặt", "khuôn mặt", "thuyền trưởng", "captain", "captain's face", "face", "silhouette thuyền trưởng")):
+        subject, hero_prop = "face", "captain_face"
+    elif any(k in text for k in ("mắt", "eye", "eyes")):
+        subject, hero_prop = "eyes", "glowing_eyes"
+
+    # Framing: parsed shot_type wins; keywords only refine macro/top-down/low.
+    small_prop = hero_prop in ("torn_map", "bone_hand_lock", "spike_trap", "curse_tablet", "glowing_eyes")
+    if shot in ("bird_eye_down", "high_angle") or any(k in text for k in ("từ trên cao", "nhìn xuống", "bird", "overhead", "top-down", "top down", "aerial", "tít trên cao")):
+        framing = "top_down"
+    elif shot in ("worm_eye_up", "low_angle") or any(k in text for k in ("sát đất", "ngước lên", "low angle", "low-angle", "worm")):
+        framing = "low_angle"
+    elif shot == "over_the_shoulder":
+        framing = "ots"
+    elif shot == "silhouette_backlit":
+        framing = "silhouette"
+    elif shot in ("rule_thirds_left", "rule_thirds_right"):
+        framing = "thirds"
+    elif shot == "extreme_closeup" or any(k in text for k in ("macro", "zoom vết", "zoom sát")):
+        framing = "macro"
+    elif shot == "closeup":
+        framing = "macro" if small_prop else "closeup"
+    elif any(k in text for k in ("cận", "close-up", "closeup", "zoom")):
+        framing = "macro" if small_prop else "closeup"
+    elif shot == "wide":
+        framing = "wide"
+    else:
+        framing = "medium"
+
+    if any(k in text for k in ("bão", "giông", "storm", "sấm sét", "thunderstorm")):
+        mood = "storm"
+    elif any(k in text for k in ("sương", "fog", "mist", "mù dày", "haze")):
+        mood = "fog"
+    elif any(k in text for k in ("ngược sáng", "backlit", "silhouette")):
+        mood = "backlit"
+    elif any(k in text for k in ("tối", "đáy biển", "dark", "đêm", "night")):
+        mood = "dark"
+    elif any(k in text for k in ("hoàng hôn", "sunset", "golden")):
+        mood = "golden"
+    else:
+        mood = "neutral"
+
+    fx: list[str] = []
+    if any(k in text for k in ("rung", "shake", "rung chấn", "rung mạnh")):
+        fx.append("shake")
+    if any(k in text for k in ("chớp", "flash", "sét", "lightning")):
+        fx.append("flash")
+    if any(k in text for k in ("zoom", "phóng", "lùi xa", "kéo lùi", "double punch")):
+        fx.append("zoom")
+    if any(k in text for k in ("whip-pan", "whip pan", "lia máy", "pan ")):
+        fx.append("pan")
+    if any(k in text for k in ("sương", "fog", "mist", "mù dày")):
+        fx.append("fog")
+    if any(k in text for k in ("parallax", "chao đảo", "rocking")):
+        fx.append("parallax")
+
+    return {"subject": subject, "framing": framing, "mood": mood, "hero_prop": hero_prop, "fx": fx}
+
+
 def apply_camera_plan_to_scenes(plan_text: str, scenes: list[dict]) -> list[dict]:
     """Parse natural-language [S01]..[S10] Camera & Motion descriptions (VI or EN) onto scene dicts."""
     if not plan_text or not scenes:
@@ -829,7 +929,7 @@ def apply_camera_plan_to_scenes(plan_text: str, scenes: list[dict]) -> list[dict
             sc["shot_type"] = "worm_eye_up"
         elif any(k in b for k in ("góc thấp", "ngước lên", "low angle", "low-angle")):
             sc["shot_type"] = "low_angle"
-        elif any(k in b for k in ("tít trên cao", "bird", "overhead", "top-down", "từ trên cao nhìn")):
+        elif any(k in b for k in ("tít trên cao", "bird", "overhead", "top-down", "từ trên cao nhìn", "từ trên cao")):
             sc["shot_type"] = "bird_eye_down"
         elif any(k in b for k in ("góc cao", "nhìn xuống", "high angle", "high-angle")):
             sc["shot_type"] = "high_angle"
@@ -837,7 +937,7 @@ def apply_camera_plan_to_scenes(plan_text: str, scenes: list[dict]) -> list[dict
             sc["shot_type"] = "tracking"
         elif any(k in b for k in ("nghiêng kịch tính", "dutch")):
             sc["shot_type"] = "dutch_zoom"
-        elif any(k in b for k in ("cận mặt", "close-up", "closeup")):
+        elif any(k in b for k in ("cận mặt", "cận cảnh", "cận ", "close-up", "closeup")):
             sc["shot_type"] = "closeup"
         elif any(k in b for k in ("toàn cảnh", "wide", "mở rộng bối cảnh", "establishing")):
             sc["shot_type"] = "wide"
@@ -917,6 +1017,10 @@ def apply_camera_plan_to_scenes(plan_text: str, scenes: list[dict]) -> list[dict
             sc["stickman_y"] = 0.74
             sc["stickman_end_y"] = 0.30
         parse_director_cues_from_script(sc, index=idx)
+        # Structured shot intent (Phase 6): parsed AFTER director cues so it
+        # sees the final shot_type. director_cue and all legacy fields above
+        # are kept verbatim for backward compatibility.
+        sc["shot_intent"] = parse_shot_intent(b, shot_type=sc.get("shot_type"))
     return scenes
 
 
@@ -1250,6 +1354,13 @@ def _infer_best_theme(raw_theme: str, bg_desc: str, narration: str, title: str =
         return "underwater_ocean"
 
     keyword_rules = [
+        # Phase 6 narrow sea rules, BEFORE haunted_mansion: "ghost" alone
+        # must not hijack a ghost-ship / storm-sea / skull-island shot into
+        # a haunted interior. All three map to the existing nature_park
+        # preset; the split into distinct drawings lives in the offline
+        # world recipe + shot-intent renderer, not in a new theme name.
+        ("nature_park", ("ghost ship", "storm sea", "sea storm", "biển bão", "bão biển", "tàu ma", "skull island", "đảo hình sọ", "đảo đầu lâu", "island shaped like a skull", "skull-shaped island")),
+        ("nature_park", ("treasure map", "torn map", "bản đồ rách", "map on the table", "bản đồ trên bàn", "map table")),
         ("pitch_black_void", ("pitch black", "blackness", "extinguishes", "suffocating blackness", "total darkness", "tối đen", "tắt phụt")),
         # Narrow haunted rule: only explicit haunting/mansion cues. Generic words
         # like "abandoned", "castle", "corridor", "antique" used to hijack pirate

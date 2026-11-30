@@ -110,6 +110,17 @@ def _detect_lighting_mood(scene: Optional[dict], theme: str) -> str:
 def _resolve_perspective_mode(scene: Optional[dict], theme: str) -> str:
     if not scene:
         return "eye_level"
+    # Phase 6: a structured shot intent's framing outranks the shot_type
+    # heuristics below. Only the existing four return values are used, so
+    # indoor floor_y / top_desk callers keep working unchanged.
+    if isinstance(scene.get("shot_intent"), dict):
+        framing = str(scene["shot_intent"].get("framing") or "").lower()
+        if framing == "top_down":
+            return "high_floor"
+        if framing == "low_angle":
+            return "low_dramatic"
+        if framing in ("closeup", "macro", "ots", "silhouette", "thirds", "wide", "medium"):
+            return "eye_level"
     shot = str(scene.get("shot_type") or "medium").lower()
     txt = f"{scene.get('narration') or ''} {scene.get('action_description') or ''} {scene.get('title') or ''}".lower()
     if shot == "over_the_shoulder" and theme in ("work_office", "bedroom_night", "living_room", "school_classroom") and any(k in txt for k in ("bàn", "desk", "table", "cà phê", "giấy")):
@@ -733,6 +744,296 @@ def _svg_wrap(defs_inner: str, body: str) -> str:
     )
 
 
+# ── Phase 6: shot-intent compositions ─────────────────────────────────────
+# Hand-drawn hero props (pure SVG, no network, seeded only for dust).
+# Every hero fragment carries data-hero / data-hero-w so QA and tests can
+# verify the hero exists and spans >= ~0.45 of the 1080px frame width.
+# These run ONLY for scenes with a structured shot_intent; legacy scenes
+# never reach this code, so their SVG stays byte-identical.
+
+def _hero_group(name: str, width: int, inner: str) -> str:
+    return f'<g data-hero="{name}" data-hero-w="{width}">{inner}</g>'
+
+
+def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.Random) -> tuple[str, int]:
+    """Return (svg_fragment, hero_width_px) for a hero prop key."""
+    if hero_prop == "captain_face":
+        x, y = cx, cy
+        inner = (
+            f'<circle cx="{x}" cy="{y}" r="{360 * s:.0f}" fill="#0b1220" stroke="{INK}" stroke-width="8"/>'
+            f'<path d="M{x - 360 * s:.0f},{y + 60 * s:.0f} Q{x},{y - 470 * s:.0f} {x + 360 * s:.0f},{y + 60 * s:.0f} L{x + 330 * s:.0f},{y + 190 * s:.0f} Q{x},{y + 60 * s:.0f} {x - 330 * s:.0f},{y + 190 * s:.0f} Z" fill="#1e293b" stroke="{INK}" stroke-width="6"/>'
+            f'<polygon points="{x - 190 * s:.0f},{y - 330 * s:.0f} {x},{y - 430 * s:.0f} {x + 190 * s:.0f},{y - 330 * s:.0f} {x + 150 * s:.0f},{y - 290 * s:.0f} {x - 150 * s:.0f},{y - 290 * s:.0f}" fill="#7f1d1d" stroke="{INK}" stroke-width="6"/>'
+            f'<ellipse cx="{x - 140 * s:.0f}" cy="{y - 30 * s:.0f}" rx="{82 * s:.0f}" ry="{38 * s:.0f}" fill="#ef4444" stroke="{INK}" stroke-width="5"/>'
+            f'<ellipse cx="{x + 140 * s:.0f}" cy="{y - 30 * s:.0f}" rx="{82 * s:.0f}" ry="{38 * s:.0f}" fill="#ef4444" stroke="{INK}" stroke-width="5"/>'
+            f'<ellipse cx="{x - 140 * s:.0f}" cy="{y - 30 * s:.0f}" rx="{30 * s:.0f}" ry="{30 * s:.0f}" fill="#450a0a"/>'
+            f'<ellipse cx="{x + 140 * s:.0f}" cy="{y - 30 * s:.0f}" rx="{30 * s:.0f}" ry="{30 * s:.0f}" fill="#450a0a"/>'
+            f'<polyline points="{x - 60 * s:.0f},{y + 90 * s:.0f} {x - 20 * s:.0f},{y + 150 * s:.0f} {x - 70 * s:.0f},{y + 210 * s:.0f}" fill="none" stroke="#64748b" stroke-width="6"/>'
+            f'<path d="M{x - 240 * s:.0f},{y + 300 * s:.0f} Q{x},{y + 240 * s:.0f} {x + 240 * s:.0f},{y + 300 * s:.0f} L{x + 200 * s:.0f},{y + 360 * s:.0f} L{x},{y + 310 * s:.0f} L{x - 200 * s:.0f},{y + 360 * s:.0f} Z" fill="#334155" stroke="{INK}" stroke-width="5"/>'
+        )
+        return _hero_group("captain_face", int(720 * s), inner), int(720 * s)
+    if hero_prop == "glowing_eyes":
+        x, y = cx, cy
+        def _eye(sign: int) -> str:
+            ex = x + sign * 260 * s
+            return (
+                f'<path d="M{ex - 170 * s:.0f},{y} Q{ex},{y - 150 * s:.0f} {ex + 170 * s:.0f},{y} Q{ex},{y + 150 * s:.0f} {ex - 170 * s:.0f},{y} Z" fill="#f8fafc" stroke="{INK}" stroke-width="7"/>'
+                f'<circle cx="{ex}" cy="{y}" r="{95 * s:.0f}" fill="#dc2626" stroke="{INK}" stroke-width="5"/>'
+                f'<circle cx="{ex}" cy="{y}" r="{42 * s:.0f}" fill="#05070e"/>'
+                f'<circle cx="{ex - 32 * s:.0f}" cy="{y - 32 * s:.0f}" r="{18 * s:.0f}" fill="#ffffff"/>'
+                f'<polyline points="{ex - 190 * s:.0f},{y - 190 * s:.0f} {ex},{y - 230 * s:.0f} {ex + 190 * s:.0f},{y - 180 * s:.0f}" fill="none" stroke="{INK}" stroke-width="10" stroke-linecap="round"/>'
+            )
+        inner = _eye(-1) + _eye(1) + f'<ellipse cx="{x}" cy="{y}" rx="{430 * s:.0f}" ry="{240 * s:.0f}" fill="#ef4444" fill-opacity="0.12"/>'
+        return _hero_group("glowing_eyes", int(880 * s), inner), int(880 * s)
+    if hero_prop == "torn_map":
+        x, y = cx, cy
+        w, h = 720 * s, 940 * s
+        inner = (
+            f'<g transform="rotate(-8 {x} {y})">'
+            f'<polygon points="{x - w / 2:.0f},{y - h / 2:.0f} {x + w / 2 - 30:.0f},{y - h / 2 + 24:.0f} {x + w / 2:.0f},{y - h / 2 + 180:.0f} {x + w / 2 - 18:.0f},{y + h / 2 - 90:.0f} {x + w / 2 - 60:.0f},{y + h / 2:.0f} {x - w / 2 + 44:.0f},{y + h / 2 - 20:.0f} {x - w / 2:.0f},{y + h / 2 - 240:.0f} {x - w / 2 + 26:.0f},{y - h / 2 + 150:.0f}" fill="#fde68a" stroke="#78350f" stroke-width="6"/>'
+            f'<circle cx="{x}" cy="{y - 150 * s:.0f}" r="{120 * s:.0f}" fill="#1e293b"/>'
+            f'<circle cx="{x - 44 * s:.0f}" cy="{y - 170 * s:.0f}" r="{30 * s:.0f}" fill="#fde68a"/>'
+            f'<circle cx="{x + 44 * s:.0f}" cy="{y - 170 * s:.0f}" r="{30 * s:.0f}" fill="#fde68a"/>'
+            f'<polygon points="{x},{y - 120 * s:.0f} {x - 18 * s:.0f},{y - 84 * s:.0f} {x + 18 * s:.0f},{y - 84 * s:.0f}" fill="#fde68a"/>'
+            f'<path d="M{x - 150 * s:.0f},{y - 20 * s:.0f} L{x - 60 * s:.0f},{y + 60 * s:.0f} M{x + 60 * s:.0f},{y - 20 * s:.0f} L{x + 150 * s:.0f},{y + 60 * s:.0f} M{x - 150 * s:.0f},{y + 60 * s:.0f} L{x - 60 * s:.0f},{y - 20 * s:.0f} M{x + 150 * s:.0f},{y - 20 * s:.0f} L{x + 60 * s:.0f},{y + 60 * s:.0f}" stroke="#1e293b" stroke-width="10" stroke-linecap="round"/>'
+            f'<polyline points="{x - 260 * s:.0f},{y + 260 * s:.0f} {x - 80 * s:.0f},{y + 180 * s:.0f} {x + 60 * s:.0f},{y + 300 * s:.0f} {x + 240 * s:.0f},{y + 200 * s:.0f}" fill="none" stroke="#b45309" stroke-width="6" stroke-dasharray="18 14"/>'
+            f'<circle cx="{x + 200 * s:.0f}" cy="{y + 300 * s:.0f}" r="{58 * s:.0f}" fill="none" stroke="#b45309" stroke-width="6"/>'
+            f'<polygon points="{x + 200 * s:.0f},{y + 258 * s:.0f} {x + 214 * s:.0f},{y + 300 * s:.0f} {x + 200 * s:.0f},{y + 342 * s:.0f} {x + 186 * s:.0f},{y + 300 * s:.0f}" fill="#dc2626"/>'
+            f'<path d="M{x - 240 * s:.0f},{y + 330 * s:.0f} L{x - 180 * s:.0f},{y + 390 * s:.0f} M{x - 180 * s:.0f},{y + 330 * s:.0f} L{x - 240 * s:.0f},{y + 390 * s:.0f}" stroke="#dc2626" stroke-width="12" stroke-linecap="round"/>'
+            "</g>"
+        )
+        return _hero_group("torn_map", int(720 * s), inner), int(720 * s)
+    if hero_prop == "ghost_ship":
+        x, y = cx, cy
+        inner = (
+            f'<path d="M{x - 390 * s:.0f},{y + 120 * s:.0f} L{x + 390 * s:.0f},{y + 120 * s:.0f} L{x + 300 * s:.0f},{y + 250 * s:.0f} L{x - 300 * s:.0f},{y + 250 * s:.0f} Z" fill="#3f2d1e" stroke="{INK}" stroke-width="7"/>'
+            f'<rect x="{x - 360 * s:.0f}" y="{y + 150 * s:.0f}" width="{720 * s:.0f}" height="16" fill="#1e293b"/>'
+            + "".join(
+                f'<line x1="{x + dx * s:.0f}" y1="{y - 420 * s:.0f}" x2="{x + dx * s:.0f}" y2="{y + 120 * s:.0f}" stroke="#292524" stroke-width="10"/>'
+                for dx in (-240, 0, 240)
+            )
+            + "".join(
+                f'<polygon points="{x + dx * s - 130 * s:.0f},{y - 380 * s:.0f} {x + dx * s + 130 * s:.0f},{y - 380 * s:.0f} {x + dx * s + 110 * s:.0f},{y - 160 * s:.0f} {x + dx * s - 90 * s:.0f},{y - 200 * s:.0f}" fill="#e2e8f0" fill-opacity="0.92" stroke="{INK}" stroke-width="5"/>'
+                for dx in (-240, 0, 240)
+            )
+            + f'<polygon points="{x + 240 * s:.0f},{y - 420 * s:.0f} {x + 330 * s:.0f},{y - 390 * s:.0f} {x + 240 * s:.0f},{y - 356 * s:.0f}" fill="#dc2626" stroke="{INK}" stroke-width="4"/>'
+            + "".join(
+                f'<circle cx="{x + dx * s:.0f}" cy="{y + 185 * s:.0f}" r="{22 * s:.0f}" fill="#fbbf24" stroke="{INK}" stroke-width="4"/>'
+                for dx in (-220, -80, 80, 220)
+            )
+            + f'<path d="M{x - 460 * s:.0f},{y + 250 * s:.0f} Q{x - 300 * s:.0f},{y + 210 * s:.0f} {x - 140 * s:.0f},{y + 250 * s:.0f} T{x + 180 * s:.0f},{y + 250 * s:.0f} T{x + 460 * s:.0f},{y + 250 * s:.0f}" fill="none" stroke="#e0f2fe" stroke-width="8" stroke-linecap="round"/>'
+        )
+        return _hero_group("ghost_ship", int(780 * s), inner), int(780 * s)
+    if hero_prop == "treasure_chest":
+        x, y = cx, cy
+        coins = "".join(
+            f'<circle cx="{x + dx * s:.0f}" cy="{y + dy * s:.0f}" r="{26 * s:.0f}" fill="#fbbf24" stroke="{INK}" stroke-width="4"/>'
+            for dx, dy in ((-240, 210), (-160, 240), (-60, 250), (60, 250), (170, 240), (250, 205), (-200, -120), (140, -170), (-40, -230))
+        )
+        inner = (
+            f'<ellipse cx="{x}" cy="{y + 120 * s:.0f}" rx="{420 * s:.0f}" ry="{300 * s:.0f}" fill="#fbbf24" fill-opacity="0.28"/>'
+            f'<rect x="{x - 330 * s:.0f}" y="{y - 60 * s:.0f}" width="{660 * s:.0f}" height="{300 * s:.0f}" rx="18" fill="#92400e" stroke="{INK}" stroke-width="7"/>'
+            f'<path d="M{x - 330 * s:.0f},{y - 40 * s:.0f} Q{x},{y - 260 * s:.0f} {x + 330 * s:.0f},{y - 40 * s:.0f} L{x + 330 * s:.0f},{y - 60 * s:.0f} L{x - 330 * s:.0f},{y - 60 * s:.0f} Z" fill="#b45309" stroke="{INK}" stroke-width="7"/>'
+            f'<rect x="{x - 30 * s:.0f}" y="{y - 100 * s:.0f}" width="{60 * s:.0f}" height="{130 * s:.0f}" rx="10" fill="#fbbf24" stroke="{INK}" stroke-width="5"/>'
+            f'<circle cx="{x}" cy="{y - 40 * s:.0f}" r="{20 * s:.0f}" fill="#78350f"/>'
+            + coins
+            + f'<path d="M{x - 300 * s:.0f},{y + 260 * s:.0f} L{x + 300 * s:.0f},{y + 260 * s:.0f}" stroke="#fde047" stroke-width="6" stroke-linecap="round"/>'
+        )
+        return _hero_group("treasure_chest", int(660 * s), inner), int(660 * s)
+    if hero_prop in ("skull_island", "island_wide"):
+        x, y = cx, cy
+        name = hero_prop
+        inner = (
+            f'<polygon points="{x - 360 * s:.0f},{y + 120 * s:.0f} {x - 300 * s:.0f},{y - 160 * s:.0f} {x - 120 * s:.0f},{y - 260 * s:.0f} {x + 140 * s:.0f},{y - 240 * s:.0f} {x + 320 * s:.0f},{y - 120 * s:.0f} {x + 360 * s:.0f},{y + 80 * s:.0f} {x + 180 * s:.0f},{y + 240 * s:.0f} {x - 180 * s:.0f},{y + 250 * s:.0f}" fill="#d9a066" stroke="{INK}" stroke-width="7"/>'
+            f'<ellipse cx="{x}" cy="{y - 60 * s:.0f}" rx="{230 * s:.0f}" ry="{185 * s:.0f}" fill="#e8dcc8" stroke="{INK}" stroke-width="6"/>'
+            f'<ellipse cx="{x - 88 * s:.0f}" cy="{y - 90 * s:.0f}" rx="{58 * s:.0f}" ry="{72 * s:.0f}" fill="#0f172a"/>'
+            f'<ellipse cx="{x + 88 * s:.0f}" cy="{y - 90 * s:.0f}" rx="{58 * s:.0f}" ry="{72 * s:.0f}" fill="#0f172a"/>'
+            f'<polygon points="{x},{y - 30 * s:.0f} {x - 26 * s:.0f},{y + 24 * s:.0f} {x + 26 * s:.0f},{y + 24 * s:.0f}" fill="#0f172a"/>'
+            + "".join(
+                f'<line x1="{x + dx * s:.0f}" y1="{y + 60 * s:.0f}" x2="{x + dx * s:.0f}" y2="{y + 120 * s:.0f}" stroke="{INK}" stroke-width="6"/>'
+                for dx in (-90, -30, 30, 90)
+            )
+            + f'<path d="M{x + 260 * s:.0f},{y - 180 * s:.0f} Q{x + 250 * s:.0f},{y - 330 * s:.0f} {x + 270 * s:.0f},{y - 400 * s:.0f}" fill="none" stroke="#78350f" stroke-width="12" stroke-linecap="round"/>'
+            + "".join(
+                f'<path d="M{x + 270 * s:.0f},{y - 400 * s:.0f} Q{x + 270 + dx * s:.0f},{y - 470 * s:.0f} {x + 270 + dx2 * s:.0f},{y - 430 * s:.0f}" fill="none" stroke="#16a34a" stroke-width="10" stroke-linecap="round"/>'
+                for dx, dx2 in ((-110, -170), (100, 170), (0, -20))
+            )
+            + f'<ellipse cx="{x}" cy="{y}" rx="{470 * s:.0f}" ry="{330 * s:.0f}" fill="none" stroke="#e0f2fe" stroke-width="6" stroke-opacity="0.55" stroke-dasharray="26 18"/>'
+        )
+        return _hero_group(name, int(720 * s), inner), int(720 * s)
+    if hero_prop == "spike_trap":
+        x, y = cx, cy
+        spikes = ""
+        for i, dx in enumerate((-380, -260, -140, -20, 100, 220, 340)):
+            apex = y - (420 + (i % 3) * 110) * s
+            spikes += (
+                f'<polygon points="{x + dx * s:.0f},{y + 220 * s:.0f} {x + (dx + 55) * s:.0f},{apex:.0f} {x + (dx + 110) * s:.0f},{y + 220 * s:.0f}" fill="#cbd5e1" stroke="{INK}" stroke-width="6"/>'
+                f'<polygon points="{x + (dx + 38) * s:.0f},{apex + 46 * s:.0f} {x + (dx + 55) * s:.0f},{apex:.0f} {x + (dx + 72) * s:.0f},{apex + 46 * s:.0f}" fill="#dc2626"/>'
+            )
+        inner = (
+            f'<rect x="{x - 480 * s:.0f}" y="{y + 200 * s:.0f}" width="{960 * s:.0f}" height="{220 * s:.0f}" fill="#475569" stroke="{INK}" stroke-width="6"/>'
+            + spikes
+            + f'<path d="M{x - 420 * s:.0f},{y - 480 * s:.0f} Q{x},{y - 620 * s:.0f} {x + 420 * s:.0f},{y - 480 * s:.0f}" fill="none" stroke="#f8fafc" stroke-width="7" stroke-opacity="0.7" stroke-dasharray="20 16"/>'
+            + f'<path d="M{x - 340 * s:.0f},{y - 560 * s:.0f} Q{x},{y - 680 * s:.0f} {x + 340 * s:.0f},{y - 560 * s:.0f}" fill="none" stroke="#fde047" stroke-width="6" stroke-opacity="0.8"/>'
+        )
+        return _hero_group("spike_trap", int(900 * s), inner), int(900 * s)
+    if hero_prop == "bone_hand_lock":
+        x, y = cx, cy
+        fingers = ""
+        for i, (dx, fh) in enumerate(((-150, 300), (-50, 360), (50, 340), (150, 260))):
+            fingers += (
+                f'<rect x="{x + (dx - 42) * s:.0f}" y="{y - fh * s:.0f}" width="{84 * s:.0f}" height="{fh * s:.0f}" rx="40" fill="#f8fafc" stroke="{INK}" stroke-width="6"/>'
+                f'<line x1="{x + (dx - 42) * s:.0f}" y1="{y - fh * s * 0.55:.0f}" x2="{x + (dx + 42) * s:.0f}" y2="{y - fh * s * 0.55:.0f}" stroke="{INK}" stroke-width="4"/>'
+            )
+        inner = (
+            f'<rect x="{x - 190 * s:.0f}" y="{y - 40 * s:.0f}" width="{380 * s:.0f}" height="{300 * s:.0f}" rx="60" fill="#f8fafc" stroke="{INK}" stroke-width="7"/>'
+            + fingers
+            + f'<g transform="rotate(38 {x - 230 * s:.0f} {y + 40 * s:.0f})"><rect x="{x - 280 * s:.0f}" y="{y - 20 * s:.0f}" width="{110 * s:.0f}" height="{260 * s:.0f}" rx="50" fill="#f8fafc" stroke="{INK}" stroke-width="6"/></g>'
+            + f'<path d="M{x + 60 * s:.0f},{y + 40 * s:.0f} a{110 * s:.0f},{110 * s:.0f} 0 0 1 {220 * s:.0f},0" fill="none" stroke="#94a3b8" stroke-width="26"/>'
+            + f'<rect x="{x + 60 * s:.0f}" y="{y + 30 * s:.0f}" width="{220 * s:.0f}" height="{210 * s:.0f}" rx="24" fill="#f59e0b" stroke="{INK}" stroke-width="7"/>'
+            + f'<circle cx="{x + 170 * s:.0f}" cy="{y + 110 * s:.0f}" r="{30 * s:.0f}" fill="#1e293b"/>'
+            + f'<polygon points="{x + 170 * s:.0f},{y + 120 * s:.0f} {x + 142 * s:.0f},{y + 200 * s:.0f} {x + 198 * s:.0f},{y + 200 * s:.0f}" fill="#1e293b"/>'
+        )
+        return _hero_group("bone_hand_lock", int(700 * s), inner), int(700 * s)
+    if hero_prop == "curse_tablet":
+        x, y = cx, cy
+        inner = (
+            f'<ellipse cx="{x}" cy="{y}" rx="{360 * s:.0f}" ry="{440 * s:.0f}" fill="#a78bfa" fill-opacity="0.25"/>'
+            f'<rect x="{x - 290 * s:.0f}" y="{y - 380 * s:.0f}" width="{580 * s:.0f}" height="{760 * s:.0f}" rx="34" fill="#475569" stroke="{INK}" stroke-width="7"/>'
+            f'<polyline points="{x - 60 * s:.0f},{y - 380 * s:.0f} {x - 20 * s:.0f},{y - 200 * s:.0f} {x - 70 * s:.0f},{y - 40 * s:.0f} {x + 10 * s:.0f},{y + 180 * s:.0f}" fill="none" stroke="{INK}" stroke-width="5" stroke-opacity="0.7"/>'
+            f'<circle cx="{x}" cy="{y - 260 * s:.0f}" r="{52 * s:.0f}" fill="none" stroke="#e9d5ff" stroke-width="7"/>'
+            f'<circle cx="{x}" cy="{y - 260 * s:.0f}" r="{20 * s:.0f}" fill="#ef4444"/>'
+            + "".join(
+                f'<polyline points="{x - 170 * s:.0f},{ry:.0f} {x - 60 * s:.0f},{ry - 34 * s:.0f} {x + 40 * s:.0f},{ry + 30 * s:.0f} {x + 170 * s:.0f},{ry - 20 * s:.0f}" fill="none" stroke="#e9d5ff" stroke-width="7" stroke-linecap="round"/>'
+                for ry in (y - 120 * s, y + 10 * s, y + 140 * s)
+            )
+            + f'<polygon points="{x - 120 * s:.0f},{y + 250 * s:.0f} {x},{y + 180 * s:.0f} {x + 120 * s:.0f},{y + 250 * s:.0f} {x},{y + 320 * s:.0f}" fill="#ef4444" fill-opacity="0.85" stroke="{INK}" stroke-width="5"/>'
+        )
+        return _hero_group("curse_tablet", int(580 * s), inner), int(580 * s)
+    if hero_prop == "sand_dust":
+        x, y = cx, cy
+        dots = "".join(
+            f'<circle cx="{x + rng.randint(-420, 420) * s:.0f}" cy="{y + rng.randint(-420, 240) * s:.0f}" r="{rng.randint(6, 26) * s:.0f}" fill="#fde68a" fill-opacity="{rng.uniform(0.3, 0.75):.2f}"/>'
+            for _ in range(26)
+        )
+        inner = (
+            f'<path d="M{x - 470 * s:.0f},{y + 260 * s:.0f} Q{x - 200 * s:.0f},{y + 140 * s:.0f} {x + 120 * s:.0f},{y + 240 * s:.0f} T{x + 470 * s:.0f},{y + 200 * s:.0f} L{x + 470 * s:.0f},{y + 360 * s:.0f} L{x - 470 * s:.0f},{y + 360 * s:.0f} Z" fill="#e7c27a" stroke="{INK}" stroke-width="5"/>'
+            + dots
+            + f'<rect x="{x - 210 * s:.0f}" y="{y - 200 * s:.0f}" width="{420 * s:.0f}" height="{260 * s:.0f}" rx="16" fill="none" stroke="#fbbf24" stroke-width="6" stroke-dasharray="22 16" stroke-opacity="0.85"/>'
+            + "".join(
+                f'<circle cx="{x + dx * s:.0f}" cy="{y + 110 * s:.0f}" r="{24 * s:.0f}" fill="#fbbf24" fill-opacity="{op:.2f}" stroke="{INK}" stroke-width="3"/>'
+                for dx, op in ((-140, 0.9), (-40, 0.6), (60, 0.4), (150, 0.25))
+            )
+        )
+        return _hero_group("sand_dust", int(760 * s), inner), int(760 * s)
+    # Fallback: generic wide hero (cliff + sun) for unknown hero_prop values.
+    x, y = cx, cy
+    inner = (
+        f'<circle cx="{x + 220 * s:.0f}" cy="{y - 260 * s:.0f}" r="{110 * s:.0f}" fill="#fde047" stroke="{INK}" stroke-width="5"/>'
+        f'<polygon points="{x - 340 * s:.0f},{y + 240 * s:.0f} {x - 200 * s:.0f},{y - 220 * s:.0f} {x + 60 * s:.0f},{y - 320 * s:.0f} {x + 340 * s:.0f},{y + 240 * s:.0f}" fill="#475569" stroke="{INK}" stroke-width="6"/>'
+        f'<path d="M{x - 340 * s:.0f},{y + 240 * s:.0f} L{x + 340 * s:.0f},{y + 240 * s:.0f}" stroke="#e0f2fe" stroke-width="8"/>'
+    )
+    return _hero_group("scene_wide", int(680 * s), inner), int(680 * s)
+
+
+def _build_shot_intent_svg(scene: dict, theme: str, mood: str, rng: random.Random) -> str:
+    """Compose a 3-layer scene around the shot intent's hero prop.
+
+    Branches: closeup_face / macro_prop / top_down / low_angle / wide_hero
+    (+ OTS foreground shoulder). Reuses the existing sky painter, the
+    texture_kit filter defs + haze overlay, and the standard _svg_wrap
+    vignette — no new dependency.
+    """
+    intent = scene.get("shot_intent") or {}
+    framing = str(intent.get("framing") or "medium")
+    hero_prop = str(intent.get("hero_prop") or "")
+    intent_mood = str(intent.get("mood") or "neutral")
+    fx = intent.get("fx") or []
+    shot_type = str(scene.get("shot_type") or "medium").lower()
+
+    sky_mood = {"storm": "storm_overcast", "fog": "storm_overcast", "dark": "starry_night",
+                "golden": "golden_sunset", "backlit": "starry_night"}.get(intent_mood)
+    if not sky_mood:
+        sky_mood = mood
+    top_s, mid_s, bot_s, is_dark = _sky_palette(sky_mood)
+    sky_defs = f'<linearGradient id="skyG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="{top_s}"/><stop offset="56%" stop-color="{mid_s}"/><stop offset="100%" stop-color="{bot_s}"/></linearGradient>'
+
+    if framing == "top_down":
+        floor_y = 1920
+    elif framing == "low_angle":
+        floor_y = 1650
+    elif framing in ("closeup", "macro"):
+        floor_y = 1460
+    else:
+        floor_y = 1425
+
+    parts: list[str] = []
+    if framing == "top_down":
+        parts.append('<rect x="0" y="0" width="1080" height="1920" fill="#0e7490"/>')
+        for rr, op in ((560, 0.35), (430, 0.45), (300, 0.55)):
+            parts.append(f'<ellipse cx="540" cy="960" rx="{rr}" ry="{int(rr * 0.72)}" fill="none" stroke="#e0f2fe" stroke-width="7" stroke-opacity="{op}"/>')
+        for wx in (120, 360, 720, 960):
+            parts.append(f'<path d="M{wx},420 q60,-34 120,0 t120,0" fill="none" stroke="#e0f2fe" stroke-width="6" stroke-opacity="0.6"/>')
+            parts.append(f'<path d="M{wx},1520 q60,-34 120,0 t120,0" fill="none" stroke="#e0f2fe" stroke-width="6" stroke-opacity="0.6"/>')
+    else:
+        parts.append(_svg_sky_v2(sky_mood, rng, floor_y))
+        # Midground horizon: sea band + distant silhouette for sea subjects.
+        if intent.get("subject") in ("ship", "island", "chest", "dust", "general"):
+            parts.append(f'<path d="M0,{floor_y - 170} Q270,{floor_y - 230} 540,{floor_y - 160} T1080,{floor_y - 180} L1080,{floor_y} L0,{floor_y} Z" fill="#155e75" stroke="{INK}" stroke-width="4"/>')
+            parts.append(f'<path d="M0,{floor_y - 120} Q360,{floor_y - 170} 720,{floor_y - 110} T1080,{floor_y - 130}" fill="none" stroke="#e0f2fe" stroke-width="6" stroke-opacity="0.55"/>')
+            if intent.get("subject") == "island":
+                parts.append(f'<polygon points="120,{floor_y - 170} 220,{floor_y - 330} 330,{floor_y - 190} 430,{floor_y - 170}" fill="#334155" stroke="{INK}" stroke-width="4"/>')
+                parts.append(f'<polygon points="700,{floor_y - 170} 810,{floor_y - 300} 930,{floor_y - 170}" fill="#1e293b" stroke="{INK}" stroke-width="4"/>')
+        ground_col = "#e7c27a" if theme == "nature_park" else ("#1e293b" if is_dark else "#94a3b8")
+        parts.append(f'<rect x="0" y="{floor_y}" width="1080" height="{1920 - floor_y}" fill="{ground_col}" stroke="{INK}" stroke-width="6"/>')
+        parts.append(f'<line x1="0" y1="{floor_y}" x2="1080" y2="{floor_y}" stroke="{INK}" stroke-width="6"/>')
+
+    if "fog" in fx or intent_mood in ("fog", "storm"):
+        for fy in (620, 920, 1240):
+            parts.append(f'<rect x="0" y="{fy}" width="1080" height="110" fill="#e2e8f0" fill-opacity="0.14"/>')
+    if "flash" in fx:
+        lx = rng.randint(280, 800)
+        parts.append(f'<polyline points="{lx},120 {lx - 30},420 {lx + 14},420 {lx - 20},760" fill="none" stroke="#fde047" stroke-width="6" stroke-opacity="0.9"/>')
+        parts.append(f'<circle cx="{lx}" cy="200" r="150" fill="#fef9c3" fill-opacity="0.18"/>')
+    if framing in ("closeup", "macro"):
+        parts.append('<rect x="0" y="0" width="1080" height="1920" fill="#05070e" fill-opacity="0.34"/>')
+
+    # Hero placement: thirds offset, OTS shoulder foreground, silhouette rim.
+    hero_cx = 810.0 if shot_type == "rule_thirds_right" else (270.0 if shot_type == "rule_thirds_left" else 540.0)
+    if framing == "closeup":
+        hero_cx, hero_cy, hero_s = 540.0, 880.0, 1.0
+    elif framing == "macro":
+        hero_cx, hero_cy, hero_s = hero_cx, 960.0, 1.0
+    elif framing == "top_down":
+        hero_cx, hero_cy, hero_s = 540.0, 960.0, 1.0
+    elif framing == "low_angle":
+        hero_cx, hero_cy, hero_s = 540.0, 1080.0, 1.05
+    else:
+        hero_cx, hero_cy, hero_s = hero_cx, floor_y - 300.0, 1.0
+    frag, _hero_w = _hero_fragment(hero_prop, hero_cx, hero_cy, hero_s, rng)
+    parts.append(frag)
+
+    if framing == "ots":
+        parts.append(
+            '<circle cx="150" cy="1500" r="430" fill="#0b1220" stroke="#141724" stroke-width="7"/>'
+            '<path d="M-80,1920 Q60,1620 420,1700 L540,1920 Z" fill="#0b1220" stroke="#141724" stroke-width="6"/>'
+        )
+    if framing == "silhouette":
+        parts.append('<rect x="0" y="0" width="1080" height="1920" fill="#03040a" fill-opacity="0.42"/>')
+        parts.append(f'<circle cx="{hero_cx}" cy="{hero_cy}" r="430" fill="#e2e8f0" fill-opacity="0.16"/>')
+
+    tk_defs_inner = _texture_kit_defs_inner(scene)
+    defs_inner = sky_defs + tk_defs_inner
+    svg_text = _svg_wrap(defs_inner, "\n".join(parts))
+    if tk_defs_inner:
+        try:
+            from modules.texture_kit import svg_filtered_rect
+            haze = svg_filtered_rect(0, 0, 1080, 1920, "#dbe7f0", filter_id="tk-haze", opacity=0.30)
+            svg_text = svg_text.replace("</svg>", haze + "\n</svg>", 1)
+        except Exception:
+            pass
+    return svg_text
+
+
 def build_scene_svg(scene: Optional[dict], theme: str) -> str:
     """
     Build a high-detail Human-Scale 1080x1920 SVG background across 24 worlds,
@@ -753,6 +1054,13 @@ def _build_scene_svg_core(scene: Optional[dict], theme: str) -> str:
     if scene and isinstance(scene.get("scene_graph"), dict) and scene["scene_graph"].get("mode") == "custom_scene_graph":
         from modules.scene_architect import compile_scene_graph_to_svg
         return compile_scene_graph_to_svg(scene["scene_graph"], mood=mood)
+    # Phase 6: explicit AI recipe / scene graph above keep precedence. A
+    # structured shot intent outranks only the auto-inferred recipe and the
+    # generic theme presets below, so legacy scenes (no shot_intent) and
+    # explicit AI designs render exactly as before.
+    if scene and isinstance(scene.get("shot_intent"), dict) and scene["shot_intent"].get("hero_prop"):
+        _, seed = _resolve_layout_and_seed(scene)
+        return _build_shot_intent_svg(scene, theme, mood, random.Random(seed))
     if scene:
         from modules.world_composer import compile_world_recipe_to_svg, infer_offline_world_recipe
         auto_rc = infer_offline_world_recipe(scene, str(scene.get("_topic") or ""))
@@ -1794,6 +2102,10 @@ def rasterize_scene_vector_base(
         hints_sig,
         str(seed),
         f"{W}x{H}",
+        # Phase 6: the raster cache must vary with the shot intent, or two
+        # scenes differing only by framing/hero would share one preview.
+        json.dumps(scene.get("shot_intent") or {}, sort_keys=True, default=str),
+        json.dumps(scene.get("animated_assets") or [], sort_keys=True, default=str),
     ]
     key = hashlib.sha1("|".join(sig_parts).encode("utf-8")).hexdigest()
 
@@ -1813,6 +2125,76 @@ def rasterize_scene_vector_base(
             _SVG_RASTER_CACHE.popitem(last=False)
 
     return img.copy()
+
+
+def qa_scene_background(scene: dict, svg_text: Optional[str] = None) -> list[str]:
+    """Non-blocking QA for one scene's background.
+
+    Checks: the shot-intent hero prop actually rendered (data-hero marker
+    spanning >= 45% of the frame width) and the animated-asset count stays
+    within the framing cap. Scenes with an explicit AI world_recipe /
+    scene_graph skip the SVG hero check — their design is not intent-drawn
+    and cannot be verified from the marker. Returns review reasons (may be
+    empty); never raises for malformed scenes.
+    """
+    reasons: list[str] = []
+    try:
+        intent = scene.get("shot_intent") if isinstance(scene.get("shot_intent"), dict) else {}
+        hero_prop = str(intent.get("hero_prop") or "")
+        theme = str(scene.get("world_theme") or "city_street")
+        has_explicit = False
+        recipe = scene.get("world_recipe")
+        if isinstance(recipe, dict) and (recipe.get("shell") or recipe.get("arch_modules")):
+            has_explicit = True
+        graph = scene.get("scene_graph")
+        if isinstance(graph, dict) and graph.get("mode") == "custom_scene_graph":
+            has_explicit = True
+        if hero_prop and not has_explicit:
+            if svg_text is None:
+                svg_text = build_scene_svg(scene, theme)
+            m = re.search(r'data-hero="([^"]+)" data-hero-w="(\d+)"', svg_text or "")
+            if not m:
+                reasons.append(f"missing_hero:{hero_prop}")
+            elif m.group(1) != hero_prop and hero_prop not in ("island_wide", "skull_island"):
+                reasons.append(f"wrong_hero:{m.group(1)}")
+            elif int(m.group(2)) < 486:
+                reasons.append(f"hero_too_small:{hero_prop}")
+        framing = str(intent.get("framing") or "")
+        cap = 1 if framing in ("closeup", "macro") else 3
+        assets = scene.get("animated_assets") or []
+        if isinstance(assets, list) and len(assets) > cap and intent:
+            reasons.append(f"asset_over_cap:{len(assets)}>{cap}")
+    except Exception:
+        return reasons
+    return reasons
+
+
+def apply_background_qa(scenes: list[dict]) -> list[dict]:
+    """Episode-level QA gate: per-scene checks + repeated-theme detection.
+
+    Sets ``needs_review`` + ``review_reasons[]`` on flagged scenes and
+    returns the scenes unchanged otherwise. Never blocks generation.
+    """
+    themes = [str(s.get("world_theme") or "") for s in scenes]
+    subjects: dict[str, set[str]] = {}
+    for s in scenes:
+        intent = s.get("shot_intent") if isinstance(s.get("shot_intent"), dict) else {}
+        subjects.setdefault(str(s.get("world_theme") or ""), set()).add(str(intent.get("subject") or "general"))
+    for sc in scenes:
+        reasons = qa_scene_background(sc)
+        th = str(sc.get("world_theme") or "")
+        if themes and themes.count(th) >= max(5, int(len(themes) * 0.7)) and len(subjects.get(th, set())) >= 4:
+            reasons.append(f"repeated_theme:{th}")
+        if reasons:
+            existing = sc.get("review_reasons")
+            if not isinstance(existing, list):
+                existing = []
+                sc["review_reasons"] = existing
+            for r in reasons:
+                if r not in existing:
+                    existing.append(r)
+            sc["needs_review"] = True
+    return scenes
 
 
 def generate_scene_vector_bgs_batch(
@@ -1854,13 +2236,21 @@ def generate_scene_vector_bgs_batch(
         if not sc.get("lighting_mood"):
             sc["lighting_mood"] = "auto"
 
-        from modules.vector_assets import infer_animated_assets
-        sc["animated_assets"] = infer_animated_assets(sc)
+        from modules.vector_assets import infer_animated_assets, merge_render_assets
+        explicit = list(sc.get("animated_assets")) if isinstance(sc.get("animated_assets"), list) else []
+        inferred = infer_animated_assets(sc)
+        recipe = sc.get("world_recipe")
+        focal = list(recipe.get("focal_props") or []) if isinstance(recipe, dict) else []
+        sc["animated_assets"] = merge_render_assets(sc, explicit=explicit, inferred=inferred, focal_props=focal)
         sc["bg_mode"] = "vector_2d"
         sc["bg_file"] = None
         sc["vector_svg_file"] = None
         sc["bg_provider"] = "svg-modular-v3"
         sc["image_seed"] = int(sc.get("image_seed") or 1) + 1
+
+    # Phase 6 QA gate (non-blocking): flag scenes whose hero did not render
+    # or whose theme repeats across distinct subjects in this episode.
+    apply_background_qa([sc for _, sc in targets])
 
     _check_cancel(cancel_event)
     if progress_cb:
