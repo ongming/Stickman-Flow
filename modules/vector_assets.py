@@ -1918,6 +1918,14 @@ def assign_episode_assets(scenes: list[dict]) -> list[dict]:
     Cross-Shot Anti-Repeat Asset Director:
     Ensures consecutive shots don't show the exact same ambient fallback props in the same spot,
     while preserving explicit narration-matched assets and strict theme whitelists.
+
+    Union semantics: a scene that already carries an explicit animated_assets
+    list (the Phase 1 merge of LLM-suggested + deterministic context assets,
+    with non-catalog keywords rerouted to world_recipe.focal_props and logged
+    in _dropped_assets) KEEPS those items. Inferred items only fill the
+    remaining slots up to the cap of 3, deduplicated by asset id. Previously
+    this function unconditionally overwrote the list, silently discarding the
+    Phase 1 merge at the end of generate_storyboard.
     """
     prev_ambient: set[str] = set()
     for sc in scenes:
@@ -1931,6 +1939,24 @@ def assign_episode_assets(scenes: list[dict]) -> list[dict]:
             filtered.append(it)
         if not filtered and items:
             filtered = items[:1]
-        sc["animated_assets"] = filtered[:3]
+        # Preserve the explicit (Phase 1 merged) list, then fill up with
+        # inferred items that are neither duplicates nor prev-shot repeats.
+        kept: list[dict] = []
+        seen_ids: set[str] = set()
+        existing = sc.get("animated_assets")
+        if isinstance(existing, list):
+            for it in existing:
+                if isinstance(it, dict) and it.get("asset") and it.get("asset") not in seen_ids:
+                    seen_ids.add(it["asset"])
+                    kept.append(it)
+        merged = list(kept)
+        for it in filtered:
+            if len(merged) >= 3:
+                break
+            if it.get("asset") in seen_ids:
+                continue
+            merged.append(it)
+            seen_ids.add(it.get("asset"))
+        sc["animated_assets"] = merged[:3]
         prev_ambient = {it.get("asset") for it in sc["animated_assets"] if it.get("asset")}
     return scenes

@@ -48,8 +48,10 @@ HF_FLUX_SPACES = [
 
 BG_STYLE_SUFFIX = (
     "2D cel-shaded cartoon background illustration in Gravity Falls and Kurzgesagt art style, "
-    "rich atmospheric lighting, painterly depth, clean flat floor plane at bottom 22% of frame, "
-    "bold ink lines, strictly empty scene with NO characters, NO people, NO stickman, NO text, vertical 9:16"
+    "rich atmospheric lighting, painterly depth, THREE DEPTH LAYERS: detailed foreground silhouettes at bottom, "
+    "midground with 4-6 concrete objects, distant horizon with atmospheric haze, "
+    "clean flat floor plane at bottom 22% of frame, bold ink lines, consistent limited color palette, "
+    "strictly empty scene with NO characters, NO people, NO stickman, NO text, NO watermark, NO photorealism, vertical 9:16"
 )
 
 
@@ -107,11 +109,16 @@ def _call_gemini_image_gen(prompt: str, width: int = 576, height: int = 1024) ->
 
 
 def generate_bg_prompt(bg_description: str) -> str:
-    """Build a strictly character-free 2D flat cartoon background prompt."""
+    """Build a strictly character-free 2D flat cartoon background prompt.
+
+    The style suffix is ALWAYS appended: previously, descriptions that already
+    contained the no-characters phrase returned verbatim and lost the whole
+    style block (Gravity Falls/Kurzgesagt style, floor plane, ink lines).
+    """
     desc = (bg_description or "").strip().rstrip(".,;:")
     if not desc:
         return BG_STYLE_SUFFIX
-    if "no characters, no people, no stickman" in desc.lower():
+    if BG_STYLE_SUFFIX in desc:
         return desc
     return f"{desc}, {BG_STYLE_SUFFIX}"
 

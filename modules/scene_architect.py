@@ -349,8 +349,12 @@ def think_and_architect_episode(
         raw, _ = _call_llm(sys_p, usr_p, api_key=api_key, temperature=0.35, max_tokens=6144)
         designs = _extract_json(raw).get("designs") or []
         by_id = {str(d.get("id")): d for d in designs if isinstance(d, dict) and d.get("id")}
-        for idx, sc in enumerate(targets):
-            d = by_id.get(str(sc.get("id"))) or (designs[idx] if idx < len(designs) and isinstance(designs[idx], dict) else None)
+        # Match designs to scenes by id ONLY. The old positional fallback
+        # (designs[idx]) silently applied one scene's architecture to a
+        # different scene whenever the AI returned designs out of order or
+        # skipped a shot.
+        for sc in targets:
+            d = by_id.get(str(sc.get("id")))
             if not d:
                 continue
             # Do not overwrite higher-detail deterministic blueprints unless AI explicitly gave architecture_svg
@@ -382,7 +386,11 @@ def think_and_architect_episode(
                                 mot = "float_bob"
                             sc.setdefault("animated_assets", []).insert(0, _make_item(mid, motion=mot, layer="front"))
             sc["image_seed"] = int(sc.get("image_seed") or 1) + 1
-    except Exception:
-        pass
+    except Exception as exc:
+        # Never swallow architect failures silently: record them on the
+        # scenes so the UI/user can see the episode kept its offline staging
+        # because the AI architect call failed.
+        for sc in targets:
+            sc["_architect_error"] = f"{type(exc).__name__}: {exc}"[:300]
 
     return scenes

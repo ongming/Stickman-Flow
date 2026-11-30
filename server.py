@@ -16,7 +16,9 @@ import shutil
 import subprocess
 import threading
 import time
+import uuid
 import webbrowser
+from typing import Optional
 
 from dotenv import load_dotenv, set_key
 from starlette.applications import Starlette
@@ -113,13 +115,28 @@ def _now_iso() -> str:
 def _slugify(text: str) -> str:
     s = re.sub(r"[^a-zA-Z0-9]+", "-", text.lower()).strip("-")
     s = s[:36] or "stickman-short"
-    suffix = f"{int(time.time()) % 10000:04d}"
+    suffix = f"{int(time.time()) % 1000000:06d}"
     return f"{s}-{suffix}"
 
 
 def _project_path(pid: str) -> Path:
     safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", pid)
     return PROJECTS_DIR / safe_id
+
+
+def _unique_project_slug(text: str) -> str:
+    """Slug for a NEW project directory: 6-digit time suffix, bumped while the
+    directory already exists, so two projects created in the same second (or
+    with the same title) never share — and overwrite — one folder."""
+    base = _slugify(text)
+    slug = base
+    n = 2
+    while _project_path(slug).exists() and n < 1000:
+        slug = f"{base}-{n}"
+        n += 1
+    if _project_path(slug).exists():
+        slug = f"{base}-{uuid.uuid4().hex[:8]}"
+    return slug
 
 
 def _default_subtitle_style() -> dict:
@@ -418,7 +435,7 @@ async def api_create_project(request):
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=500)
 
-    pid = _slugify(topic)
+    pid = _unique_project_slug(topic)
     pdir = _project_path(pid)
     (pdir / "scenes").mkdir(parents=True, exist_ok=True)
 
@@ -496,16 +513,15 @@ async def api_create_blank_project(request):
     active_nodes = body["active_nodes"] if isinstance(body.get("active_nodes"), list) else ["node_script"]
     edges = body["edges"] if isinstance(body.get("edges"), list) else []
 
-    pid = _slugify(title)
+    pid = _unique_project_slug(title)
     pdir = _project_path(pid)
     (pdir / "scenes").mkdir(parents=True, exist_ok=True)
 
-    stamp = int(time.time() * 1000) % 100000
     bg_desc = "minimalist dark studio room with warm overhead spotlight"
     bg_prompt = generate_bg_prompt(bg_desc)
     starter_scene = _normalize_scene_v2(
         {
-            "id": f"scene_1_{stamp}",
+            "id": f"scene_1_{uuid.uuid4().hex[:8]}",
             "scene_number": 1,
             "title": "Scene 1",
             "narration": "What if everything started from a blank canvas?",
@@ -752,6 +768,7 @@ def _render_scene_vector_jpeg(scene: dict, project_dir: Optional[Path] = None) -
 
     sig_src = "|".join([
         "v3pro",
+        str(project_dir.name) if project_dir else "",
         str(scene.get("world_theme") or ""),
         str(scene.get("world_physics") or ""),
         str(scene.get("layout_variant") or "auto"),

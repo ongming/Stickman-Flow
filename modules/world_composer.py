@@ -497,6 +497,48 @@ def infer_offline_world_recipe(scene: dict, topic: str = "") -> Optional[dict]:
             "focal_props": [],
         }
 
+    # 1d. Island shore / beach / sea cliff (BEFORE castle/cave rules: a shore scene
+    # mentioning "cave" in passing must not become a cave interior, and a beach
+    # treasure scene must keep its sand + sea). Deck scenes already matched 1b
+    # above; underwater scenes are excluded so diving stays underwater.
+    if has_kw(txt, ("beach", "shore", "shoreline", "island", "seaside", "sea cliff", "rocky cliff", "ocean cliff", "cove", "bờ biển", "bãi biển", "bãi cát", "hòn đảo", "vách đá", "vịnh biển")) and not has_kw(scene_txt, ("underwater", "submerged", "dưới nước", "đáy biển", "on deck", "boong tàu")):
+        if has_kw(txt, ("sunset", "dusk", "golden hour", "hoàng hôn")):
+            shore_sky = "golden_sunset"
+        elif has_kw(txt, ("night", "midnight", "moonlit", "ban đêm", "nửa đêm")):
+            shore_sky = "starry_night"
+        else:
+            shore_sky = "day_sunny"
+        shore_props = [
+            {"query": "palm_tree", "slot": "left_floor", "scale": 1.25},
+            {"query": "rock", "slot": "right_floor", "scale": 1.1},
+        ]
+        if has_kw(txt, ("treasure", "gold", "kho báu", "rương")):
+            shore_props.append({"query": "treasure_chest", "slot": "center_back", "scale": 1.2})
+        return {
+            "shell": "outdoor_open",
+            "wall_mat": "none",
+            "floor_mat": "sand_dune",
+            "horizon": "ocean_waves",
+            "sky": shore_sky,
+            "arch_modules": [],
+            "focal_props": shore_props,
+        }
+
+    # 1e. Treasure room / vault (BEFORE castle/cave: gold is the subject, not the stone).
+    if has_kw(txt, ("treasure room", "treasure vault", "treasure chest", "gold coins", "pile of gold", "phòng kho báu", "kho báu", "rương kho báu", "đống vàng")):
+        return {
+            "shell": "interior_room",
+            "wall_mat": "stone_brick",
+            "floor_mat": "stone_brick",
+            "horizon": "none",
+            "sky": "starry_night",
+            "arch_modules": ["columns_pillars", "torches_sconces"],
+            "focal_props": [
+                {"query": "treasure_chest", "slot": "right_floor", "scale": 1.25},
+                {"query": "gold_coins", "slot": "left_floor", "scale": 1.1},
+            ],
+        }
+
     # 2. Medieval castle / dungeon / throne / tavern
     if has_kw(txt, ("castle", "dungeon", "medieval", "throne", "knight", "tavern", "dragon", "lâu đài", "hầm ngục", "hiệp sĩ")):
         return {

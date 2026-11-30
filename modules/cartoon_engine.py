@@ -73,9 +73,15 @@ INDOOR_THEMES = frozenset({
 })
 
 
-def get_scene_actor_scale(theme: str, base_scale: float = 1.05) -> float:
-    """Calibrate stickman height to human-scale (0.85x indoors, 0.68x outdoors) while allowing giant/tiny overrides."""
+def get_scene_actor_scale(theme: str, base_scale: float = 1.05, shot_type: Optional[str] = None) -> float:
+    """Calibrate stickman height to human-scale (0.85x indoors, 0.68x outdoors) while allowing giant/tiny overrides.
+
+    Wide / top-down shots never shrink the actor below 0.85x: at 0.68x the
+    actor reads as a distant blob against the full environment.
+    """
     factor = 0.85 if theme in INDOOR_THEMES else 0.68
+    if str(shot_type or "").lower() in ("wide", "bird_eye_down"):
+        factor = max(factor, 0.85)
     return max(0.25, min(3.20, float(base_scale) * factor))
 
 WORLD_PHYSICS = {
@@ -1977,7 +1983,7 @@ def render_unified_2d_frame(
     end_y = float(scene.get("stickman_end_y") if scene.get("stickman_end_y") is not None else start_y)
     char_scale = float((character_cfg or {}).get("scale", 1.05))
     raw_scale = float(scene.get("stickman_scale", char_scale))
-    s_scale = get_scene_actor_scale(theme, raw_scale)
+    s_scale = get_scene_actor_scale(theme, raw_scale, shot_type=shot_type)
 
     prog = min(1.0, max(0.0, t / max(dur, 0.25)))
     path_prog = _ease_out_cubic(prog)
@@ -2090,12 +2096,20 @@ def render_unified_2d_frame(
             eff_char["story_fx"] = scene["story_fx"]
         eff_char["lighting_mood"] = scene.get("lighting_mood") or "auto"
         eff_char["world_theme"] = theme
+        # Silhouette guard: a "silhouette" facing only renders when the AI
+        # explicitly asked for a silhouette shot (shot_type silhouette_backlit)
+        # or xray mode. On wide / top-down shots a stray facing="silhouette"
+        # would render as a tiny black blob, so degrade to the default facing.
+        if shot_type in ("wide", "bird_eye_down") and facing == "silhouette" and actor_mode != "xray_silhouette":
+            facing = str((character_cfg or {}).get("facing") or "front").lower()
+            if facing not in ("front", "side_right", "side_left", "back_ots"):
+                facing = "front"
         eff_char["facing"] = "silhouette" if actor_mode == "xray_silhouette" else facing
         try:
-            stage = draw_stickman_fn(stage, anim, eff_t, sx, sy, s_scale, character=eff_char, hand_prop=hand_prop, scene_text=sc_txt)
+            stage = draw_stickman_fn(stage, anim, eff_t, sx, sy, s_scale, character=eff_char, hand_prop=hand_prop, scene_text=sc_txt, dur=dur)
         except TypeError:
             try:
-                stage = draw_stickman_fn(stage, anim, eff_t, sx, sy, s_scale, character=eff_char)
+                stage = draw_stickman_fn(stage, anim, eff_t, sx, sy, s_scale, character=eff_char, hand_prop=hand_prop, scene_text=sc_txt)
             except TypeError:
                 stage = draw_stickman_fn(stage, anim, eff_t, sx, sy, s_scale)
 

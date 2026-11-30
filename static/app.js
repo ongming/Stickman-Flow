@@ -1968,13 +1968,17 @@ let html = "";
   if (activeSet.has("node_bg")) {
   const bgThumbsHtml = scenes
     .map((sc, i) => {
-      const thumbSrc = getSceneBgUrl(sc) || `/api/backgrounds/preview/${encodeURIComponent(sc.world_theme || "city_street")}`;
+      const sceneBgUrl = getSceneBgUrl(sc);
+      // Fallback is the generic theme thumbnail from /api/backgrounds/preview,
+      // NOT this scene's actual background — label it honestly.
+      const isThemeThumb = !sceneBgUrl;
+      const thumbSrc = sceneBgUrl || `/api/backgrounds/preview/${encodeURIComponent(sc.world_theme || "city_street")}`;
       const animCount = Array.isArray(sc.animated_assets) ? sc.animated_assets.length : 0;
       const badge = sc.bg_mode === "ai_flat_2d" ? "AI" : sc.bg_mode === "uploaded_video" ? "VID" : sc.bg_mode === "uploaded_image" ? "IMG" : `VEC${animCount ? " · " + animCount + "A" : ""}`;
       return `
-        <div class="bg-thumb-card" title="${esc(sc.bg_description || sc.world_theme)}">
+        <div class="bg-thumb-card" title="${esc((isThemeThumb ? "Theme thumbnail — " : "") + (sc.bg_description || sc.world_theme))}">
           <div class="bg-thumb-frame">
-            <img src="${thumbSrc}" alt="BG S0${i + 1}" loading="lazy" />
+            <img src="${thumbSrc}" alt="${isThemeThumb ? "Theme thumbnail" : "BG"} S0${i + 1}" loading="lazy" />
           </div>
           <div class="bg-thumb-foot">
             <span>S0${i + 1}</span>
@@ -3622,7 +3626,10 @@ function bindNodeEvents() {
     $("btnToggleActorPlay").addEventListener("click", () => {
       state.actorPlaying = !state.actorPlaying;
       $("btnToggleActorPlay").innerHTML = state.actorPlaying ? ICONS.pause : ICONS.play;
-      if (window.StickmanPreview) window.StickmanPreview.pokeAll();
+      // Resume replays the one-shot actor animation from t=0 (the preview
+      // loops one-shots via t % cycle, so Play doubles as Replay).
+      if (state.actorPlaying && window.StickmanPreview?.replayActor) window.StickmanPreview.replayActor();
+      else if (window.StickmanPreview) window.StickmanPreview.pokeAll();
     });
     document.querySelectorAll(".actor-facing-btn").forEach((btn) => {
       btn.addEventListener("click", () => {

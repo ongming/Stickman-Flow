@@ -67,6 +67,62 @@ ANIM_PRESETS = {
     "none": "Ẩn nhân vật",
 }
 
+# Active-window length (seconds) of the one-shot anims whose pose code has a
+# decay tail: measured from the `t <` / `age = t - T` thresholds inside
+# compute_pose (the JS mirror in static/stickman_preview.js uses the same
+# thresholds: 0.96 / 1.28 / 0.28). All other presets are continuous functions
+# of t (sin/cos based) and need no entry — they never "die" mid-shot.
+ANIM_DURATIONS = {
+    "shock_jump": 0.96,
+    "trip_fall": 1.28,
+    "hero_landing": 0.28,
+}
+
+# One-shot REACTION anims that settle back into idle_breathe after their
+# active window instead of freezing on the decay tail. Terminal-state anims
+# (trip_fall, hero_landing) are intentionally NOT here: the character stays
+# down / stays landed — standing back up would contradict the story beat.
+ANIM_BLEND_TO_IDLE = frozenset({"shock_jump"})
+
+# Blend window (seconds) from the frozen end pose into idle_breathe.
+ANIM_BLEND_SECONDS = 0.3
+
+_NUMERIC_POSE_KEYS = (
+    "dx", "dy", "rot", "sx_mod", "sy_mod", "head_tilt", "string_swing",
+    "l_sh", "l_el", "r_sh", "r_el", "l_hip", "l_kn", "r_hip", "r_kn",
+)
+
+
+def resolve_anim_pose(anim: str, t: float, dur: Optional[float] = None) -> dict:
+    """Pose for rendering at time ``t`` within a shot of length ``dur``.
+
+    ``compute_pose`` itself stays a pure pose-at-time function (the JS mirror
+    cross-test targets it directly). This wrapper only adds the end-of-shot
+    behavior: for a one-shot reaction anim, once ``t`` passes its active
+    window the main pose freezes at the end pose and blends into
+    ``idle_breathe`` over :data:`ANIM_BLEND_SECONDS`, so the actor keeps
+    breathing instead of freezing on the decay tail for the rest of the shot.
+    With ``dur`` unknown (previews, thumbnails) the raw pose is returned.
+    """
+    if dur is None or anim not in ANIM_BLEND_TO_IDLE:
+        return compute_pose(anim, t)
+    active = ANIM_DURATIONS.get(anim)
+    if active is None or t <= active:
+        return compute_pose(anim, t)
+    over = t - active
+    w = min(1.0, over / ANIM_BLEND_SECONDS)
+    main = compute_pose(anim, active)
+    idle = compute_pose("idle_breathe", over)
+    blended = dict(main)
+    for key in _NUMERIC_POSE_KEYS:
+        blended[key] = main[key] * (1.0 - w) + idle[key] * w
+    if w >= 0.5:
+        for key in ("eye_mode", "brow_mode", "mouth_mode", "fx"):
+            blended[key] = idle[key]
+    blended["t"] = t
+    return blended
+
+
 HAND_PROPS = {
     "auto": "Tự động theo hành động",
     "none": "Tay không",
@@ -1280,6 +1336,7 @@ def draw_stickman_on_image(
     character: Optional[dict] = None,
     hand_prop: Optional[str] = None,
     scene_text: str = "",
+    dur: Optional[float] = None,
 ) -> Image.Image:
     """
     Composite the cel-shaded Stickman actor onto bg_img and return an RGBA Image.
@@ -1321,7 +1378,7 @@ def draw_stickman_on_image(
 
     W, H = bg_rgba.size
     s = (W / 1080.0) * eff_scale
-    pose = compute_pose(anim, t)
+    pose = resolve_anim_pose(anim, t, dur)
     pose_flip = -1.0 if (side_dir < 0 and not is_back) else 1.0
     is_full_rot = anim in ("freefall", "fall_tumble", "backflip_spin", "lie_flat_floor", "faint_flat", "crawl_ground", "fly_sky") or (anim == "trip_fall" and t >= 0.75)
 

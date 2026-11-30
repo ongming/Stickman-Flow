@@ -508,6 +508,46 @@ SPECIAL_ELEMENT_RENDERERS = {
     "graffiti": lambda rng: '<path d="M70,1340 Q120,1280 175,1335 T270,1315" fill="none" stroke="#ec4899" stroke-width="8" stroke-linecap="round" stroke-opacity="0.7"/>',
     "smoke": lambda rng: '<ellipse cx="540" cy="340" rx="180" ry="65" fill="#64748b" fill-opacity="0.28"/><ellipse cx="620" cy="270" rx="130" ry="50" fill="#94a3b8" fill-opacity="0.24"/>',
     "fire": lambda rng: '<polygon points="360,1450 400,1310 440,1450" fill="#f97316" fill-opacity="0.85"/><polygon points="380,1450 400,1350 420,1450" fill="#fde047" fill-opacity="0.9"/>',
+    # ── Phase 2 additions: shore / treasure / ship / cave / street props ──
+    "palm_tree": lambda rng: '<path d="M150,1420 Q140,1200 155,1060" fill="none" stroke="#141724" stroke-width="14" stroke-linecap="round"/><path d="M155,1060 Q90,990 30,1010 Q90,1040 150,1080" fill="#22c55e" stroke="#141724" stroke-width="4"/><path d="M155,1060 Q230,990 290,1020 Q220,1045 160,1080" fill="#22c55e" stroke="#141724" stroke-width="4"/><path d="M155,1060 Q150,970 190,930 Q170,1010 160,1080" fill="#16a34a" stroke="#141724" stroke-width="4"/><circle cx="150" cy="1085" r="16" fill="#92400e" stroke="#141724" stroke-width="4"/><circle cx="172" cy="1092" r="13" fill="#92400e" stroke="#141724" stroke-width="4"/>',
+    "treasure_chest": lambda rng: '<rect x="680" y="1420" width="160" height="80" rx="8" fill="#92400e" stroke="#141724" stroke-width="5"/><path d="M680,1432 Q760,1360 840,1432 L840,1420 L680,1420 Z" fill="#b45309" stroke="#141724" stroke-width="5"/><rect x="748" y="1440" width="24" height="30" rx="4" fill="#fbbf24" stroke="#141724" stroke-width="4"/><circle cx="712" cy="1412" r="9" fill="#fbbf24" stroke="#141724" stroke-width="3"/><circle cx="790" cy="1408" r="8" fill="#fbbf24" stroke="#141724" stroke-width="3"/>',
+    "gold_coins": lambda rng: '<ellipse cx="620" cy="1560" rx="90" ry="20" fill="#f59e0b" stroke="#141724" stroke-width="4"/><ellipse cx="600" cy="1548" rx="55" ry="14" fill="#fbbf24" stroke="#141724" stroke-width="3"/><ellipse cx="650" cy="1542" rx="40" ry="12" fill="#fde047" stroke="#141724" stroke-width="3"/><circle cx="620" cy="1532" r="12" fill="#fde047" stroke="#141724" stroke-width="3"/>',
+    "anchor": lambda rng: '<circle cx="880" cy="1360" r="22" fill="none" stroke="#141724" stroke-width="8"/><line x1="880" y1="1382" x2="880" y2="1500" stroke="#141724" stroke-width="9" stroke-linecap="round"/><line x1="830" y1="1420" x2="930" y2="1420" stroke="#141724" stroke-width="8" stroke-linecap="round"/><path d="M820,1440 Q880,1530 940,1440" fill="none" stroke="#141724" stroke-width="9" stroke-linecap="round"/>',
+    "barrel": lambda rng: '<path d="M160,1440 L150,1580 Q200,1600 250,1580 L240,1440 Q200,1425 160,1440 Z" fill="#92400e" stroke="#141724" stroke-width="5"/><line x1="155" y1="1480" x2="245" y2="1480" stroke="#141724" stroke-width="4"/><line x1="152" y1="1540" x2="248" y2="1540" stroke="#141724" stroke-width="4"/>',
+    "stalagmite": lambda rng: '<polygon points="130,1460 165,1280 200,1460" fill="#94a3b8" stroke="#141724" stroke-width="4"/><polygon points="205,1460 230,1340 258,1460" fill="#64748b" stroke="#141724" stroke-width="4"/>',
+    "crystal_cluster": lambda rng: '<polygon points="820,1500 845,1380 870,1500" fill="#67e8f9" stroke="#141724" stroke-width="4"/><polygon points="860,1500 890,1410 918,1500" fill="#22d3ee" stroke="#141724" stroke-width="4"/><polygon points="800,1500 815,1440 832,1500" fill="#a5f3fc" stroke="#141724" stroke-width="4"/>',
+    "torch_wall": lambda rng: '<line x1="900" y1="520" x2="900" y2="580" stroke="#78350f" stroke-width="10" stroke-linecap="round"/><polygon points="878,520 900,450 922,520" fill="#f97316" stroke="#141724" stroke-width="3"/><polygon points="890,520 900,480 910,520" fill="#fde047"/>',
+    "ship_wheel": lambda rng: '<circle cx="880" cy="900" r="62" fill="none" stroke="#78350f" stroke-width="10"/><circle cx="880" cy="900" r="16" fill="#92400e" stroke="#141724" stroke-width="4"/><line x1="880" y1="820" x2="880" y2="980" stroke="#78350f" stroke-width="8"/><line x1="800" y1="900" x2="960" y2="900" stroke="#78350f" stroke-width="8"/><line x1="824" y1="844" x2="936" y2="956" stroke="#78350f" stroke-width="8"/><line x1="936" y1="844" x2="824" y2="956" stroke="#78350f" stroke-width="8"/>',
+    "lifebuoy": lambda rng: '<circle cx="150" cy="620" r="52" fill="#f8fafc" stroke="#141724" stroke-width="5"/><circle cx="150" cy="620" r="26" fill="none" stroke="#141724" stroke-width="5"/><path d="M112,584 L136,608 M188,584 L164,608 M112,656 L136,632 M188,656 L164,632" stroke="#ef4444" stroke-width="12"/>',
+    "seagull": lambda rng: '<path d="M250,300 Q275,282 300,300 Q325,282 350,300" fill="none" stroke="#141724" stroke-width="5" stroke-linecap="round"/><path d="M330,250 Q350,236 370,250 Q390,236 410,250" fill="none" stroke="#141724" stroke-width="4" stroke-linecap="round"/>',
+    "sand_dune": lambda rng: '<path d="M240,1700 Q420,1620 540,1680 Q680,1740 840,1680 L840,1920 L240,1920 Z" fill="#fde68a" stroke="#141724" stroke-width="4"/>',
+    "wooden_sign": lambda rng: '<line x1="140" y1="820" x2="140" y2="1000" stroke="#78350f" stroke-width="10"/><rect x="60" y="850" width="170" height="70" rx="8" fill="#b45309" stroke="#141724" stroke-width="5"/><line x1="80" y1="875" x2="210" y2="875" stroke="#fde68a" stroke-width="5" stroke-linecap="round"/><line x1="95" y1="895" x2="195" y2="895" stroke="#fde68a" stroke-width="5" stroke-linecap="round"/>',
+    "hanging_lantern": lambda rng: '<line x1="540" y1="120" x2="540" y2="180" stroke="#141724" stroke-width="5"/><rect x="505" y="180" width="70" height="90" rx="14" fill="#f59e0b" stroke="#141724" stroke-width="5" fill-opacity="0.9"/><line x1="505" y1="210" x2="575" y2="210" stroke="#b45309" stroke-width="4"/><line x1="505" y1="240" x2="575" y2="240" stroke="#b45309" stroke-width="4"/><circle cx="540" cy="290" r="8" fill="#fde047"/>',
+}
+
+# Anchor point (absolute 1080x1920 coords) of each special element, used to
+# reposition/rescale the dict form {"key", "x", "y", "scale"} (x/y normalized).
+SPECIAL_ELEMENT_ANCHORS = {
+    "cracked_ceiling": (525, 100),
+    "broken_window": (820, 415),
+    "puddle": (420, 1485),
+    "graffiti": (170, 1310),
+    "smoke": (580, 305),
+    "fire": (400, 1450),
+    "palm_tree": (150, 1420),
+    "treasure_chest": (760, 1500),
+    "gold_coins": (620, 1560),
+    "anchor": (880, 1480),
+    "barrel": (200, 1520),
+    "stalagmite": (195, 1460),
+    "crystal_cluster": (860, 1500),
+    "torch_wall": (900, 520),
+    "ship_wheel": (880, 900),
+    "lifebuoy": (150, 620),
+    "seagull": (300, 300),
+    "sand_dune": (540, 1700),
+    "wooden_sign": (140, 900),
+    "hanging_lantern": (540, 240),
 }
 
 ATMOSPHERE_OVERLAYS = {
@@ -531,6 +571,56 @@ COLOR_SCRIPT_PALETTES = {
 }
 
 
+def _uses_texture_kit_hints(hints: dict) -> bool:
+    """True when the scene uses the NEW Phase 2 hint forms (dict-placed special
+    elements or one of the 14 new element keys). Legacy string-only hints with
+    the original 6 keys return False so old projects keep the old render path.
+    """
+    elems = hints.get("special_elements") or []
+    if isinstance(elems, (str, dict)):
+        elems = [elems]
+    for elem in elems:
+        if isinstance(elem, dict):
+            return True
+        if isinstance(elem, str) and elem.strip().lower() in _NEW_SPECIAL_ELEMENT_KEYS:
+            return True
+    return False
+
+
+_NEW_SPECIAL_ELEMENT_KEYS = frozenset({
+    "palm_tree", "treasure_chest", "gold_coins", "anchor", "barrel",
+    "stalagmite", "crystal_cluster", "torch_wall", "ship_wheel", "lifebuoy",
+    "seagull", "sand_dune", "wooden_sign", "hanging_lantern",
+})
+
+
+def _texture_kit_defs_inner(scene: Optional[dict]) -> str:
+    """Seeded texture_kit filter defs (inner XML) or "" when unavailable.
+
+    Fail-safe: any import/render problem returns "" so the caller falls back
+    to the legacy path instead of breaking the render.
+    """
+    try:
+        from modules.texture_kit import svg_filter_defs
+        _, seed = _resolve_layout_and_seed(scene)
+        inner = svg_filter_defs(seed=seed)
+        if inner.startswith("<defs>") and inner.endswith("</defs>"):
+            return inner[len("<defs>"):-len("</defs>")]
+        return inner
+    except Exception:
+        return ""
+
+
+def _inject_svg_defs(svg_text: str, defs_inner: str) -> str:
+    """Insert filter defs into the existing <defs> block (or create one)."""
+    if "</defs>" in svg_text:
+        return svg_text.replace("</defs>", defs_inner + "</defs>", 1)
+    idx = svg_text.find(">")
+    if idx == -1:
+        return svg_text
+    return svg_text[:idx + 1] + "<defs>" + defs_inner + "</defs>" + svg_text[idx + 1:]
+
+
 def _apply_bg_detail_hints(svg_text: str, scene: Optional[dict], mood: str, rng: random.Random) -> str:
     if not scene:
         return svg_text
@@ -538,11 +628,64 @@ def _apply_bg_detail_hints(svg_text: str, scene: Optional[dict], mood: str, rng:
     if not isinstance(hints, dict) or not hints:
         return svg_text
 
+    # Phase 2 texture_kit wiring (additive + gated): only scenes using the new
+    # hint forms get the seeded filter defs + tk-haze depth overlay. Legacy
+    # scenes keep the byte-identical old path.
+    texture_on = _uses_texture_kit_hints(hints)
+    tk_defs_inner = _texture_kit_defs_inner(scene) if texture_on else ""
+    tk_haze_rect = ""
+    if tk_defs_inner:
+        try:
+            from modules.texture_kit import svg_filtered_rect
+            tk_haze_rect = svg_filtered_rect(0, 0, 1080, 1920, "#dbe7f0", filter_id="tk-haze", opacity=0.35)
+        except Exception:
+            tk_defs_inner = ""
+            tk_haze_rect = ""
+
     extra: list[str] = []
-    for elem in (hints.get("special_elements") or []):
-        renderer = SPECIAL_ELEMENT_RENDERERS.get(str(elem).strip().lower())
-        if renderer:
-            extra.append(renderer(rng))
+    raw_elems = hints.get("special_elements") or []
+    if isinstance(raw_elems, (str, dict)):
+        raw_elems = [raw_elems]
+    for elem in raw_elems:
+        # Two accepted forms (back-compat): "puddle" (fixed anchor) or
+        # {"key": "puddle", "x": 0.39, "y": 0.77, "scale": 1.2} (x/y normalized
+        # 0..1 on the 1080x1920 canvas, scale clamped to 0.25..3.0).
+        key = ""
+        tx = ty = None
+        escale = 1.0
+        if isinstance(elem, str):
+            key = elem.strip().lower()
+        elif isinstance(elem, dict):
+            key = str(elem.get("key") or "").strip().lower()
+            for attr in ("x", "y"):
+                try:
+                    val = float(elem.get(attr)) if elem.get(attr) is not None else None
+                except (TypeError, ValueError):
+                    val = None
+                if attr == "x":
+                    tx = val
+                else:
+                    ty = val
+            try:
+                escale = float(elem.get("scale") or 1.0)
+            except (TypeError, ValueError):
+                escale = 1.0
+            escale = min(3.0, max(0.25, escale))
+        else:
+            continue
+        renderer = SPECIAL_ELEMENT_RENDERERS.get(key)
+        if not renderer:
+            continue
+        frag = renderer(rng)
+        if tx is not None or ty is not None or escale != 1.0:
+            ax, ay = SPECIAL_ELEMENT_ANCHORS.get(key, (540, 960))
+            px = (min(1.0, max(0.0, tx)) * 1080.0) if tx is not None else float(ax)
+            py = (min(1.0, max(0.0, ty)) * 1920.0) if ty is not None else float(ay)
+            frag = (
+                f'<g transform="translate({px:.1f},{py:.1f}) scale({escale:.2f}) '
+                f'translate({-ax},{-ay})">{frag}</g>'
+            )
+        extra.append(frag)
 
     weather_svg = _svg_weather_overlay(hints, mood, rng)
     if weather_svg:
@@ -561,8 +704,13 @@ def _apply_bg_detail_hints(svg_text: str, scene: Optional[dict], mood: str, rng:
             f'fill="{atm["color"]}" fill-opacity="{atm["opacity"]}"/>'
         )
 
+    if tk_haze_rect:
+        extra.append(tk_haze_rect)
+
     if not extra:
         return svg_text
+    if tk_defs_inner:
+        svg_text = _inject_svg_defs(svg_text, tk_defs_inner)
     marker = '<rect x="0" y="0" width="1080" height="1920" fill="url(#vignetteGrad)"/>'
     if marker in svg_text:
         return svg_text.replace(marker, "\n".join(extra) + "\n" + marker, 1)

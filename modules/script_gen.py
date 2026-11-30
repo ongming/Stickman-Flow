@@ -13,6 +13,7 @@ import os
 import re
 import socket
 import time
+import uuid
 from typing import Optional
 
 import requests
@@ -197,19 +198,19 @@ _ACTION_CHOREOGRAPHY_RULES = (
     ("pose_victory_v", ("victory pose", "peace sign", "strike a pose", "tạo dáng chữ v", "giơ tay chữ v", "pose ăn mừng", "chữ v")),
     ("jump_leap", ("leap", "jump over", "vault", "high jump", "nhảy vọt", "nhảy qua", "bật nhảy cao", "nhảy lên")),
     ("celebrate_jump", ("celebrate", "victory jump", "ăn mừng", "nhảy cẫng", "sung sướng")),
-    ("shock_jump", ("startle", "shock jump", "fright", "giật mình", "giật nảy", "hốt hoảng nhảy dựng")),
+    ("shock_jump", ("startle", "shock jump", "fright", "giật mình", "giật nảy", "hốt hoảng nhảy dựng", "giật mình ôm đầu")),
     ("climb_ladder", ("climb", "climbing", "scale the wall", "leo trèo", "leo lên", "bám vách", "leo cầu thang")),
     ("crawl_ground", ("crawl", "crawling", "bò trườn", "bò sát đất", "bò lết", "lết trên sàn", "lết trên nền", "đang bò")),
     ("slump_desk", ("slump", "face down on desk", "gục mặt xuống bàn", "gục lên bàn", "gục đầu trên bàn")),
     ("lie_flat_floor", ("lie motionless", "lying on the floor", "nằm bất động", "nằm dưới sàn", "nằm gục dưới sàn", "nằm bệt", "hơi thở cuối")),
     ("kneel_plead", ("kneel", "on knees", "plead", "begging", "quỳ gối", "quỳ sụp", "quỳ xuống", "van xin", "khuỵu xuống van")),
-    ("sit_think", ("sit down", "sitting", "think", "ponder", "chin rest", "ngồi xuống", "đang ngồi", "ngồi suy tư", "ngồi chống cằm", "suy nghĩ")),
+    ("sit_think", ("sit down", "sitting", "think", "ponder", "chin rest", "ngồi xuống", "đang ngồi", "ngồi suy tư", "ngồi chống cằm", "suy nghĩ", "ngồi", "seated")),
     ("dodge_lean", ("dodge", "matrix", "lean back", "evade", "né đòn", "ngả người né", "né tránh")),
     ("kick_attack", ("kick", "high kick", "karate", "martial", "tung cú đá", "đá vung chân", "đá bay")),
     ("punch_combo", ("punch", "boxing", "fight", "combo", "tung cú đấm", "đấm liên hoàn", "ra đòn đấm")),
-    ("fly_sky", ("fly up", "soar", "levitate", "superman fly", "bay vút", "bay lên trời", "đang bay")),
+    ("fly_sky", ("fly up", "soar", "levitate", "superman fly", "bay vút", "bay lên trời", "đang bay", "bay lên", "bay qua", "bay lượn", "cất cánh", "flying", "take off")),
     ("float_panic", ("zero gravity", "weightless", "floating panic", "lơ lửng", "không trọng lực")),
-    ("swim_tread", ("swim", "drowning", "treading water", "đang bơi", "đạp nước", "vùng vẫy dưới nước")),
+    ("swim_tread", ("swim", "drowning", "treading water", "đang bơi", "đạp nước", "vùng vẫy dưới nước", "bơi", "swimming")),
     ("faint_flat", ("faint", "pass out", "collapse flat", "ngất xỉu", "xỉu ngang", "bất tỉnh", "ngã quỵ")),
     ("exhausted_collapse", ("exhausted", "collapsed", "fatigue", "kiệt sức", "kiệt quệ", "gục ngã", "mệt lả", "thều thào", "thiếu sức sống", "yếu ớt", "tắt dần")),
     ("dizzy_stars", ("dizzy", "spinning head", "vertigo", "choáng váng", "chóng mặt", "quay cuồng")),
@@ -221,11 +222,11 @@ _ACTION_CHOREOGRAPHY_RULES = (
     ("shiver_freeze", ("shiver", "freezing", "cold", "run rẩy", "rét run", "lạnh cóng")),
     ("shield_duck", ("duck", "cover head", "shield", "che đầu", "cúi né", "né vật rơi")),
     ("present_explain", ("explain", "point board", "present", "thuyết trình", "giảng giải", "chỉ tay giải thích")),
-    ("idea_point", ("aha", "eureka", "twist", "phát hiện ra", "bóng đèn lóe sáng")),
+    ("idea_point", ("aha", "eureka", "twist", "phát hiện ra", "bóng đèn lóe sáng", "chỉ tay", "pointing at", "point at")),
     ("scroll_phone", ("scroll phone", "check phone", "smartphone", "lướt điện thoại", "cầm điện thoại")),
-    ("typing_furious", ("typing", "keyboard", "laptop", "gõ máy tính", "làm việc máy tính")),
-    ("drink_coffee", ("coffee", "sipping", "uống cà phê", "nhâm nhi")),
-    ("lift_heavy", ("lift weight", "dumbbell", "heavy", "nâng tạ", "gồng tạ")),
+    ("typing_furious", ("typing", "keyboard", "laptop", "gõ máy tính", "làm việc máy tính", "gõ máy", "gõ bàn phím", "gõ phím", "typing away")),
+    ("drink_coffee", ("coffee", "sipping", "uống cà phê", "nhâm nhi", "uống", "uống nước", "drinking", "sip")),
+    ("lift_heavy", ("lift weight", "dumbbell", "heavy", "nâng tạ", "gồng tạ", "nâng lên", "nâng vật nặng", "lifting")),
     ("sleep_snore", ("sleep", "sleeping", "snore", "ngủ gật", "đang ngủ")),
     ("make_it_rain", ("cash", "money rain", "rich", "tung tiền", "rải tiền")),
     ("panic_wave", ("panic", "wave hands", "help me", "vẫy tay hoảng loạn", "kêu cứu")),
@@ -240,21 +241,36 @@ def resolve_action_from_description(
     desc_text: str,
     current_anim: Optional[str] = None,
     index: int = 0,
+    action_text: str = "",
 ) -> dict:
     """
     Parse Vietnamese or English natural action/pose descriptions into concrete
     stickman_anim, start->end coordinates (0.15-0.85), and facing angle.
+
+    The AI's action_description (``action_text``) is matched FIRST: when the
+    action line and the narration disagree, the action line wins because it
+    is the shot's explicit staging direction. With no ``action_text`` the
+    behavior is unchanged (full-text keyword match, then current_anim).
     """
     from modules.foreground_rig import has_kw
 
+    def _first_match(text_low: str) -> Optional[str]:
+        for anim_key, kws in _ACTION_CHOREOGRAPHY_RULES:
+            if has_kw(text_low, kws):
+                return anim_key
+        return None
+
     txt = str(desc_text or "").strip()
     low = txt.lower()
-    matched_anim = current_anim if (current_anim in STICKMAN_ANIMS or current_anim == "none") else None
 
-    for anim_key, kws in _ACTION_CHOREOGRAPHY_RULES:
-        if has_kw(low, kws):
-            matched_anim = anim_key
-            break
+    matched_anim = None
+    act_low = str(action_text or "").strip().lower()
+    if act_low:
+        matched_anim = _first_match(act_low)
+    if matched_anim is None:
+        matched_anim = _first_match(low)
+    if matched_anim is None:
+        matched_anim = current_anim if (current_anim in STICKMAN_ANIMS or current_anim == "none") else None
 
     if not matched_anim:
         matched_anim = "idle_breathe"
@@ -365,6 +381,12 @@ def parse_director_cues_from_script(scene: dict, index: int = 0) -> dict:
     elif has_kw(low, ("sa mạc", "nứt nẻ", "desert", "cái nắng gắt")):
         scene["world_theme"] = "desert_heat"
         scene["_locked_theme"] = True
+    # Coastal: lock ONLY on explicit shore/island/cliff phrases (a vague "sea"
+    # or "sand" mention must not lock), and never for underwater scenes —
+    # diving stays underwater even when the narration mentions the shore.
+    elif has_kw(low, ("bờ biển", "bãi biển", "bãi cát", "hòn đảo", "vách đá", "vịnh biển", "bờ cát", "island shore", "sandy beach", "tropical beach", "sea cliff", "rocky cliff", "ocean cliff", "on the beach", "by the shore", "seaside cliff")) and not has_kw(low, ("dưới nước", "underwater", "đáy biển", "lặn", "submerged", "under the water", "beneath the water", "below the surface", "dive under", "diving under", "lặn xuống", "dưới mặt nước", "chìm dưới nước")):
+        scene["world_theme"] = "nature_park"
+        scene["_locked_theme"] = True
 
     # 3. Explicit camera angle cues (never override with round-robin)
     if not scene.get("_locked_shot"):
@@ -441,7 +463,7 @@ def parse_director_cues_from_script(scene: dict, index: int = 0) -> dict:
 
     # 6. Action / Pose matching (when actor is visible)
     if not scene.get("_locked_actor") and scene.get("stickman_anim") != "none":
-        choreo = resolve_action_from_description(txt, current_anim=scene.get("stickman_anim"), index=index)
+        choreo = resolve_action_from_description(txt, current_anim=scene.get("stickman_anim"), index=index, action_text=act_desc)
         if choreo.get("stickman_anim") and choreo["stickman_anim"] != "idle_breathe":
             scene["stickman_anim"] = choreo["stickman_anim"]
         elif not scene.get("stickman_anim"):
@@ -1060,12 +1082,15 @@ Directing rules for deep context comprehension, maximum viewer retention, and vi
 2. Scene 1 MUST open with an irresistible hook faithful to the topic's genre and setting (e.g., a 'What if...' premise for hypotheticals, a shocking paradox/myth-buster for psychology or finance, an eerie cold-open for mystery/horror, an urgent crisis beat for survival, or a relatable punchline setup for comedy) — NEVER force 'What if...' when the topic is a story, fact, mystery, or comedy skit.
 3.PREMISE CONTINUITY vs VISUAL CALLOUTS: When consecutive sentences explain internal biology, physics, or side effects (e.g. wrinkled skin, bacteria in pores, dropping body temperature, DNA, heart rate, kinetic energy, fragile bones, gravity), KEEP world_theme in the character's actual physical location (e.g. 'arctic_snow' or 'sky_clouds') and set visual_callout (e.g. 'skin_wrinkle', 'bacteria_pores', 'temp_drop_cold', 'dna_evolution', 'heart_bpm_spike') to illustrate the concept! NEVER teleport to 'science_lab' or 'outer_space' just because a sentence mentions physics, kinetic energy, gravity, bones, or 'Earth' — only use 'science_lab' if physically in a lab, and 'outer_space' if physically in space! Change world_theme ONLY when the character genuinely relocates (e.g. waking up in 'bedroom_night' or rushed to 'hospital_room').
 4. DYNAMIC CAMERA CHOREOGRAPHY: NEVER repeat the same shot_type OR camera_motion in consecutive scenes!
-5. CRITICAL LAYER SEPARATION: bg_description MUST describe ONLY the concrete empty 2D environment (4-6 objects, lighting, mood) with ZERO characters/people/stickmen.
+5. CRITICAL LAYER SEPARATION + OBJECT LIST: bg_description MUST describe ONLY the concrete empty 2D environment with ZERO characters/people/stickmen. It MUST list 4-6 concrete objects in 3 depth layers, in this exact order: "FOREGROUND: <1-2 close objects>. MIDGROUND: <2-3 main objects>. BACKGROUND: <horizon/sky/wall>. LIGHT: <light source + mood>. PALETTE: <3 dominant colors>." NEVER use vague adjectives alone ("beautiful", "mysterious", "epic") without a concrete object. Every object named here MUST also appear in world_recipe.focal_props or bg_detail_hints.special_elements.
 6. FAST-PACED SHORTS STORYTELLING (5-8s PER SHOT): Each scene narration MUST be 12 to 18 words (1-2 crisp spoken sentences) packed with concrete sensory/scientific details.
 7. Narrative arc: Match the pacing to the topic genre (Hypothetical Escalation -> Twist; Mystery -> Clues -> Reveal; Trap -> Consequence -> Smart Flip; Survival Crisis -> Wrong Move -> Clutch Save; Comedy Setup -> Escalating Chaos -> Punchline) — keep every video fresh instead of repeating one formula.
-8. OPEN-VOCABULARY CHARACTER RIGS & SCENE ASSETS:
-   - For character transformations/wearables/items, output "rig_attachments": {"back_wings"|"back_pack"|"hip_tail"|"head_top"|"face_front"|"hand_dynamic": "<1-word English noun>"}.
-   - For ANY scene creature, vehicle, landmark, or object (e.g. "t-rex", "pterodactyl", "samurai", "pyramid", "submarine", "telescope", "penguin", "spaceship", "treasure"), output "animated_assets": [{"keyword": "<1-2 word concrete English noun>", "motion": "float_bob|drift_ltr|drift_rtl|sway|rain_fall|rise_loop|pulse_glow", "layer": "behind|front"}] — our engine automatically resolves 200,000+ open-vocabulary SVGs on-demand so you are NEVER limited to a fixed list! Keep empty [] if none needed."""
+8. SCENE ASSETS — TWO PATHS, DO NOT MIX: (a) animated_assets: ONLY keywords from the ATTACHED catalog list (the engine drops any other keyword silently). (b) For ANY other concrete object (treasure chest, ship mast, crystal, cannon...), put it in world_recipe.focal_props as {"query": "<1-2 word English noun>", "slot": "...", "scale": 1.2} — focal props resolve through live open-vocabulary icon search and are never dropped. NEVER put a non-catalog keyword in animated_assets. For character transformations/wearables/items, output "rig_attachments": {"back_wings"|"back_pack"|"hip_tail"|"head_top"|"face_front"|"hand_dynamic": "<1-word English noun>"}.
+9. WORLD RECIPE IS MANDATORY UNLESS THE PRESET FITS 100%: Set world_recipe to null ONLY if one of the allowed world_theme presets already depicts this exact location. Otherwise you MUST return a full world_recipe: {"shell": "...", "wall_mat": "...", "floor_mat": "...", "horizon": "...", "sky": "...", "arch_modules": ["1-3 items"], "focal_props": [{"query": "...", "slot": "...", "scale": 1.2}]}. Every focal_props query MUST be an object named in bg_description.
+10. LOCATION CONTINUITY: Shots in the SAME location MUST share the SAME world_theme AND the SAME world_recipe (copy it verbatim, only lighting_mood/bg_detail_hints may change). Change world_theme ONLY when the character genuinely relocates. NEVER let two consecutive shots in the same location use different themes.
+11. bg_detail_hints — CLOSED VOCABULARY, ALWAYS FILL: "special_elements": ONLY from [cracked_ceiling, broken_window, puddle, graffiti, smoke, fire, palm_tree, treasure_chest, gold_coins, anchor, barrel, stalagmite, crystal_cluster, torch_wall, ship_wheel, lifebuoy, seagull, sand_dune, wooden_sign, hanging_lantern] (empty [] if none truly fits — NEVER invent other keys). Each item may be the bare key OR {"key": "<key>", "x": 0..1, "y": 0..1, "scale": 0.25..3.0} to place it precisely (x/y normalized on the 1080x1920 canvas). Prefer placed objects for shore/treasure/ship scenes: e.g. {"key": "palm_tree", "x": 0.14, "y": 0.74}, {"key": "treasure_chest", "x": 0.70, "y": 0.78}, {"key": "seagull", "x": 0.28, "y": 0.16}. "weather": ONLY rain|storm|snow|fog|none. "atmosphere": ONLY calm|tense|horror|epic|comedy. "color_palette": ONLY midnight_indigo|crimson_noir|frost_cyan|shadow_violet|amber_panic|pitch_black_red|emerald_toxic|golden_cinema. "depth_focus": near|mid|far.
+12. ACTION CHOREOGRAPHY: action_description MUST start with a verb from this list: walk, run, sprint, jump, leap, backflip, fall, freefall, tumble, crawl, climb, swim, sit, kneel, punch, kick, dodge, point, wave, dance, shiver, float, fly, type, read, drink, lift, sleep, faint, celebrate, hide. Then state the travel direction (left-to-right / right-to-left / upward / downward / in place) and the start and end body position. stickman_anim MUST be the preset whose name matches that verb (e.g. run -> run_fast, freefall -> freefall, sit+think -> sit_think). NEVER describe two different actions in one scene.
+13. NO GENERIC BACKGROUNDS: NEVER write bg_description as just the theme name ("a haunted mansion", "a beach"). A beach scene MUST name sand, water edge, cliff/rocks, sky state; a cave MUST name stalactites, floor material, light source; a tavern MUST name tables, bar, lamps, wall material."""
 
 
 class _IPv4Adapter(HTTPAdapter):
@@ -1198,8 +1223,14 @@ def detect_episode_premise(topic: str, scenes: Optional[list[dict]] = None) -> s
     return "general"
 
 
-def _infer_best_theme(raw_theme: str, bg_desc: str, narration: str, title: str = "", topic: str = "", premise: str = "general") -> str:
-    """Keep valid LLM world_theme while using strict whole-word matching and honoring episode premise."""
+def _infer_best_theme(raw_theme: str, bg_desc: str, narration: str, title: str = "", topic: str = "", premise: str = "general", prev_theme: Optional[str] = None) -> str:
+    """Keep valid LLM world_theme while using strict whole-word matching and honoring episode premise.
+
+    Fallback order when no keyword rule matches: previous shot's theme (keeps the
+    episode visually continuous) else "dramatic_void". The previous-shot fallback
+    only applies when the caller supplies prev_theme; other callers keep the old
+    direct "dramatic_void" fallback.
+    """
     from modules.foreground_rig import has_kw
 
     valid_themes = set(WORLD_THEMES)
@@ -1220,7 +1251,10 @@ def _infer_best_theme(raw_theme: str, bg_desc: str, narration: str, title: str =
 
     keyword_rules = [
         ("pitch_black_void", ("pitch black", "blackness", "extinguishes", "suffocating blackness", "total darkness", "tối đen", "tắt phụt")),
-        ("haunted_mansion", ("mansion", "haunted", "abandoned", "floorboards", "creaking", "vanity mirror", "antique", "spectral", "ghost", "whispers", "bricked over", "castle", "corridor", "attic", "rotting floorboards", "biệt thự", "nhà hoang", "ma ám", "ván sàn", "hành lang tối", "lâu đài")),
+        # Narrow haunted rule: only explicit haunting/mansion cues. Generic words
+        # like "abandoned", "castle", "corridor", "antique" used to hijack pirate
+        # / adventure scenes into haunted_mansion.
+        ("haunted_mansion", ("mansion", "haunted", "floorboards", "creaking", "vanity mirror", "spectral", "ghost", "whispers", "bricked over", "attic", "rotting floorboards", "biệt thự", "nhà hoang", "ma ám", "ván sàn", "hành lang tối")),
         ("human_body_inside", ("bloodstream", "red blood", "artery", "veins", "inside your body", "digestive", "organs", "mạch máu", "bên trong cơ thể")),
         ("forest_jungle", ("jungle", "rainforest", "wilderness", "vines", "swamp", "prehistoric", "dinosaur", "t-rex", "pterodactyl", "fern", "rock crevice", "rừng rậm", "hoang dã", "tiền sử", "khủng long", "dương xỉ", "hốc đá", "hốc cây")),
         ("bank_vault", ("bank vault", "gold bullion", "federal reserve", "inflation", "money printer", "két sắt", "ngân hàng", "lạm phát")),
@@ -1246,6 +1280,12 @@ def _infer_best_theme(raw_theme: str, bg_desc: str, narration: str, title: str =
         ("underground_bunker", ("bunker", "bomb shelter", "vault", "underground tunnel", "hầm trú ẩn", "dưới lòng đất")),
         ("cyberpunk_alley", ("cyberpunk", "neon alley", "hologram", "futuristic city", "hẻm neon")),
         ("underwater_ocean", ("underwater", "seabed", "lakebed", "bottom of the lake", "submarine", "shark", "coral", "dưới nước", "đáy hồ", "đáy biển")),
+        # Coastal priority: island shore / beach / sea cliff scenes. Placed right
+        # AFTER underwater_ocean so diving/submerged cues still win, but BEFORE
+        # nature_park/city_street so a shore scene is not swallowed by a generic
+        # "forest"/"street" keyword. Maps to nature_park (closest preset); the
+        # offline world recipe draws the actual sand/sea/cliff geometry.
+        ("nature_park", ("shoreline", "island shore", "sea shore", "sandy beach", "tropical beach", "beach", "seaside cliff", "rocky cliff", "sea cliff", "ocean cliff", "cove", "bờ biển", "bãi biển", "bãi cát", "hòn đảo", "vách đá", "vịnh biển")),
         ("volcano_lava", ("volcano", "lava", "magma", "eruption", "núi lửa", "dung nham")),
         ("arctic_snow", ("arctic", "glacier", "iceberg", "blizzard", "antarctica", "bắc cực", "nam cực", "bão tuyết")),
         ("ancient_ruins", ("pyramid", "pharaoh", "egypt", "sphinx", "ancient temple", "kim tự tháp", "ai cập", "đền cổ")),
@@ -1271,10 +1311,12 @@ def _infer_best_theme(raw_theme: str, bg_desc: str, narration: str, title: str =
             if not has_kw(primary_text, dict(keyword_rules).get(raw_theme, ())):
                 return strong_match
         if raw_theme == "ancient_ruins" and not has_kw(fallback_text, ("pyramid", "pharaoh", "egypt", "sphinx", "ancient temple", "kim tự tháp", "ai cập", "đền cổ")):
-            return strong_match or _match_rule(fallback_text) or "haunted_mansion"
+            return strong_match or _match_rule(fallback_text) or (prev_theme if prev_theme in valid_themes else None) or "dramatic_void"
         return raw_theme
 
-    return strong_match or _match_rule(fallback_text) or "dramatic_void"
+    # No valid LLM theme: keyword match, else previous shot's theme (continuity),
+    # else the neutral void. Never silently fall back to haunted_mansion.
+    return strong_match or _match_rule(fallback_text) or (prev_theme if prev_theme in valid_themes else None) or "dramatic_void"
 
 
 def infer_story_staging(scene: dict, topic: str = "", premise: Optional[str] = None) -> dict:
@@ -1409,6 +1451,7 @@ def infer_story_staging(scene: dict, topic: str = "", premise: Optional[str] = N
         action_txt,
         current_anim=scene.get("stickman_anim"),
         index=max(0, int(scene.get("scene_number") or 1) - 1),
+        action_text=f"{scene.get('action_description') or ''} {scene.get('visual_action') or ''}",
     )
     if scene.get("action_description") or scene.get("stickman_anim") in (None, "", "idle_breathe"):
         if choreo.get("stickman_anim") and choreo["stickman_anim"] != "idle_breathe":
@@ -1584,7 +1627,11 @@ def _apply_continuity_rules(topic: str, scenes: list[dict], all_txt: str) -> Non
     for sc in scenes:
         cur_theme = sc.get("world_theme")
         if cur_theme and cur_theme == prev_theme and prev_seed is not None:
-            sc["bg_seed"] = prev_seed
+            # Placeholder filler scenes (needs_review) keep their own distinct
+            # seed so they do not render pixel-identical to the previous shot;
+            # mood/weather continuity below still applies to them.
+            if not sc.get("needs_review"):
+                sc["bg_seed"] = prev_seed
             if (not sc.get("lighting_mood") or sc.get("lighting_mood") == "auto") and prev_mood:
                 sc["lighting_mood"] = prev_mood
 
@@ -1792,14 +1839,20 @@ def sync_project_context(project: dict, use_ai: bool = True) -> dict:
 
     if use_ai:
         try:
-            shots_summary = "\n".join(f"[{i+1}] {s.get('narration', '')}" for i, s in enumerate(scenes))
+            shots_summary = "\n".join(
+                f"[{i+1}] theme={s.get('world_theme', '')} | bg={s.get('bg_description', '')} | {s.get('narration', '')}"
+                for i, s in enumerate(scenes)
+            )
             sys_p = (
                 "You are a precise 2D visual storyboard context analyzer. Output ONLY valid JSON. "
                 "Read the user's original TOPIC and all shot narrations carefully as ONE connected story.\n"
                 "Rules:\n"
                 "1. Stay faithful to the user's TOPIC! If TOPIC says 'ngâm mình trong nước / in water / underwater / đáy hồ' WITHOUT saying 'bồn tắm / bathtub', "
                 "use world_theme='underwater_ocean' or 'swimming_pool' with fg_container='none' and water_level='full_submerged' or 'chest' — NEVER use 'bathtub' or 'flooded_room'!\n"
-                "2. Keep location continuity across biological/scientific explanation lines; use visual_callout to show internal effects (wrinkled skin, bacteria, temperature, DNA, heart, brain) instead of teleporting to unrelated rooms!"
+                "2. Keep location continuity across biological/scientific explanation lines; use visual_callout to show internal effects (wrinkled skin, bacteria, temperature, DNA, heart, brain) instead of teleporting to unrelated rooms!\n"
+                "3. THEME vs DESCRIPTION CROSS-CHECK: for each shot, compare bg_description with world_theme. If bg_description names sea/shore/island/cliff/sand but world_theme is haunted_mansion, underground_bunker or dramatic_void, FIX world_theme to the matching coastal/outdoor theme (nature_park, underwater_ocean or sky_clouds) — never keep a theme the description contradicts.\n"
+                "4. LOCATION CONTINUITY: shots whose bg_description describes the same place MUST share one world_theme. If shot N and shot N+1 share location words (same beach, same cave, same room), force the same world_theme on both.\n"
+                "5. Do NOT change a world_theme that already matches its bg_description. Only fix contradictions."
             )
             usr_p = (
                 f"ORIGINAL USER TOPIC: \"{topic}\"\n"
@@ -2065,6 +2118,7 @@ def generate_storyboard(
     anims_str = ", ".join(f'"{x}"' for x in STICKMAN_ANIMS)
     cams_str = ", ".join(f'"{x}"' for x in CAMERA_MOTIONS)
     sfx_str = ", ".join(f'"{x}"' for x in SFX_CHOICES)
+    catalog_str = ", ".join(f'"{k}"' for k in sorted(VECTOR_ASSET_CATALOG))
 
     user_prompt = f"""Direct a {num_scenes}-scene layered 2D Cartoon YouTube Shorts episode about: "{topic}"
 Narration language: {language}
@@ -2075,6 +2129,8 @@ Allowed shot_type values: {shots_str}
 Allowed stickman_anim values: {anims_str}, "none" (use "none" when the shot is inside the body/organs like human_body_inside, or a pure object/macro/diagram shot where a full-body stickman does NOT belong!)
 Allowed camera_motion values: {cams_str}
 Allowed sfx values: {sfx_str}
+Allowed animated_assets keywords (catalog ONLY — any other keyword is rerouted to world_recipe.focal_props, never kept as an animated asset): {catalog_str}
+Allowed bg_detail_hints values: "special_elements" ONLY from ["cracked_ceiling", "broken_window", "puddle", "graffiti", "smoke", "fire", "palm_tree", "treasure_chest", "gold_coins", "anchor", "barrel", "stalagmite", "crystal_cluster", "torch_wall", "ship_wheel", "lifebuoy", "seagull", "sand_dune", "wooden_sign", "hanging_lantern"] — each item is either the bare key string OR an object {{"key": "<key>", "x": 0..1, "y": 0..1, "scale": 0.25..3.0}} to place/resize it on the 1080x1920 canvas (x/y normalized; omit x/y to use the default anchor); "weather" ONLY "rain"|"storm"|"snow"|"fog"|"none"; "atmosphere" ONLY "calm"|"tense"|"horror"|"epic"|"comedy"; "color_palette" ONLY "midnight_indigo"|"crimson_noir"|"frost_cyan"|"shadow_violet"|"amber_panic"|"pitch_black_red"|"emerald_toxic"|"golden_cinema"; "depth_focus" ONLY "near"|"mid"|"far".
 
 Return ONLY valid JSON matching this schema:
 {{
@@ -2082,34 +2138,31 @@ Return ONLY valid JSON matching this schema:
   "scenes": [
     {{
       "scene_number": 1,
-      "title": "2-4 word scene title",
-      "narration": "Fast, punchy spoken voiceover for scene 1 in {language} (12-18 words, ~5-7 seconds spoken, concrete sensory/story details).",
-      "world_theme": "underwater_ocean",
+      "title": "Cursed shore",
+      "narration": "What if a cursed pirate treasure waited on this foggy shore for three hundred years?",
+      "world_theme": "nature_park",
       "world_physics": "normal",
-      "fg_container": "none",
-      "water_level": "full_submerged",
-      "liquid_style": "ocean_deep",
-      "visual_callout": "skin_wrinkle",
-      "shot_type": "dutch_zoom",
-      "stickman_anim": "swim_tread",
-      "action_description": "Vùng vẫy đạp nước hoảng loạn giữa dòng nước sâu, nhìn lên mặt nước",
-      "facing": "front",
-      "camera_motion": "face_snap_zoom",
-      "sfx": "water_splash",
-      "bg_description": "sunlit clear deep lakebed with swaying green water plants, smooth stones, rising air bubbles, strictly no characters",
+      "shot_type": "wide",
+      "stickman_anim": "walk_casual",
+      "action_description": "Walk left-to-right along the wet sand, from x 0.22 to x 0.78, scanning the cliffs",
+      "facing": "side_right",
+      "camera_motion": "pan_right",
+      "sfx": "suspense_sting",
+      "bg_description": "FOREGROUND: wet sand with scattered shells and a half-buried treasure chest. MIDGROUND: jagged grey cliffs and ancient stone monoliths wrapped in fog. BACKGROUND: misty island shore, dark ominous clouds, faint moon. LIGHT: cold moonlight from upper left. PALETTE: slate grey, deep teal, bone white.",
       "asset_directives": {{
         "rig_attachments": {{"back_wings": null, "back_pack": null, "hip_tail": null, "head_top": null, "face_front": null, "hand_dynamic": null}},
-        "animated_assets": [{{"keyword": "bubble", "motion": "rise_loop", "layer": "front", "density": "medium"}}],
-        "semantic_tags": ["underwater"]
+        "animated_assets": [{{"keyword": "cloud_storm", "motion": "drift_rtl", "layer": "behind", "density": "medium"}}],
+        "semantic_tags": ["island_shore"]
       }},
       "bg_detail_hints": {{
-        "weather": null,
+        "weather": "fog",
         "special_elements": [],
-        "atmosphere": "calm",
+        "atmosphere": "tense",
         "depth_focus": "mid",
-        "time_override": null
+        "time_override": null,
+        "color_palette": "frost_cyan"
       }},
-      "world_recipe": null
+      "world_recipe": {{"shell": "outdoor_open", "wall_mat": "none", "floor_mat": "sand_dune", "horizon": "ocean_waves", "sky": "storm_overcast", "arch_modules": [], "focal_props": [{{"query": "treasure chest", "slot": "left_floor", "scale": 1.2}}, {{"query": "palm tree", "slot": "right_floor", "scale": 1.1}}]}}
     }}
   ]
 }}
@@ -2117,8 +2170,9 @@ For each scene, ALWAYS fill:
 1. "shot_type" & "camera_motion": Match cinematography to action ("wide" to establish vast location, "over_the_shoulder" to look past the character's back at a focal object/monster/horizon, "closeup"/"extreme_closeup" for big facial shock, "low_angle"/"worm_eye_up" for giant/towering scale, "high_angle"/"bird_eye_down" for falling/tiny/vulnerable, "rule_thirds_left"/"rule_thirds_right" for off-center 1/3 cinematic framing, "tracking" for running/flying/falling, "silhouette_backlit" for eerie mystery/twist, "dutch_zoom" for chaos).
 2. "action_description", "stickman_anim", "facing" ("front"|"side_right"|"side_left"|"back_ots"|"silhouette") & optional "stickman_x"/"stickman_y"/"stickman_end_x"/"stickman_end_y" (0.15-0.85): ALWAYS write concrete physical pose/movement choreography in "action_description" in {language} (e.g., running left->right, backflipping over gap, sneaking crouched, sitting resting chin in thought, superhero 3-point landing, tumbling spin freefall). Match stickman_anim: "walk_casual", "walk_sneak", "run_fast", "jump_leap", "backflip_spin", "freefall", "fall_tumble", "crawl_ground", "climb_ladder", "sit_think", "kneel_plead", "hero_landing", "pose_arms_crossed", "pose_victory_v", "kick_attack", "punch_combo", "dodge_lean", "fly_sky", etc.; use "freefall"/"fall_tumble" with y 0.26->0.76 for falling, "run_fast"/"walk_casual" with x 0.22->0.78 for horizontal travel, "fly_sky"/"climb_ladder" with y 0.72->0.32 for ascending, and "none" ONLY for internal body/organ shots!
 3. "asset_directives" and "bg_detail_hints". Keep world_theme and bg_detail_hints consistent across consecutive shots in the same location.
-4. "world_recipe": Set to null IF one of the standard world_theme presets already matches accurately; OTHERWISE compose ANY custom world by returning {{"shell": "interior_room|corridor|outdoor_open|elevated_deck|aerial_sky|underwater|organic_cavity", "wall_mat": "wood_planks|stone_brick|concrete|marble_tile|metal_rivets|flesh_tissue|none", "floor_mat": "wood_planks|stone_brick|concrete|marble_tile|metal_rivets|snow_ice|sand_dune|grass_earth|asphalt_road|water_surface|clouds_floor|none", "horizon": "city_skyline|mountain_peaks|ocean_waves|dense_forest|starfield_planet|volcano_crater|desert_dunes|storm_clouds|sunset_hills|none", "sky": "day_sunny|golden_sunset|starry_night|cyber_neon|storm_overcast|red_emergency", "arch_modules": ["0-3 from: arched_window,wooden_stairs,bricked_door,chandelier,torches_sconces,cobwebs,columns_pillars,shopfronts,neon_signs,modern_window,bookshelves,railings,lab_screens,ship_mast_sail,pipes_machinery,stalactites,vanity_mirror_crimson,cracks_debris"], "focal_props": [{{"query": "1-2 word English noun", "slot": "left_floor|right_floor|center_back|back_wall_left|back_wall_right|ceiling_center", "scale": 1.2}}]}}.
-Ensure there are EXACTLY {num_scenes} scenes with diverse narrative beats, NEVER repeating consecutive shot_type or camera_motion, while keeping world_theme faithful to the scene, and bg_description 100% rich & character-free."""
+4. "world_recipe": Set to null ONLY if one of the standard world_theme presets already depicts this exact location (100% fit); OTHERWISE you MUST return a full world_recipe by returning {{"shell": "interior_room|corridor|outdoor_open|elevated_deck|aerial_sky|underwater|organic_cavity", "wall_mat": "wood_planks|stone_brick|concrete|marble_tile|metal_rivets|flesh_tissue|none", "floor_mat": "wood_planks|stone_brick|concrete|marble_tile|metal_rivets|snow_ice|sand_dune|grass_earth|asphalt_road|water_surface|clouds_floor|none", "horizon": "city_skyline|mountain_peaks|ocean_waves|dense_forest|starfield_planet|volcano_crater|desert_dunes|storm_clouds|sunset_hills|none", "sky": "day_sunny|golden_sunset|starry_night|cyber_neon|storm_overcast|red_emergency", "arch_modules": ["0-3 from: arched_window,wooden_stairs,bricked_door,chandelier,torches_sconces,cobwebs,columns_pillars,shopfronts,neon_signs,modern_window,bookshelves,railings,lab_screens,ship_mast_sail,pipes_machinery,stalactites,vanity_mirror_crimson,cracks_debris"], "focal_props": [{{"query": "1-2 word English noun", "slot": "left_floor|right_floor|center_back|back_wall_left|back_wall_right|ceiling_center", "scale": 1.2}}]}}. Every focal_props query MUST be an object named in bg_description.
+Ensure there are EXACTLY {num_scenes} scenes with diverse narrative beats, NEVER repeating consecutive shot_type or camera_motion, while keeping world_theme faithful to the scene, and bg_description 100% rich & character-free.
+LOCATION RULE: if two consecutive scenes share the same location, copy world_theme AND world_recipe verbatim from the previous scene. If the location changes, world_theme MUST change too — never reuse the previous scene's theme for a new location."""
 
     raw, model_used = _call_llm(STORYBOARD_SYSTEM_PROMPT + extra_rules, user_prompt, api_key=api_key, temperature=0.74)
     data = _extract_json(raw)
@@ -2140,23 +2194,41 @@ Ensure there are EXACTLY {num_scenes} scenes with diverse narrative beats, NEVER
                 raw_scenes.extend(cont_scenes)
         except Exception:
             pass
-        # Deterministic top-up if still shorter (guarantees exact requested shot count)
+        # No clone top-up: if the continuation call still leaves the episode
+        # short, synthesize DISTINCT filler scenes (never a copy of the previous
+        # scene — clones rendered pixel-identical shots). Each filler gets its
+        # own narration, a rotated anim, and needs_review=True so the UI/user
+        # can spot and rewrite it; layout/seed/shot already rotate per index
+        # in the main loop below.
         plan_blocks = []
         if camera_plan and camera_plan.strip():
             plan_blocks = [
                 m.group(2).strip()
                 for m in re.finditer(r"\[S(\d+)\]\s*([\s\S]*?)(?=\n+\s*\[S\d+\]|$)", camera_plan, flags=re.IGNORECASE)
             ]
+        _filler_anims = ("walk_casual", "present_explain", "idea_point", "panic_wave")
+        # Rotating placeholder narrations so fillers never repeat the same
+        # spoken line twice (they are needs_review placeholders for the user
+        # to rewrite, but must not ship as duplicate voiceovers).
+        _filler_beats = (
+            "the story moves to its next beat",
+            "and then, the twist deepens",
+            "the consequences catch up fast",
+        )
         while len(raw_scenes) < num_scenes:
             k = len(raw_scenes)
-            prev_sc = dict(raw_scenes[-1])
-            cue_txt = plan_blocks[k] if k < len(plan_blocks) else prev_sc.get("action_description", "")
+            cue_txt = plan_blocks[k] if k < len(plan_blocks) else ""
+            prev_anim = str((raw_scenes[-1] or {}).get("stickman_anim") or "").strip().lower()
+            filler_anim = next((a for a in _filler_anims if a != prev_anim), _filler_anims[0])
             raw_scenes.append({
-                **prev_sc,
                 "scene_number": k + 1,
                 "title": f"Scene {k + 1}",
-                "action_description": cue_txt or prev_sc.get("action_description", ""),
-                "narration": cue_txt[:140] if cue_txt else prev_sc.get("narration", topic),
+                "action_description": cue_txt or f"Continue the story: {topic}",
+                "narration": cue_txt[:140] if cue_txt else f"What if {topic} — {_filler_beats[k % len(_filler_beats)]}.",
+                "bg_description": "",
+                "world_theme": "",
+                "stickman_anim": filler_anim,
+                "needs_review": True,
             })
 
     valid_themes = set(WORLD_THEMES)
@@ -2193,7 +2265,10 @@ Ensure there are EXACTLY {num_scenes} scenes with diverse narrative beats, NEVER
         raw_bg = str(sc.get("bg_description") or sc.get("background") or "").strip()
         raw_narr = str(sc.get("narration", "")).strip()
         raw_title = str(sc.get("title", f"Scene {idx}")).strip()
-        theme = _infer_best_theme(raw_theme, raw_bg, raw_narr, raw_title, topic, premise=premise)
+        theme = _infer_best_theme(
+            raw_theme, raw_bg, raw_narr, raw_title, topic, premise=premise,
+            prev_theme=(scenes[-1].get("world_theme") if scenes else None),
+        )
         if theme not in valid_themes:
             theme = fallback_themes[(idx - 1) % len(fallback_themes)]
 
@@ -2208,7 +2283,7 @@ Ensure there are EXACTLY {num_scenes} scenes with diverse narrative beats, NEVER
 
         act_desc_raw = str(sc.get("action_description") or sc.get("visual_action") or "").strip()
         anim = str(sc.get("stickman_anim", "")).strip().lower()
-        choreo_hint = resolve_action_from_description(f"{act_desc_raw} {raw_narr}", current_anim=(anim if anim in valid_anims or anim == "none" else None), index=idx - 1)
+        choreo_hint = resolve_action_from_description(f"{act_desc_raw} {raw_narr}", current_anim=(anim if anim in valid_anims or anim == "none" else None), index=idx - 1, action_text=act_desc_raw)
         if anim != "none" and anim not in valid_anims:
             anim = choreo_hint.get("stickman_anim") or ("shock_jump" if idx == 1 else ("idea_point" if idx == num_scenes else "panic_wave"))
         elif anim in ("idle_breathe", "") and choreo_hint.get("stickman_anim") not in (None, "idle_breathe"):
@@ -2229,7 +2304,7 @@ Ensure there are EXACTLY {num_scenes} scenes with diverse narrative beats, NEVER
         bg_desc = _sanitize_bg_description(raw_bg, theme)
         bg_prompt = generate_bg_prompt(bg_desc)
         act_desc = str(sc.get("action_description") or sc.get("visual_action") or "").strip()
-        choreo_hint = resolve_action_from_description(f"{act_desc} {raw_narr}", current_anim=anim, index=idx - 1)
+        choreo_hint = resolve_action_from_description(f"{act_desc} {raw_narr}", current_anim=anim, index=idx - 1, action_text=act_desc)
         if not act_desc:
             act_desc = f"{ANIM_PRESETS.get(anim, anim.replace('_', ' '))}"
         v_action = act_desc
@@ -2261,7 +2336,7 @@ Ensure there are EXACTLY {num_scenes} scenes with diverse narrative beats, NEVER
         fx_choices = ("auto", "vignette_focus", "auto", "cinema_bars", "auto")
 
         sc_obj = {
-            "id": f"scene_{idx}_{stamp}",
+            "id": f"scene_{idx}_{uuid.uuid4().hex[:8]}",
             "scene_number": idx,
             "title": raw_title,
             "narration": raw_narr,
@@ -2304,32 +2379,90 @@ Ensure there are EXACTLY {num_scenes} scenes with diverse narrative beats, NEVER
             "image_prompt": bg_prompt,
             "video_prompt": vid_prompt,
         }
-        # Merge any AI-suggested asset IDs with deterministic context assets
+        # Propagate the filler-scene flag (only present on synthesized scenes).
+        if sc.get("needs_review"):
+            sc_obj["needs_review"] = True
+        # Merge any AI-suggested asset IDs with deterministic context assets.
+        # Non-catalog keywords are NOT dropped silently: they are rerouted to
+        # world_recipe.focal_props (open-vocabulary Iconify path) and recorded
+        # in sc_obj["_dropped_assets"] so the UI can warn instead of hiding it.
         llm_assets = sc.get("animated_assets")
         inferred = infer_animated_assets(sc_obj)
+        dropped_assets: list[dict] = []
         if isinstance(llm_assets, list) and llm_assets:
             valid_list = []
             seen_ids = set()
+            mapped_props: list[dict] = []
+            mapped_queries: set[str] = set()
+            _FOCAL_SLOTS_BEHIND = ("back_wall_left", "back_wall_right", "center_back")
+            _FOCAL_SLOTS_FRONT = ("left_floor", "right_floor", "center_back")
             for a in llm_assets:
-                aid = a if isinstance(a, str) else (a.get("asset") if isinstance(a, dict) else None)
-                if aid in VECTOR_ASSET_CATALOG and aid not in seen_ids:
+                if isinstance(a, str):
+                    raw_kw, a_motion, a_layer = a, None, None
+                elif isinstance(a, dict):
+                    raw_kw = a.get("asset") or a.get("keyword") or ""
+                    a_motion = a.get("motion")
+                    a_layer = a.get("layer")
+                else:
+                    continue
+                kw = str(raw_kw).strip().lower()
+                if not kw:
+                    continue
+                slug = re.sub(r"[^a-z0-9]+", "_", kw).strip("_")
+                aid = slug if slug in VECTOR_ASSET_CATALOG else (kw if kw in VECTOR_ASSET_CATALOG else None)
+                if aid is not None:
+                    if aid in seen_ids:
+                        continue
                     meta = VECTOR_ASSET_CATALOG[aid]
                     seen_ids.add(aid)
                     valid_list.append({
                         "id": f"ast_{aid}",
                         "asset": aid,
-                        "motion": (a.get("motion") if isinstance(a, dict) and a.get("motion") else meta["motion"]),
-                        "layer": (a.get("layer") if isinstance(a, dict) and a.get("layer") in ("behind", "front") else meta["layer"]),
+                        "motion": (a_motion if a_motion else meta["motion"]),
+                        "layer": (a_layer if a_layer in ("behind", "front") else meta["layer"]),
                         "y_band": meta["y_band"],
                         "zone": meta["zone"],
                         "size_mult": 1.0,
                         "speed": 1.0,
                     })
+                    continue
+                # Non-catalog keyword: reroute to a focal prop (open vocabulary).
+                query = " ".join(slug.split("_")) or kw
+                if query in mapped_queries:
+                    dropped_assets.append({"keyword": kw, "mapped_to": None, "reason": "duplicate query"})
+                    continue
+                slots = _FOCAL_SLOTS_BEHIND if str(a_layer).lower() == "behind" else _FOCAL_SLOTS_FRONT
+                slot = slots[len(mapped_props) % len(slots)]
+                mapped_queries.add(query)
+                mapped_props.append({"query": query, "slot": slot, "scale": 1.2})
+                dropped_assets.append({"keyword": kw, "mapped_to": "focal_props", "reason": "keyword not in VECTOR_ASSET_CATALOG"})
             for inf in inferred:
                 if inf["asset"] not in seen_ids and len(valid_list) < 4:
                     seen_ids.add(inf["asset"])
                     valid_list.append(inf)
             sc_obj["animated_assets"] = valid_list[:4]
+            if mapped_props:
+                recipe = sc_obj.get("world_recipe")
+                if not isinstance(recipe, dict):
+                    recipe = {}
+                    sc_obj["world_recipe"] = recipe
+                # The recipe path in _build_scene_svg_core only runs when the
+                # recipe has a shell/arch_modules; ensure one so the mapped
+                # focal props actually reach the canvas.
+                recipe.setdefault("shell", "outdoor_open")
+                existing = [fp for fp in (recipe.get("focal_props") or []) if isinstance(fp, dict)]
+                existing_queries = {str(fp.get("query") or "").strip().lower() for fp in existing}
+                for mp in mapped_props:
+                    if mp["query"] in existing_queries:
+                        continue
+                    if len(existing) >= 4:
+                        dropped_assets.append({"keyword": mp["query"], "mapped_to": None, "reason": "focal_props cap (4) reached"})
+                        continue
+                    existing.append(mp)
+                    existing_queries.add(mp["query"])
+                recipe["focal_props"] = existing
+            if dropped_assets:
+                sc_obj["_dropped_assets"] = dropped_assets
         else:
             sc_obj["animated_assets"] = inferred
 

@@ -116,6 +116,15 @@
   }
 
   // ── 1. POSE ENGINE (14 ACTIVE ACTIONS + NONE) ─────────────────────────────
+  // One-shot cycle lengths (seconds), mirroring ANIM_DURATIONS in
+  // modules/stickman_rig.py (same decay thresholds: 0.96 / 1.28 / 0.28).
+  // Only these anims loop in the actor preview; continuous anims keep
+  // absolute time because their pose functions never "die" mid-shot.
+  const ANIM_CYCLE_SECONDS = { shock_jump: 0.96, trip_fall: 1.28, hero_landing: 0.28 };
+  function animCycleSeconds(anim) {
+    return ANIM_CYCLE_SECONDS[anim] || null;
+  }
+
   function computePose(anim, t) {
     let dx = 0;
     let dy = 0;
@@ -623,7 +632,10 @@
       stringSwing = 0.08 * Math.sin(t * 2.8);
     }
 
-    if (!mouthMode) {
+    // Mirror of the Python tail in compute_pose: "none" is the default that
+    // gets upgraded from brow_mode. (!mouthMode never fired: "none" is
+    // truthy, so shock/grit mouths never showed in the preview.)
+    if (mouthMode === "none") {
       if (browMode === "shocked") mouthMode = "open_shock";
       else if (browMode === "angry") mouthMode = "grit_angry";
       else if (browMode === "worried") mouthMode = "wavy_scared";
@@ -2224,8 +2236,11 @@
     pitch_black_void:  { floorY: 0.76, rim: "rgba(186,230,253,0.38)", fgRing: "rgba(2,3,8,0.45)" },
   };
 
-  function getSceneActorScale(theme, baseScale = 1.05) {
-    const factor = INDOOR_THEMES.has(theme) ? 0.85 : 0.68;
+  function getSceneActorScale(theme, baseScale = 1.05, shotType = null) {
+    let factor = INDOOR_THEMES.has(theme) ? 0.85 : 0.68;
+    // Mirror of get_scene_actor_scale: wide / top-down shots never shrink
+    // the actor below 0.85x.
+    if (shotType === "wide" || shotType === "bird_eye_down") factor = Math.max(factor, 0.85);
     return clamp(Number(baseScale || 1.05) * factor, 0.25, 3.20);
   }
 
@@ -2881,7 +2896,11 @@
       ctx.moveTo(0, targetH * 0.79);
       ctx.lineTo(targetW, targetH * 0.79);
       ctx.stroke();
-      drawStickman(ctx, targetW * 2.2, targetH * 1.45, spec.anim || "idle_breathe", t, 0.227, 0.455, spec.character || {}, requestRedraw);
+      // Loop one-shot anims: absolute time froze the actor on the decay tail
+      // after ~1s. t % cycle replays the action from the start each cycle.
+      const cycle = animCycleSeconds(spec.anim || "idle_breathe");
+      const loopT = cycle ? (Math.max(0, t) % cycle) : Math.max(0, t);
+      drawStickman(ctx, targetW * 2.2, targetH * 1.45, spec.anim || "idle_breathe", loopT, 0.227, 0.455, spec.character || {}, requestRedraw);
       ctx.restore();
       return;
     }
@@ -2909,7 +2928,7 @@
 
     const effT = (camMotion === "freeze_punch" && prog >= 0.35 && prog <= 0.55) ? (dur * 0.35) : localT;
     const rawScale = Number(spec.character?.scale || spec.stickman_scale || 1.05);
-    let sScale = getSceneActorScale(sTheme, rawScale);
+    let sScale = getSceneActorScale(sTheme, rawScale, shotType);
     let facing = String(spec.facing || "auto").toLowerCase();
     const hasFgLock = spec.fg_container && !["none", "auto"].includes(spec.fg_container);
 
@@ -3227,6 +3246,13 @@
       } else if (sTheme === "haunted_mansion" || sMood === "starry_night") {
         effHoodie = shadeHex(rawHoodie, 0.84);
       }
+      // Silhouette guard (mirrors render_unified_2d_frame): a "silhouette"
+      // facing only renders on dedicated silhouette shots/modes; on wide /
+      // top-down shots degrade to the default facing.
+      if ((shotType === "wide" || shotType === "bird_eye_down") && facing === "silhouette" && actorMode !== "xray_silhouette") {
+        facing = String(spec.character?.facing || "front").toLowerCase();
+        if (!["front", "side_right", "side_left", "back_ots"].includes(facing)) facing = "front";
+      }
       const scaledChar = Object.assign({}, effCharBase, {
         scale: sScale,
         body_state: spec.body_state || "normal",
@@ -3466,13 +3492,41 @@
     registry.clear();
   }
 
+  // Replay affordance for the node-03 actor preview: reset the clock so the
+  // one-shot animation plays again from t=0 (the preview loops one-shots via
+  // t % cycle, so Play doubles as Replay).
+  function restart(canvas) {
+    const item = registry.get(canvas);
+    if (!item) return;
+    item.startMs = null;
+    item.restT = 0;
+    item.dirty = true;
+    ensureRunning();
+  }
+
+  function replayActor() {
+    registry.forEach((item) => {
+      let spec = null;
+      try { spec = item.getSpec(); } catch (e) { spec = null; }
+      if (spec && spec.mode === "actor_stage") {
+        item.startMs = null;
+        item.restT = 0;
+        item.dirty = true;
+      }
+    });
+    ensureRunning();
+  }
+
   global.StickmanPreview = {
     ANIM_PRESETS,
+    ANIM_CYCLE_SECONDS,
     WORLD_THEMES,
     computePose,
     register,
     pokeAll,
     clearAll,
+    restart,
+    replayActor,
     renderOnce,
     renderFrame,
   };
