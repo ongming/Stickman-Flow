@@ -2244,6 +2244,39 @@
     return clamp(Number(baseScale || 1.05) * factor, 0.25, 3.20);
   }
 
+  // QA Round 1 (coordinator fix): exact mirror of Python
+  // resolve_hero_actor_adjustment (cartoon_engine). The rasterized
+  // background already contains the hero overlay, so on macro /
+  // close-up / silhouette hero shots the JS actor must hide, shrink, or
+  // step aside instead of covering the hero. Pure function of the scene
+  // spec: { hide, mult, edgeX }. Framing strings are the real
+  // shot_intent values ("macro"/"closeup"/"silhouette"/...); the
+  // silhouette monster/entity case shrinks BEFORE the general hide rule,
+  // exactly like Python.
+  function resolveHeroActorAdjustment(spec) {
+    let intent = spec && spec.shot_intent;
+    if (typeof intent === "string") {
+      try { intent = JSON.parse(intent); } catch (e) { intent = null; }
+    }
+    if (!spec || spec.force_actor_visible) return { hide: false, mult: 1, edgeX: null };
+    if (!intent) return { hide: false, mult: 1, edgeX: null };
+    const hero = String(intent.hero_prop || "");
+    if (!hero) return { hide: false, mult: 1, edgeX: null };
+    const framing = String(intent.framing || "medium").toLowerCase();
+    const subject = String(intent.subject || "");
+    if (framing === "silhouette" && (hero === "monster_silhouettes" || subject === "entity")) {
+      let sx0 = Number(spec.stickman_x);
+      if (!isFinite(sx0)) sx0 = 0.5;
+      const edgeX = (sx0 >= 0.35 && sx0 <= 0.65) ? 0.86 : null;
+      return { hide: false, mult: 0.45, edgeX: edgeX };
+    }
+    if (framing === "macro" || framing === "closeup" || framing === "silhouette" ||
+        hero === "captain_face" || hero === "glowing_eyes" || hero === "monster_silhouettes") {
+      return { hide: true, mult: 1, edgeX: null };
+    }
+    return { hide: false, mult: 1, edgeX: null };
+  }
+
   function resolveAssetAnchor(spec, meta, seedIdx) {
     const zone = String(spec.zone || meta?.zone || "auto");
     const yBand = String(spec.y_band || "mid");
@@ -2989,6 +3022,13 @@
       sy = sy * 0.35 + tgtSy * 0.65;
     }
 
+    // QA Round 1: hero-actor adjustment (see resolveHeroActorAdjustment):
+    // applied before the face anchor / camera focus so a hidden or
+    // shrunken actor does not pull the focus onto the hero.
+    const heroAdj = resolveHeroActorAdjustment(spec);
+    if (heroAdj.edgeX != null && !hasFgLock) sx = heroAdj.edgeX;
+    if (heroAdj.mult !== 1) sScale *= heroAdj.mult;
+
     const face = computeFaceAnchor(anim, effT, sx, sy, sScale, W, H);
     const ax = sx * W;
     const ay = sy * H;
@@ -3153,7 +3193,7 @@
     if (actorMode === "auto" && ["inside_brain", "bloodstream", "stomach_interior", "lungs_airway", "cellular_micro"].includes(sTheme) && String(spec.stickman_anim || "") === "none") {
       actorMode = "hidden";
     }
-    const actorVisible = !!(anim && anim !== "none" && actorMode !== "hidden");
+    const actorVisible = !!(anim && anim !== "none" && actorMode !== "hidden" && !heroAdj.hide);
     if (!actorVisible) {
       baseZoom = Math.min(baseZoom, 1.16);
       focusX = focusX * 0.2 + (W * 0.50) * 0.8;

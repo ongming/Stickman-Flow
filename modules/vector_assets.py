@@ -1587,7 +1587,9 @@ def infer_animated_assets(scene: dict) -> list[dict]:
         add("fire_flame", x=0.84, y=0.73)
     if has_kw(text, ("money", "cash", "dollars", "billionaire", "tiền giấy", "tỷ phú")):
         add("cash_bills", x=0.22, y=0.22)
-    if has_kw(text, ("coins", "gold coins", "đồng xu", "vàng")):
+    # QA Round 1: bare "vàng" is the adjective "golden/yellow" (cát vàng,
+    # hạt vàng) and used to drop gold coins into every desert shot.
+    if has_kw(text, ("coins", "gold coins", "đồng xu", "đống vàng", "kho vàng")):
         add("gold_coins", x=0.78, y=0.20)
     if has_kw(text, ("pizza",)):
         add("pizza_slice", x=0.76, y=0.64, zone="table")
@@ -1658,7 +1660,9 @@ def infer_animated_assets(scene: dict) -> list[dict]:
         add("handcuffs_metal", x=0.22, y=0.30)
     if has_kw(text, ("phone", "screen", "social media", "tiktok", "điện thoại")):
         add("smartphone_notif", x=0.80, y=0.38)
-    if has_kw(text, ("wifi", "internet", "offline", "mạng", "wi-fi")):
+    # QA Round 1: bare "mạng" matches "mạng nhện" (spiderweb) and put a
+    # wifi icon in an arctic shot.
+    if has_kw(text, ("wifi", "internet", "offline", "wi-fi", "mạng internet", "không dây")):
         add("wifi_signal", x=0.22, y=0.20)
     if has_kw(text, ("artificial intelligence", "ai ", "algorithm", "chip", "trí tuệ nhân tạo")):
         add("ai_processor", x=0.80, y=0.26)
@@ -1666,15 +1670,21 @@ def infer_animated_assets(scene: dict) -> list[dict]:
         add("cracked_mirror", x=0.82, y=0.34, zone="wall")
     if has_kw(text, ("candle", "ritual", "3am", "nến", "nửa đêm")) and is_indoor:
         add("candle_flicker", x=0.22, y=0.60, zone="table")
-    if has_kw(text, ("ghost", "haunted", "spirit", "bóng ma", "ma quái")):
+    # QA Round 1: bare "ma quái" (eerie) is an adjective for a light, not
+    # a ghost entity; it put a ghost wisp in a desert pointing shot.
+    if has_kw(text, ("ghost", "haunted", "spirit", "bóng ma")):
         add("ghost_wisp", x=0.78, y=0.34)
     if has_kw(text, ("chess", "strategy", "manipulat", "cờ vua", "chiến lược", "thao túng")):
         add("chess_knight", x=0.78, y=0.62, zone="table")
     if has_kw(text, ("mask", "fake", "hypocrite", "mặt nạ", "giả tạo")):
         add("mask_drama", x=0.22, y=0.24)
-    if has_kw(text, ("ancient", "history", "scroll", "empire", "cổ đại", "lịch sử")):
+    # QA Round 1: "ancient"/"history" alone (an ancient ice city) used to
+    # float a scroll into unrelated shots; require a scroll/map object.
+    if has_kw(text, ("scroll", "cuộn giấy", "parchment", "bản đồ cổ", "ancient map", "ancient scroll")):
         add("ancient_scroll", x=0.22, y=0.28)
-    if has_kw(text, ("sword", "knight", "warrior", "battle", "kiếm", "chiến binh")):
+    # QA Round 1: bare "kiếm" false-matches "tìm kiếm" (to search); the
+    # same trap parse_shot_intent already avoids.
+    if has_kw(text, ("sword", "knight", "warrior", "battle", "thanh kiếm", "kiếm lửa", "chiến binh", "hiệp sĩ")):
         add("sword_crossed", x=0.80, y=0.36)
     if has_kw(text, ("treasure", "pirate", "loot", "kho báu", "châu báu")):
         add("treasure_chest", x=0.78, y=0.72, zone="floor")
@@ -1731,7 +1741,9 @@ def infer_animated_assets(scene: dict) -> list[dict]:
         add("prehistoric_fern", x=0.16, y=0.74, zone="floor")
         if is_prehistoric_ep and len(selected) < 3:
             add("prehistoric_fern", unique_slot="prehistoric_fern_2", x=0.84, y=0.75, zone="floor", flip_x=True, scale=0.85)
-    if has_kw(text, ("dead", "corpse", "fatal", "die", "chết", "tử vong")):
+    # QA Round 1: "dead" as an adjective for dead neon signs / dead
+    # batteries used to float a skull into city shots.
+    if has_kw(text, ("corpse", "fatal", "tử vong", "xác chết", "dead body", "đầu lâu", "chết chóc")):
         add("skull_danger", x=0.18, y=0.22)
     if has_kw(text, ("bed", "mattress", "sleep", "giường")) and theme != "bedroom_night":
         add("bed_floating", x=0.24, y=0.72, zone="floor")

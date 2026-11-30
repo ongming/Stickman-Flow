@@ -85,7 +85,13 @@ def _detect_lighting_mood(scene: Optional[dict], theme: str) -> str:
             return "morning_sun"
         if has_kw(text, ("neon", "cyber", "cyberpunk", "hologram", "club", "arcade", "rực rỡ")):
             return "cyber_neon"
-        if has_kw(text, ("morning", "tomorrow morning", "woke up", "sunrise", "daylight", "buổi sáng", "sáng mai", "ban ngày", "thức dậy")):
+        if has_kw(text, ("morning", "tomorrow morning", "woke up", "sunrise", "daylight", "buổi sáng", "sáng mai", "ban ngày", "thức dậy", "dawn", "bình minh")):
+            return "day_sunny"
+        # QA Round 1: an explicit bright-day cue in the background wins
+        # over a "night" word in the narration's tense ("sau một đêm" =
+        # after one night, not a night scene), which used to force
+        # starry_night on a scorching midday desert shot.
+        if has_kw(text, ("scorching", "blazing sun", "midday", "chói chang", "nắng gắt", "bright sunlight", "giữa trưa")):
             return "day_sunny"
         if has_kw(text, ("star", "stars", "milky way", "midnight", "moon", "night", "dark sky", "ngàn sao", "nửa đêm", "trăng", "đêm")):
             return "starry_night"
@@ -1502,6 +1508,28 @@ def build_scene_svg(scene: Optional[dict], theme: str) -> str:
     _, seed = _resolve_layout_and_seed(scene)
     rng = random.Random(seed)
     svg_text = _build_scene_svg_core(scene, theme)
+    # QA Round 1: _build_scene_svg_core overlays the shot-intent hero/fx
+    # in the explicit-recipe, auto-recipe, and hero branches — but when
+    # NO recipe exists at all (infer_offline_world_recipe returns None
+    # because a classic preset fits), an fx-only intent (hero_prop empty:
+    # smoke / collapse / pointing / portal) falls through to the generic
+    # preset painter, which never overlays. That was the actual mechanism
+    # behind the missing fx in the QA episodes, not the auto-recipe branch
+    # alone. Apply the same overlay here for exactly that uncovered case;
+    # every other branch is excluded by the guards below, so nothing is
+    # overlaid twice. No-intent scenes are untouched (overlay no-ops).
+    if scene and isinstance(scene.get("shot_intent"), dict) and scene["shot_intent"]:
+        _intent = scene["shot_intent"]
+        _recipe = scene.get("world_recipe")
+        _has_recipe = isinstance(_recipe, dict) and bool(_recipe.get("shell") or _recipe.get("arch_modules"))
+        _graph = scene.get("scene_graph")
+        _has_graph = isinstance(_graph, dict) and _graph.get("mode") == "custom_scene_graph"
+        if not _has_recipe and not _has_graph and not _intent.get("hero_prop"):
+            from modules.world_composer import infer_offline_world_recipe
+            if not infer_offline_world_recipe(scene, str(scene.get("_topic") or "")):
+                svg_text = _build_recipe_hero_overlay(
+                    render_time_deduped_scene(scene), svg_text, mood, random.Random(seed)
+                )
     return _apply_bg_detail_hints(svg_text, scene, mood, rng)
 
 
@@ -1532,7 +1560,19 @@ def _build_scene_svg_core(scene: Optional[dict], theme: str) -> str:
         from modules.world_composer import compile_world_recipe_to_svg, infer_offline_world_recipe
         auto_rc = infer_offline_world_recipe(scene, str(scene.get("_topic") or ""))
         if auto_rc:
-            return compile_world_recipe_to_svg(auto_rc, scene=scene, mood=mood)
+            # QA Round 1: the auto-inferred recipe used to be returned bare,
+            # silently dropping the shot-intent hero and fx overlays (the
+            # Phase 6 comment above says intent outranks the auto recipe).
+            # Route it through the same dedup + hero-overlay path as an
+            # explicit world_recipe. No-intent scenes are untouched:
+            # render_time_deduped_scene returns them unchanged and
+            # _build_recipe_hero_overlay returns the base SVG verbatim
+            # when there is no intent.
+            auto_scene = render_time_deduped_scene({**scene, "world_recipe": auto_rc})
+            auto_rc_eff = auto_scene.get("world_recipe") or auto_rc
+            base_svg = compile_world_recipe_to_svg(auto_rc_eff, scene=auto_scene, mood=mood)
+            _, seed = _resolve_layout_and_seed(scene)
+            return _build_recipe_hero_overlay(auto_scene, base_svg, mood, random.Random(seed))
     layout, seed = _resolve_layout_and_seed(scene)
     rng = random.Random(seed)
     top_s, mid_s, bot_s, is_dark = _sky_palette(mood)

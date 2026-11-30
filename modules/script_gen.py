@@ -822,6 +822,27 @@ def parse_shot_intent(block_text: str, shot_type: Optional[str] = None) -> dict:
     _watchful = ("nheo", "cảnh giác", "nhìn chằm chằm", "nhìn chằm", "dõi theo",
                  "quan sát", "nhìn về", "nhìn thẳng", "chăm chú", "watchful", "wary",
                  "narrowed eyes", "staring")
+    # QA Round 1 guards: a human's own eyes / face / reaching hand must not
+    # become a demon-eye hero, a pirate-captain face, or a skeleton hand.
+    # Frost breath ("hơi thở lạnh ... khói trắng") is breath vapour, not
+    # the black-smoke atmosphere subject.
+    _human_owner = any(k in text for k in ("nhà thám hiểm", "phi hành gia", "hiệp sĩ", "kỹ sư",
+                                          "explorer", "astronaut", "knight", "engineer",
+                                          "nhà khoa học", "scientist", "của người"))
+    _creature_eyes = any(k in text for k in ("quái", "monster", "sinh vật", "robot", "rồng",
+                                            "dragon", "bóng đen", "dưới lớp băng", "under the ice",
+                                            "thực thể", "hologram", "ghost", "demon", "ác quỷ"))
+    _breath_only = (
+        any(k in text for k in ("hơi thở", "breath", "phả ra", "thở ra", "frosty breath"))
+        and not any(k in text for k in ("lửa", "cháy", "núi lửa", "bốc khói", "ống khói",
+                                       "đen", "volcano", "fire", "burning"))
+    )
+    # A hand REACHING for something (the actor's own hand in motion) is
+    # not the skeleton-hand hero; a hand CLOSE-UP is, by the Phase 8
+    # convention (its S08 bare-hand close-up must stay bone_hand_lock).
+    _reaching = any(k in text for k in ("với tới", "với lấy", "vươn tới", "vươn tay",
+                                        "chạm tới", "reaching", "reaches out", "reaching out"))
+    _hand_closeup = any(k in text for k in ("cận cảnh", "macro", "close-up", "closeup", "extreme close"))
     subject = "general"
     hero_prop = None
     if any(k in text for k in ("mắt", "eye", "eyes")) and any(k in text for k in _watchful) and not any(k in text for k in _horror):
@@ -836,7 +857,7 @@ def parse_shot_intent(block_text: str, shot_type: Optional[str] = None) -> dict:
         # A formless / looming entity rising from the treasure: the entity
         # is the subject; "kho báu" in the same cue must not win as chest.
         subject, hero_prop = "entity", "monster_silhouettes"
-    elif any(k in text for k in ("khói", "smoke", "bốc khói", "luồng khói")):
+    elif any(k in text for k in ("khói", "smoke", "bốc khói", "luồng khói")) and not _breath_only:
         # Smoke: an atmosphere subject. No object hero; the black_smoke
         # fx overlay (emitted below) carries the shot.
         subject, hero_prop = "smoke", None
@@ -845,13 +866,26 @@ def parse_shot_intent(block_text: str, shot_type: Optional[str] = None) -> dict:
         # fx overlay (emitted below) carries the shot.
         subject, hero_prop = "collapse", None
     elif any(k in text for k in ("đôi mắt", "siêu cận", "macro eye", "extreme close-up of the eyes", "extreme closeup of the eyes", "close-up of the eyes")) and any(k in text for k in ("mắt", "eye", "eyes")):
-        subject, hero_prop = "eyes", "glowing_eyes"
+        # A human explorer/astronaut/knight's own shocked eyes are carried
+        # by the actor's close-up, not by the demon glowing-eyes hero.
+        if _creature_eyes or not _human_owner:
+            subject, hero_prop = "eyes", "glowing_eyes"
+        else:
+            subject, hero_prop = "eyes", None
     elif any(k in text for k in ("bản đồ", "treasure map", "torn map", "parchment map", "map ")):
         subject, hero_prop = "map", "torn_map"
     elif any(k in text for k in ("cạm bẫy", "chông gai", "spike trap", "spikes", "bẫy chông", "booby trap")):
         subject, hero_prop = "trap", "spike_trap"
-    elif any(k in text for k in ("bàn tay", "tay xương", "skeleton hand", "bone hand", "bony hand", "skeletal hand")):
+    elif any(k in text for k in ("tay xương", "skeleton hand", "bone hand", "bony hand", "skeletal hand", "bàn tay xương", "xương khô")) or (
+        "bàn tay" in text and any(k in text for k in ("ổ khóa", "chìa khóa", "khóa", "lock", "padlock", "key"))
+    ) or (
+        "bàn tay" in text and _hand_closeup and not _reaching
+    ):
         subject, hero_prop = "hand", "bone_hand_lock"
+    elif "bàn tay" in text:
+        # A plain reaching / gripping hand (no bone, no lock, no hand
+        # close-up): the actor carries it; no skeleton-hand hero.
+        subject, hero_prop = "hand", None
     elif any(k in text for k in ("cát bụi", "hóa cát", "tan thành bụi", "turns to dust", "turning to dust", "sand dust", "crumbles to dust", "dust and sand")):
         subject, hero_prop = "dust", "sand_dust"
     elif any(k in text for k in ("đảo hình sọ", "đảo đầu lâu", "skull island", "island shaped like a skull", "skull-shaped island")):
@@ -880,10 +914,17 @@ def parse_shot_intent(block_text: str, shot_type: Optional[str] = None) -> dict:
         # trưởng" would win as face). No hero prop: the pointing gesture
         # itself is the subject, do not force a face hero.
         subject, hero_prop = "pointing", None
-    elif any(k in text for k in ("cận mặt", "khuôn mặt", "thuyền trưởng", "captain", "captain's face", "face", "silhouette thuyền trưởng")):
+    elif any(k in text for k in ("thuyền trưởng", "captain", "cướp biển", "pirate")):
+        # The captain_face hero is a pirate captain. A generic close-up of
+        # an explorer / astronaut / knight face is NOT a captain.
         subject, hero_prop = "face", "captain_face"
+    elif any(k in text for k in ("cận mặt", "khuôn mặt", "gương mặt", "close-up face", "face close-up")):
+        subject, hero_prop = "face", None
     elif any(k in text for k in ("mắt", "eye", "eyes")):
-        subject, hero_prop = "eyes", "glowing_eyes"
+        if _creature_eyes or not _human_owner:
+            subject, hero_prop = "eyes", "glowing_eyes"
+        else:
+            subject, hero_prop = "eyes", None
 
     # Framing: parsed shot_type wins; keywords only refine macro/top-down/low.
     small_prop = hero_prop in ("torn_map", "bone_hand_lock", "spike_trap", "curse_tablet", "glowing_eyes")
@@ -937,7 +978,7 @@ def parse_shot_intent(block_text: str, shot_type: Optional[str] = None) -> dict:
     # Phase 8 full-frame fx overlays: emitted here from the cue text so the
     # renderer can draw them even when the shot has no object hero (smoke /
     # collapse subjects), and alongside a hero (burning map, green glow).
-    if any(k in text for k in ("khói", "smoke", "bốc khói", "luồng khói")):
+    if any(k in text for k in ("khói", "smoke", "bốc khói", "luồng khói")) and not _breath_only:
         fx.append("black_smoke")
     if any(k in text for k in ("sụp đổ", "collapse", "collapsing", "crumbling", "đổ sập", "sập đổ")):
         fx.append("collapse")
@@ -1456,8 +1497,12 @@ def _infer_best_theme(raw_theme: str, bg_desc: str, narration: str, title: str =
         ("living_room", ("living room", "sofa", "couch", "coffee table", "phòng khách", "ghế sofa")),
         ("dining_room", ("dining room", "dinner table", "empty plate", "bàn ăn", "phòng ăn", "bữa tối")),
         ("supermarket_pizza", ("pizza", "supermarket", "grocery", "aisle", "cashier", "restaurant", "burger", "siêu thị", "tiệm pizza", "quán ăn")),
-        ("outer_space", ("outer space", "orbit", "planet", "astronaut", "mars", "galaxy", "rocket", "vũ trụ", "ngoài không gian")),
-        ("sky_clouds", ("clouds", "freefall", "falling from sky", "airplane", "parachute", "tầng mây", "rơi tự do")),
+        ("outer_space", ("outer space", "orbit", "planet", "astronaut", "mars", "galaxy", "rocket", "vũ trụ", "ngoài không gian", "black hole", "starfield", "lỗ đen", "space station", "trạm vũ trụ")),
+        # QA Round 1: sky_clouds was matched before every specific theme
+        # below it, so any background mentioning "clouds" (storm clouds
+        # over a cyberpunk city, a castle, a glacier) became a sky preset.
+        # The generic sky_clouds / city_street rules now live at the end
+        # of this list (specific themes win).
         ("science_lab", ("laboratory", "microscope", "beaker", "test tube", "scientist", "phòng thí nghiệm")),
         ("work_office", ("office", "laptop", "computer desk", "workplace", "boardroom", "văn phòng", "bàn làm việc")),
         ("underground_bunker", ("bunker", "bomb shelter", "vault", "underground tunnel", "hầm trú ẩn", "dưới lòng đất")),
@@ -1470,14 +1515,22 @@ def _infer_best_theme(raw_theme: str, bg_desc: str, narration: str, title: str =
         # offline world recipe draws the actual sand/sea/cliff geometry.
         ("nature_park", ("shoreline", "island shore", "sea shore", "sandy beach", "tropical beach", "beach", "seaside cliff", "rocky cliff", "sea cliff", "ocean cliff", "cove", "bờ biển", "bãi biển", "bãi cát", "hòn đảo", "vách đá", "vịnh biển")),
         ("volcano_lava", ("volcano", "lava", "magma", "eruption", "núi lửa", "dung nham")),
-        ("arctic_snow", ("arctic", "glacier", "iceberg", "blizzard", "antarctica", "bắc cực", "nam cực", "bão tuyết")),
+        ("arctic_snow", ("arctic", "glacier", "iceberg", "blizzard", "antarctica", "bắc cực", "nam cực", "bão tuyết", "frozen", "ice tower", "ice city", "aurora", "thành phố băng", "băng giá")),
         ("ancient_ruins", ("pyramid", "pharaoh", "egypt", "sphinx", "ancient temple", "kim tự tháp", "ai cập", "đền cổ")),
+        # QA Round 1: no castle/medieval rule existed, so castle + dragon
+        # episodes fell through to sky_clouds / dramatic_void. There is
+        # no castle theme preset; ancient_ruins (stone temple) is the
+        # closest existing preset, and the offline castle recipe still
+        # draws the actual castle when it matches.
+        ("ancient_ruins", ("castle", "medieval", "throne", "knight", "dragon", "lâu đài", "hiệp sĩ", "rồng", "cung điện", "pháo đài", "drawbridge", "cầu kéo")),
         ("gym_fitness", ("gym", "workout", "treadmill", "dumbbell", "barbell", "phòng tập", "tập gym", "nâng tạ")),
         ("subway_train", ("subway", "metro train", "train station", "tàu điện", "nhà ga")),
         ("rooftop_skyline", ("rooftop", "skyscraper roof", "sân thượng")),
-        ("desert_heat", ("desert", "cactus", "sand dune", "sa mạc", "cát nóng")),
+        ("desert_heat", ("desert", "cactus", "sand dune", "sand dunes", "dunes", "đụn cát", "sa mạc", "cát nóng")),
         ("nature_park", ("park", "forest", "meadow", "mountain", "lake", "river", "công viên", "khu rừng", "bờ hồ")),
+        # Generic fallbacks, evaluated last (see sky_clouds note above).
         ("city_street", ("street", "city", "traffic", "sidewalk", "crosswalk", "downtown", "đường phố", "thành phố")),
+        ("sky_clouds", ("clouds", "freefall", "falling from sky", "airplane", "parachute", "tầng mây", "rơi tự do")),
     ]
 
     def _match_rule(txt: str) -> Optional[str]:
@@ -1542,7 +1595,7 @@ def infer_story_staging(scene: dict, topic: str = "", premise: Optional[str] = N
     cur_th = scene.get("world_theme")
     if cur_th == "science_lab" and not has_kw(f"{narr} {bg_desc}", ("laboratory", "lab", "microscope", "beaker", "test tube", "scientist", "phòng thí nghiệm")):
         scene["world_theme"] = "arctic_snow" if has_kw(topic, ("everest", "mountain", "snow", "ice", "núi")) else "dramatic_void"
-    elif cur_th == "outer_space" and not has_kw(f"{narr} {bg_desc}", ("outer space", "orbit", "astronaut", "mars", "galaxy", "rocket", "spacecraft", "vũ trụ", "ngoài không gian")):
+    elif cur_th == "outer_space" and not has_kw(f"{narr} {bg_desc}", ("outer space", "orbit", "astronaut", "mars", "galaxy", "rocket", "spacecraft", "vũ trụ", "ngoài không gian", "black hole", "starfield", "lỗ đen", "space station", "trạm vũ trụ", "phi hành gia", "helmet", "mũ bảo hiểm", "earth", "trái đất")):
         scene["world_theme"] = "arctic_snow" if has_kw(topic, ("everest", "mountain", "snow", "ice", "núi")) else "sky_clouds"
 
     # Keep balcony / chest-muscle growth coherent with everyday rooms instead of sci-fi labs
