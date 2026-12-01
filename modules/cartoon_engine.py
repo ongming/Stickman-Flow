@@ -60,6 +60,7 @@ WORLD_THEMES = {
     "server_datacenter": "Trung tâm Dữ liệu & AI",
     "haunted_mansion": "Biệt thự cổ ma ám (Gothic)",
     "pitch_black_void": "Bóng tối đèn pin nghẹt thở",
+    "steampunk_city": "Thành phố hơi nước Steampunk",
 }
 
 INDOOR_THEMES = frozenset({
@@ -188,6 +189,7 @@ WORLD_STAGE_PROFILES = {
     "cellular_micro":    {"floor_y": 0.79, "rim": (45, 212, 191),  "rim_alpha": 0.45, "light_dir": 0.1,  "fg_ring": (19, 78, 74)},
     "volcano_lava":      {"floor_y": 0.76, "rim": (251, 146, 60),  "rim_alpha": 0.48, "light_dir": 0.0,  "fg_ring": (124, 45, 18)},
     "underwater_ocean":  {"floor_y": 0.76, "rim": (56, 189, 248),  "rim_alpha": 0.42, "light_dir": 0.0,  "fg_ring": (12, 74, 110)},
+    "steampunk_city":    {"floor_y": 0.76, "rim": (245, 158, 11),  "rim_alpha": 0.34, "light_dir": 0.3,  "fg_ring": (69, 36, 3)},
     "cyberpunk_alley":   {"floor_y": 0.76, "rim": (236, 72, 153),  "rim_alpha": 0.44, "light_dir": -0.5, "fg_ring": (49, 16, 66)},
     "science_lab":       {"floor_y": 0.75, "rim": (34, 211, 238),  "rim_alpha": 0.34, "light_dir": -0.4, "fg_ring": (15, 23, 42)},
     "hospital_room":     {"floor_y": 0.75, "rim": (186, 230, 253), "rim_alpha": 0.28, "light_dir": 0.4,  "fg_ring": (15, 23, 42)},
@@ -1124,6 +1126,8 @@ def _resolve_scene_vfx(scene: dict) -> str:
         return "danger_pulse"
     if theme == "underwater_ocean":
         return "underwater_rays"
+    if theme == "steampunk_city":
+        return "smoke_mist"
     if theme in ("cyberpunk_alley", "science_lab"):
         return "cyber_matrix"
     if theme in ("city_street", "rooftop_skyline", "bedroom_night"):
@@ -1533,7 +1537,13 @@ def _apply_25d_rim_and_fg(
         al = int(prof["rim_alpha"] * 120)
         if actor_mode != "hidden" and not is_horiz_anim:
             r_halo = 155 * s * s_scale
-            od.ellipse([ax - r_halo, ay - 220 * s * s_scale, ax + r_halo, ay + 120 * s * s_scale], outline=(rr, rg, rb, al), width=max(4, int(14 * s)))
+            # Fidelity Round 2: the old ellipse top (ay-220u) sat ABOVE
+            # the head top (ay-246u is the head top, head centre
+            # ay-187u, chin ay-128u), so its top arc crossed every
+            # forehead. The ring is now body-only: its top (ay-100u)
+            # stays below the chin with margin for head bob, so no arc
+            # can intersect the head at any scale or pose offset.
+            od.ellipse([ax - r_halo, ay - 100 * s * s_scale, ax + r_halo, ay + 120 * s * s_scale], outline=(rr, rg, rb, al), width=max(4, int(14 * s)))
         fr, fg_c, fb = prof.get("fg_ring") or (12, 16, 30)
         bw = int(34 * s)
         od.rectangle([0, 0, W, bw], fill=(fr, fg_c, fb, 78))

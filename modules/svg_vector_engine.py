@@ -108,6 +108,8 @@ def _detect_lighting_mood(scene: Optional[dict], theme: str) -> str:
         return "cyber_neon"
     if theme in ("volcano_lava", "underground_bunker"):
         return "red_emergency"
+    if theme == "steampunk_city":
+        return "storm_overcast"
     if theme == "desert_heat":
         return "golden_sunset"
     return "day_sunny"
@@ -783,6 +785,21 @@ _HERO_ALIAS_QUERY_WORDS = {
     "treasure_chest": ("chest", "treasure", "gold", "coin"),
     "fire_dragon": ("dragon", "rồng"),
     "time_crystal": ("crystal", "tinh thể"),
+    # Fidelity Round 2: same-subject focal props/assets must not
+    # duplicate the new heroes (e.g. a whale sprite next to the whale
+    # hero, a balloon sprite next to the airship hero).
+    "whale": ("whale", "cá voi"),
+    "lava_golem": ("golem", "lava golem"),
+    "airship": ("airship", "balloon", "khinh khí cầu", "blimp", "zeppelin"),
+    "clockwork_robot": ("robot", "người máy"),
+    "pearl": ("pearl", "ngọc trai"),
+    "dino_egg": ("egg", "trứng"),
+    "dino_nest": ("nest", "tổ"),
+    "sunken_dome": ("dome", "vòm", "sunken city"),
+    "floating_island": ("floating island", "đảo bay"),
+    "wind_jewel": ("wind jewel", "ngọc gió", "jewel"),
+    "fire_crystal": ("fire crystal", "tinh thể lửa", "crystal"),
+    "clockwork_jewel": ("clockwork jewel", "ngọc đồng hồ", "jewel"),
 }
 
 # Subjects whose shot is carried by the actor / the fx overlay: any stray
@@ -956,10 +973,24 @@ def _fx_fragment(token: str, rng: random.Random) -> str:
             f'<polygon points="{cx},{cy} {cx + 52},{cy - 34} {cx + 96},{cy + 18} {cx + 40},{cy + 62}" fill="#475569" stroke="{INK}" stroke-width="5"/>'
             for cx, cy in ((180, 620), (760, 480), (480, 820), (880, 900), (300, 1080), (640, 1180))
         )
+        # Fidelity Round 2: the old fragment read as a thin zigzag +
+        # water. Bigger falling boulders, thicker cracks, dust puffs so
+        # the break-up is unmistakable. The #0369a1 strip + wave lines
+        # stay (pinned by test_phase8 S09 collapse check).
+        big_rocks = "".join(
+            f'<polygon points="{cx},{cy} {cx + 110},{cy - 70} {cx + 200},{cy + 40} {cx + 80},{cy + 130}" fill="#334155" stroke="{INK}" stroke-width="7" stroke-linejoin="round"/>'
+            f'<polygon points="{cx + 30},{cy + 20} {cx + 90},{cy - 10} {cx + 130},{cy + 40} {cx + 60},{cy + 80}" fill="#64748b" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+            for cx, cy in ((120, 380), (700, 240), (380, 980))
+        )
         inner = (
-            '<polyline points="60,80 300,520 240,900 520,1320 460,1700" fill="none" stroke="#0f172a" stroke-width="11" stroke-opacity="0.85"/>'
-            '<polyline points="1020,140 780,560 860,940 580,1340 640,1720" fill="none" stroke="#0f172a" stroke-width="8" stroke-opacity="0.8"/>'
-            '<polyline points="540,0 500,420 580,820 520,1240" fill="none" stroke="#0f172a" stroke-width="6" stroke-opacity="0.7"/>'
+            '<polyline points="60,80 300,520 240,900 520,1320 460,1700" fill="none" stroke="#0f172a" stroke-width="16" stroke-opacity="0.9"/>'
+            '<polyline points="1020,140 780,560 860,940 580,1340 640,1720" fill="none" stroke="#0f172a" stroke-width="12" stroke-opacity="0.85"/>'
+            '<polyline points="540,0 500,420 580,820 520,1240" fill="none" stroke="#0f172a" stroke-width="9" stroke-opacity="0.75"/>'
+            '<polyline points="200,240 420,700 360,1120 560,1500" fill="none" stroke="#0f172a" stroke-width="10" stroke-opacity="0.8"/>'
+            '<ellipse cx="300" cy="560" rx="120" ry="60" fill="#94a3b8" fill-opacity="0.45"/>'
+            '<ellipse cx="780" cy="520" rx="130" ry="62" fill="#94a3b8" fill-opacity="0.45"/>'
+            '<ellipse cx="520" cy="1060" rx="150" ry="70" fill="#94a3b8" fill-opacity="0.4"/>'
+            + big_rocks
             + rocks
             + '<rect x="0" y="1620" width="1080" height="300" fill="#0369a1" fill-opacity="0.78"/>'
             '<path d="M0,1620 Q135,1580 270,1620 T540,1620 T810,1620 T1080,1620" fill="none" stroke="#e0f2fe" stroke-width="8" stroke-linecap="round"/>'
@@ -1382,6 +1413,270 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
             )
         )
         return _hero_group("time_crystal", int(680 * s), inner), int(680 * s)
+    if hero_prop == "whale":
+        # Fidelity Round 2: giant whale — long body, tail fluke, fin,
+        # eye, spout + bubbles. Reads as WHALE, not a fish or a ship.
+        x, y = cx, cy
+        inner = (
+            f'<ellipse cx="{x}" cy="{y + 320 * s:.0f}" rx="{420 * s:.0f}" ry="{40 * s:.0f}" fill="#05070e" fill-opacity="0.30"/>'
+            f'<path d="M{x - 400 * s:.0f},{y} Q{x - 380 * s:.0f},{y - 150 * s:.0f} {x - 120 * s:.0f},{y - 170 * s:.0f} L{x + 220 * s:.0f},{y - 120 * s:.0f} Q{x + 400 * s:.0f},{y - 80 * s:.0f} {x + 380 * s:.0f},{y + 40 * s:.0f} Q{x + 200 * s:.0f},{y + 170 * s:.0f} {x - 120 * s:.0f},{y + 150 * s:.0f} Q{x - 360 * s:.0f},{y + 120 * s:.0f} {x - 400 * s:.0f},{y} Z" fill="#1d4ed8" stroke="{INK}" stroke-width="7" stroke-linejoin="round"/>'
+            f'<path d="M{x - 360 * s:.0f},{y + 60 * s:.0f} Q{x},{y + 180 * s:.0f} {x + 330 * s:.0f},{y + 30 * s:.0f} Q{x + 180 * s:.0f},{y + 130 * s:.0f} {x - 120 * s:.0f},{y + 120 * s:.0f} Z" fill="#93c5fd" fill-opacity="0.55"/>'
+            f'<path d="M{x + 330 * s:.0f},{y - 60 * s:.0f} L{x + 470 * s:.0f},{y - 190 * s:.0f} Q{x + 430 * s:.0f},{y - 60 * s:.0f} {x + 470 * s:.0f},{y + 20 * s:.0f} Q{x + 380 * s:.0f},{y - 20 * s:.0f} {x + 330 * s:.0f},{y - 60 * s:.0f} Z" fill="#1e40af" stroke="{INK}" stroke-width="6" stroke-linejoin="round"/>'
+            f'<path d="M{x - 60 * s:.0f},{y + 110 * s:.0f} Q{x + 40 * s:.0f},{y + 240 * s:.0f} {x + 140 * s:.0f},{y + 190 * s:.0f} Q{x + 80 * s:.0f},{y + 120 * s:.0f} {x - 60 * s:.0f},{y + 110 * s:.0f} Z" fill="#1e40af" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+            f'<ellipse cx="{x - 280 * s:.0f}" cy="{y - 30 * s:.0f}" rx="{34 * s:.0f}" ry="{40 * s:.0f}" fill="#05070e"/>'
+            f'<circle cx="{x - 292 * s:.0f}" cy="{y - 44 * s:.0f}" r="{11 * s:.0f}" fill="#ffffff"/>'
+            f'<path d="M{x - 380 * s:.0f},{y + 40 * s:.0f} Q{x - 300 * s:.0f},{y + 90 * s:.0f} {x - 210 * s:.0f},{y + 55 * s:.0f}" fill="none" stroke="{INK}" stroke-width="5" stroke-linecap="round"/>'
+            f'<path d="M{x - 300 * s:.0f},{y - 150 * s:.0f} L{x - 330 * s:.0f},{y - 260 * s:.0f} M{x - 260 * s:.0f},{y - 155 * s:.0f} L{x - 250 * s:.0f},{y - 270 * s:.0f} M{x - 220 * s:.0f},{y - 150 * s:.0f} L{x - 180 * s:.0f},{y - 250 * s:.0f}" fill="none" stroke="#bae6fd" stroke-width="9" stroke-linecap="round"/>'
+            + "".join(
+                f'<circle cx="{x + dx * s:.0f}" cy="{y + dy * s:.0f}" r="{r * s:.0f}" fill="#e0f2fe" fill-opacity="0.8" stroke="#7dd3fc" stroke-width="3"/>'
+                for dx, dy, r in ((-310, -300, 22), (-250, -320, 16), (-190, -290, 13), (330, -230, 16), (390, -270, 12))
+            )
+        )
+        return _hero_group("whale", int(900 * s), inner), int(900 * s)
+    if hero_prop == "lava_golem":
+        # Fidelity Round 2: lava golem — stacked rock blocks, molten
+        # cracks, glowing core and eyes. Reads as a GOLEM, not a rock.
+        x, y = cx, cy
+        inner = (
+            f'<ellipse cx="{x}" cy="{y + 330 * s:.0f}" rx="{360 * s:.0f}" ry="{42 * s:.0f}" fill="#05070e" fill-opacity="0.35"/>'
+            f'<polygon points="{x - 260 * s:.0f},{y + 300 * s:.0f} {x - 300 * s:.0f},{y - 40 * s:.0f} {x - 180 * s:.0f},{y - 120 * s:.0f} {x - 140 * s:.0f},{y + 300 * s:.0f}" fill="#44403c" stroke="{INK}" stroke-width="7" stroke-linejoin="round"/>'
+            f'<polygon points="{x + 260 * s:.0f},{y + 300 * s:.0f} {x + 300 * s:.0f},{y - 40 * s:.0f} {x + 180 * s:.0f},{y - 120 * s:.0f} {x + 140 * s:.0f},{y + 300 * s:.0f}" fill="#44403c" stroke="{INK}" stroke-width="7" stroke-linejoin="round"/>'
+            f'<polygon points="{x - 210 * s:.0f},{y + 120 * s:.0f} {x - 230 * s:.0f},{y - 160 * s:.0f} {x + 230 * s:.0f},{y - 160 * s:.0f} {x + 210 * s:.0f},{y + 120 * s:.0f} {x + 120 * s:.0f},{y + 300 * s:.0f} {x - 120 * s:.0f},{y + 300 * s:.0f} Z" fill="#57534e" stroke="{INK}" stroke-width="7" stroke-linejoin="round"/>'
+            f'<polygon points="{x - 120 * s:.0f},{y - 40 * s:.0f} {x},{y + 60 * s:.0f} {x + 120 * s:.0f},{y - 40 * s:.0f} {x},{y - 140 * s:.0f}" fill="#f97316" stroke="#fde68a" stroke-width="5" stroke-linejoin="round"/>'
+            f'<polygon points="{x - 60 * s:.0f},{y - 40 * s:.0f} {x},{y + 10 * s:.0f} {x + 60 * s:.0f},{y - 40 * s:.0f} {x},{y - 90 * s:.0f}" fill="#fde047"/>'
+            f'<polyline points="{x - 200 * s:.0f},{y - 120 * s:.0f} {x - 150 * s:.0f},{y - 60 * s:.0f} {x - 190 * s:.0f},{y + 10 * s:.0f}" fill="none" stroke="#f97316" stroke-width="8" stroke-linecap="round"/>'
+            f'<polyline points="{x + 200 * s:.0f},{y - 120 * s:.0f} {x + 150 * s:.0f},{y - 50 * s:.0f} {x + 195 * s:.0f},{y + 20 * s:.0f}" fill="none" stroke="#f97316" stroke-width="8" stroke-linecap="round"/>'
+            f'<polyline points="{x - 90 * s:.0f},{y + 180 * s:.0f} {x - 40 * s:.0f},{y + 230 * s:.0f} {x - 80 * s:.0f},{y + 280 * s:.0f}" fill="none" stroke="#f97316" stroke-width="7" stroke-linecap="round"/>'
+            f'<polygon points="{x - 130 * s:.0f},{y - 160 * s:.0f} {x + 130 * s:.0f},{y - 160 * s:.0f} {x + 110 * s:.0f},{y - 300 * s:.0f} {x - 110 * s:.0f},{y - 300 * s:.0f} Z" fill="#44403c" stroke="{INK}" stroke-width="7" stroke-linejoin="round"/>'
+            f'<polygon points="{x - 110 * s:.0f},{y - 300 * s:.0f} {x + 110 * s:.0f},{y - 300 * s:.0f} {x + 60 * s:.0f},{y - 370 * s:.0f} {x - 60 * s:.0f},{y - 370 * s:.0f} Z" fill="#57534e" stroke="{INK}" stroke-width="6" stroke-linejoin="round"/>'
+            f'<ellipse cx="{x - 55 * s:.0f}" cy="{y - 230 * s:.0f}" rx="{30 * s:.0f}" ry="{20 * s:.0f}" fill="#fde047" stroke="{INK}" stroke-width="4"/>'
+            f'<ellipse cx="{x + 55 * s:.0f}" cy="{y - 230 * s:.0f}" rx="{30 * s:.0f}" ry="{20 * s:.0f}" fill="#fde047" stroke="{INK}" stroke-width="4"/>'
+            f'<polyline points="{x - 40 * s:.0f},{y - 180 * s:.0f} {x},{y - 165 * s:.0f} {x + 40 * s:.0f},{y - 180 * s:.0f}" fill="none" stroke="#f97316" stroke-width="7" stroke-linecap="round"/>'
+            f'<polygon points="{x - 300 * s:.0f},{y - 190 * s:.0f} {x - 210 * s:.0f},{y - 240 * s:.0f} {x - 250 * s:.0f},{y - 130 * s:.0f}" fill="#78716c" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+            f'<polygon points="{x + 300 * s:.0f},{y - 190 * s:.0f} {x + 210 * s:.0f},{y - 240 * s:.0f} {x + 250 * s:.0f},{y - 130 * s:.0f}" fill="#78716c" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+        )
+        return _hero_group("lava_golem", int(760 * s), inner), int(760 * s)
+    if hero_prop == "airship":
+        # Fidelity Round 2: steam airship — envelope, gondola, fins,
+        # propellers, portholes. Balloon + gondola = AIRSHIP, not a plane.
+        x, y = cx, cy
+        inner = (
+            f'<ellipse cx="{x}" cy="{y - 120 * s:.0f}" rx="{420 * s:.0f}" ry="{180 * s:.0f}" fill="#b45309" stroke="{INK}" stroke-width="7"/>'
+            f'<ellipse cx="{x}" cy="{y - 150 * s:.0f}" rx="{400 * s:.0f}" ry="{150 * s:.0f}" fill="#d97706" fill-opacity="0.55"/>'
+            f'<path d="M{x - 420 * s:.0f},{y - 120 * s:.0f} Q{x},{y - 320 * s:.0f} {x + 420 * s:.0f},{y - 120 * s:.0f}" fill="none" stroke="#92400e" stroke-width="6"/>'
+            + "".join(
+                f'<line x1="{x + dx * s:.0f}" y1="{y - 285 * s:.0f}" x2="{x + dx * s:.0f}" y2="{y + 45 * s:.0f}" stroke="#92400e" stroke-width="5"/>'
+                for dx in (-210, 0, 210)
+            )
+            + "".join(
+                f'<circle cx="{x + dx * s:.0f}" cy="{y - 120 * s:.0f}" r="{26 * s:.0f}" fill="#fef3c7" stroke="{INK}" stroke-width="4"/>'
+                for dx in (-280, -140, 140, 280)
+            )
+            + f'<polygon points="{x + 380 * s:.0f},{y - 200 * s:.0f} {x + 470 * s:.0f},{y - 260 * s:.0f} {x + 460 * s:.0f},{y - 120 * s:.0f} {x + 380 * s:.0f},{y - 90 * s:.0f}" fill="#78350f" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+            f'<polygon points="{x + 380 * s:.0f},{y - 40 * s:.0f} {x + 470 * s:.0f},{y + 20 * s:.0f} {x + 460 * s:.0f},{y + 60 * s:.0f} {x + 380 * s:.0f},{y + 50 * s:.0f}" fill="#78350f" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+            f'<line x1="{x - 90 * s:.0f}" y1="{y + 55 * s:.0f}" x2="{x - 90 * s:.0f}" y2="{y + 170 * s:.0f}" stroke="{INK}" stroke-width="6"/>'
+            f'<line x1="{x + 90 * s:.0f}" y1="{y + 55 * s:.0f}" x2="{x + 90 * s:.0f}" y2="{y + 170 * s:.0f}" stroke="{INK}" stroke-width="6"/>'
+            f'<polygon points="{x - 170 * s:.0f},{y + 170 * s:.0f} {x + 170 * s:.0f},{y + 170 * s:.0f} {x + 130 * s:.0f},{y + 290 * s:.0f} {x - 130 * s:.0f},{y + 290 * s:.0f} Z" fill="#78350f" stroke="{INK}" stroke-width="6" stroke-linejoin="round"/>'
+            f'<rect x="{x - 150 * s:.0f}" y="{y + 190 * s:.0f}" width="{300 * s:.0f}" height="{60 * s:.0f}" fill="#92400e" stroke="{INK}" stroke-width="4"/>'
+            + "".join(
+                f'<circle cx="{x + dx * s:.0f}" cy="{y + 220 * s:.0f}" r="{20 * s:.0f}" fill="#fef3c7" stroke="{INK}" stroke-width="4"/>'
+                for dx in (-100, 0, 100)
+            )
+            + f'<circle cx="{x - 210 * s:.0f}" cy="{y + 230 * s:.0f}" r="{34 * s:.0f}" fill="none" stroke="{INK}" stroke-width="5"/>'
+            f'<line x1="{x - 210 * s:.0f}" y1="{y + 190 * s:.0f}" x2="{x - 210 * s:.0f}" y2="{y + 270 * s:.0f}" stroke="{INK}" stroke-width="6" stroke-linecap="round"/>'
+            f'<line x1="{x - 250 * s:.0f}" y1="{y + 230 * s:.0f}" x2="{x - 170 * s:.0f}" y2="{y + 230 * s:.0f}" stroke="{INK}" stroke-width="6" stroke-linecap="round"/>'
+            f'<circle cx="{x + 210 * s:.0f}" cy="{y + 230 * s:.0f}" r="{34 * s:.0f}" fill="none" stroke="{INK}" stroke-width="5"/>'
+            f'<line x1="{x + 210 * s:.0f}" y1="{y + 190 * s:.0f}" x2="{x + 210 * s:.0f}" y2="{y + 270 * s:.0f}" stroke="{INK}" stroke-width="6" stroke-linecap="round"/>'
+            f'<line x1="{x + 170 * s:.0f}" y1="{y + 230 * s:.0f}" x2="{x + 250 * s:.0f}" y2="{y + 230 * s:.0f}" stroke="{INK}" stroke-width="6" stroke-linecap="round"/>'
+            f'<circle cx="{x + 230 * s:.0f}" cy="{y + 330 * s:.0f}" r="{22 * s:.0f}" fill="#e7e5e4" fill-opacity="0.7"/>'
+            f'<circle cx="{x + 270 * s:.0f}" cy="{y + 360 * s:.0f}" r="{15 * s:.0f}" fill="#e7e5e4" fill-opacity="0.6"/>'
+        )
+        return _hero_group("airship", int(900 * s), inner), int(900 * s)
+    if hero_prop == "clockwork_robot":
+        # Fidelity Round 2: clockwork robot — brass body, gear chest,
+        # rivets, glowing eyes, antenna. Brass + gears = CLOCKWORK ROBOT.
+        x, y = cx, cy
+        gear = "".join(
+            f'<rect x="{x + 95 * s * math.cos(a) - 14 * s:.0f}" y="{y - 20 * s + 95 * s * math.sin(a) - 14 * s:.0f}" width="{28 * s:.0f}" height="{28 * s:.0f}" fill="#d97706" stroke="{INK}" stroke-width="3" transform="rotate({math.degrees(a):.0f} {x + 95 * s * math.cos(a):.0f} {y - 20 * s + 95 * s * math.sin(a):.0f})"/>'
+            for a in (0, math.pi / 4, math.pi / 2, 3 * math.pi / 4, math.pi, 5 * math.pi / 4, 3 * math.pi / 2, 7 * math.pi / 4)
+        )
+        inner = (
+            f'<ellipse cx="{x}" cy="{y + 320 * s:.0f}" rx="{300 * s:.0f}" ry="{36 * s:.0f}" fill="#05070e" fill-opacity="0.30"/>'
+            f'<line x1="{x}" y1="{y - 340 * s:.0f}" x2="{x}" y2="{y - 260 * s:.0f}" stroke="{INK}" stroke-width="6"/>'
+            f'<circle cx="{x}" cy="{y - 360 * s:.0f}" r="{26 * s:.0f}" fill="#f59e0b" stroke="{INK}" stroke-width="5"/>'
+            f'<rect x="{x - 130 * s:.0f}" y="{y - 260 * s:.0f}" width="{260 * s:.0f}" height="{180 * s:.0f}" rx="{28 * s:.0f}" fill="#b45309" stroke="{INK}" stroke-width="7"/>'
+            f'<rect x="{x - 100 * s:.0f}" y="{y - 230 * s:.0f}" width="{200 * s:.0f}" height="{120 * s:.0f}" rx="{18 * s:.0f}" fill="#92400e" stroke="{INK}" stroke-width="4"/>'
+            f'<ellipse cx="{x - 55 * s:.0f}" cy="{y - 170 * s:.0f}" rx="{28 * s:.0f}" ry="{20 * s:.0f}" fill="#fde047" stroke="{INK}" stroke-width="4"/>'
+            f'<ellipse cx="{x + 55 * s:.0f}" cy="{y - 170 * s:.0f}" rx="{28 * s:.0f}" ry="{20 * s:.0f}" fill="#fde047" stroke="{INK}" stroke-width="4"/>'
+            f'<polyline points="{x - 40 * s:.0f},{y - 120 * s:.0f} {x},{y - 105 * s:.0f} {x + 40 * s:.0f},{y - 120 * s:.0f}" fill="none" stroke="{INK}" stroke-width="5" stroke-linecap="round"/>'
+            + gear
+            + f'<circle cx="{x}" cy="{y - 20 * s:.0f}" r="{72 * s:.0f}" fill="#f59e0b" stroke="{INK}" stroke-width="6"/>'
+            f'<circle cx="{x}" cy="{y - 20 * s:.0f}" r="{44 * s:.0f}" fill="#fde68a" stroke="{INK}" stroke-width="4"/>'
+            f'<line x1="{x}" y1="{y - 20 * s:.0f}" x2="{x}" y2="{y - 52 * s:.0f}" stroke="{INK}" stroke-width="5" stroke-linecap="round"/>'
+            f'<line x1="{x}" y1="{y - 20 * s:.0f}" x2="{x + 26 * s:.0f}" y2="{y - 6 * s:.0f}" stroke="{INK}" stroke-width="5" stroke-linecap="round"/>'
+            f'<rect x="{x - 170 * s:.0f}" y="{y - 60 * s:.0f}" width="{340 * s:.0f}" height="{230 * s:.0f}" rx="{24 * s:.0f}" fill="#b45309" stroke="{INK}" stroke-width="7"/>'
+            f'<rect x="{x - 140 * s:.0f}" y="{y - 30 * s:.0f}" width="{280 * s:.0f}" height="{90 * s:.0f}" rx="{14 * s:.0f}" fill="#78350f" stroke="{INK}" stroke-width="4"/>'
+            + "".join(
+                f'<circle cx="{x + dx * s:.0f}" cy="{y - 45 * s:.0f}" r="{9 * s:.0f}" fill="#fde68a" stroke="{INK}" stroke-width="3"/>'
+                f'<circle cx="{x + dx * s:.0f}" cy="{y + 155 * s:.0f}" r="{9 * s:.0f}" fill="#fde68a" stroke="{INK}" stroke-width="3"/>'
+                for dx in (-150, -50, 50, 150)
+            )
+            + f'<rect x="{x - 250 * s:.0f}" y="{y - 40 * s:.0f}" width="{70 * s:.0f}" height="{180 * s:.0f}" rx="{20 * s:.0f}" fill="#92400e" stroke="{INK}" stroke-width="6"/>'
+            f'<rect x="{x + 180 * s:.0f}" y="{y - 40 * s:.0f}" width="{70 * s:.0f}" height="{180 * s:.0f}" rx="{20 * s:.0f}" fill="#92400e" stroke="{INK}" stroke-width="6"/>'
+            f'<circle cx="{x - 215 * s:.0f}" cy="{y + 160 * s:.0f}" r="{34 * s:.0f}" fill="#d97706" stroke="{INK}" stroke-width="5"/>'
+            f'<circle cx="{x + 215 * s:.0f}" cy="{y + 160 * s:.0f}" r="{34 * s:.0f}" fill="#d97706" stroke="{INK}" stroke-width="5"/>'
+            f'<rect x="{x - 120 * s:.0f}" y="{y + 170 * s:.0f}" width="{90 * s:.0f}" height="{130 * s:.0f}" rx="{16 * s:.0f}" fill="#92400e" stroke="{INK}" stroke-width="6"/>'
+            f'<rect x="{x + 30 * s:.0f}" y="{y + 170 * s:.0f}" width="{90 * s:.0f}" height="{130 * s:.0f}" rx="{16 * s:.0f}" fill="#92400e" stroke="{INK}" stroke-width="6"/>'
+        )
+        return _hero_group("clockwork_robot", int(640 * s), inner), int(640 * s)
+    if hero_prop == "pearl":
+        # Fidelity Round 2: giant glowing pearl in an open clam shell.
+        x, y = cx, cy
+        inner = (
+            f'<ellipse cx="{x}" cy="{y + 300 * s:.0f}" rx="{380 * s:.0f}" ry="{46 * s:.0f}" fill="#05070e" fill-opacity="0.35"/>'
+            f'<circle cx="{x}" cy="{y - 60 * s:.0f}" r="{290 * s:.0f}" fill="#fef9c3" fill-opacity="0.20"/>'
+            f'<path d="M{x - 340 * s:.0f},{y + 240 * s:.0f} Q{x},{y + 60 * s:.0f} {x + 340 * s:.0f},{y + 240 * s:.0f} Q{x + 300 * s:.0f},{y + 330 * s:.0f} {x},{y + 330 * s:.0f} Q{x - 300 * s:.0f},{y + 330 * s:.0f} {x - 340 * s:.0f},{y + 240 * s:.0f} Z" fill="#7c3aed" stroke="{INK}" stroke-width="7" stroke-linejoin="round"/>'
+            f'<path d="M{x - 340 * s:.0f},{y + 240 * s:.0f} Q{x},{y + 120 * s:.0f} {x + 340 * s:.0f},{y + 240 * s:.0f}" fill="none" stroke="#c4b5fd" stroke-width="6"/>'
+            f'<circle cx="{x}" cy="{y - 60 * s:.0f}" r="{210 * s:.0f}" fill="#f8fafc" stroke="{INK}" stroke-width="6"/>'
+            f'<ellipse cx="{x - 70 * s:.0f}" cy="{y - 130 * s:.0f}" rx="{70 * s:.0f}" ry="{46 * s:.0f}" fill="#ffffff"/>'
+            f'<path d="M{x - 170 * s:.0f},{y + 60 * s:.0f} Q{x - 60 * s:.0f},{y + 150 * s:.0f} {x + 120 * s:.0f},{y + 40 * s:.0f}" fill="none" stroke="#e0e7ff" stroke-width="14" stroke-linecap="round"/>'
+            f'<path d="M{x + 120 * s:.0f},{y - 190 * s:.0f} Q{x + 170 * s:.0f},{y - 120 * s:.0f} {x + 90 * s:.0f},{y - 60 * s:.0f}" fill="none" stroke="#c4b5fd" stroke-width="10" stroke-linecap="round"/>'
+            + "".join(
+                f'<polygon points="{px},{py - 24 * s:.0f} {px + 7 * s:.0f},{py - 7 * s:.0f} {px + 24 * s:.0f},{py:.0f} {px + 7 * s:.0f},{py + 7 * s:.0f} {px},{py + 24 * s:.0f} {px - 7 * s:.0f},{py + 7 * s:.0f} {px - 24 * s:.0f},{py:.0f} {px - 7 * s:.0f},{py - 7 * s:.0f}" fill="#fef9c3"/>'
+                for px, py in ((x - 260 * s, y - 220 * s), (x + 260 * s, y - 180 * s), (x + 210 * s, y + 120 * s))
+            )
+        )
+        return _hero_group("pearl", int(640 * s), inner), int(640 * s)
+    if hero_prop == "dino_egg":
+        # Fidelity Round 2: one giant speckled dinosaur egg on a straw nest.
+        x, y = cx, cy
+        inner = (
+            f'<ellipse cx="{x}" cy="{y + 300 * s:.0f}" rx="{330 * s:.0f}" ry="{44 * s:.0f}" fill="#05070e" fill-opacity="0.35"/>'
+            f'<path d="M{x - 300 * s:.0f},{y + 230 * s:.0f} Q{x},{y + 330 * s:.0f} {x + 300 * s:.0f},{y + 230 * s:.0f}" fill="none" stroke="#a16207" stroke-width="16" stroke-linecap="round"/>'
+            f'<path d="M{x - 260 * s:.0f},{y + 250 * s:.0f} Q{x},{y + 340 * s:.0f} {x + 260 * s:.0f},{y + 250 * s:.0f}" fill="none" stroke="#ca8a04" stroke-width="12" stroke-linecap="round"/>'
+            f'<ellipse cx="{x}" cy="{y - 40 * s:.0f}" rx="{180 * s:.0f}" ry="{260 * s:.0f}" fill="#fef3c7" stroke="{INK}" stroke-width="7"/>'
+            f'<ellipse cx="{x - 50 * s:.0f}" cy="{y - 130 * s:.0f}" rx="{46 * s:.0f}" ry="{80 * s:.0f}" fill="#ffffff" fill-opacity="0.85"/>'
+            f'<polyline points="{x - 90 * s:.0f},{y - 240 * s:.0f} {x - 50 * s:.0f},{y - 170 * s:.0f} {x - 110 * s:.0f},{y - 100 * s:.0f}" fill="none" stroke="{INK}" stroke-width="5" stroke-linecap="round"/>'
+            f'<polyline points="{x + 80 * s:.0f},{y - 200 * s:.0f} {x + 40 * s:.0f},{y - 130 * s:.0f} {x + 100 * s:.0f},{y - 60 * s:.0f}" fill="none" stroke="{INK}" stroke-width="5" stroke-linecap="round"/>'
+            + "".join(
+                f'<ellipse cx="{x + dx * s:.0f}" cy="{y + dy * s:.0f}" rx="{26 * s:.0f}" ry="{18 * s:.0f}" fill="#a16207"/>'
+                for dx, dy in ((-110, 40), (90, 90), (-30, 130), (120, -40), (-130, -80))
+            )
+            + f'<circle cx="{x}" cy="{y - 40 * s:.0f}" r="{250 * s:.0f}" fill="#fde047" fill-opacity="0.14"/>'
+        )
+        return _hero_group("dino_egg", int(620 * s), inner), int(620 * s)
+    if hero_prop == "dino_nest":
+        # Fidelity Round 2: straw nest holding three dinosaur eggs.
+        x, y = cx, cy
+        eggs = ""
+        for ex, ey, erx, ery in ((-170, -60, 105, 150), (0, -110, 125, 175), (175, -55, 100, 145)):
+            eggs += (
+                f'<ellipse cx="{x + ex * s:.0f}" cy="{y + ey * s:.0f}" rx="{erx * s:.0f}" ry="{ery * s:.0f}" fill="#fef3c7" stroke="{INK}" stroke-width="6"/>'
+                f'<ellipse cx="{x + (ex - 30) * s:.0f}" cy="{y + (ey - 45) * s:.0f}" rx="{30 * s:.0f}" ry="{52 * s:.0f}" fill="#ffffff" fill-opacity="0.85"/>'
+                f'<ellipse cx="{x + (ex + 40) * s:.0f}" cy="{y + (ey + 50) * s:.0f}" rx="{20 * s:.0f}" ry="{14 * s:.0f}" fill="#a16207"/>'
+            )
+        inner = (
+            f'<ellipse cx="{x}" cy="{y + 300 * s:.0f}" rx="{400 * s:.0f}" ry="{44 * s:.0f}" fill="#05070e" fill-opacity="0.35"/>'
+            + eggs
+            + f'<path d="M{x - 360 * s:.0f},{y + 150 * s:.0f} Q{x},{y + 340 * s:.0f} {x + 360 * s:.0f},{y + 150 * s:.0f}" fill="none" stroke="#a16207" stroke-width="22" stroke-linecap="round"/>'
+            f'<path d="M{x - 330 * s:.0f},{y + 180 * s:.0f} Q{x},{y + 320 * s:.0f} {x + 330 * s:.0f},{y + 180 * s:.0f}" fill="none" stroke="#ca8a04" stroke-width="14" stroke-linecap="round"/>'
+            f'<path d="M{x - 300 * s:.0f},{y + 210 * s:.0f} Q{x},{y + 310 * s:.0f} {x + 300 * s:.0f},{y + 210 * s:.0f}" fill="none" stroke="#92400e" stroke-width="10" stroke-linecap="round"/>'
+            + "".join(
+                f'<line x1="{x + dx * s:.0f}" y1="{y + 150 * s:.0f}" x2="{x + (dx + 40) * s:.0f}" y2="{y + 270 * s:.0f}" stroke="#78350f" stroke-width="7" stroke-linecap="round"/>'
+                for dx in (-320, -200, -80, 40, 160, 260)
+            )
+            + f'<path d="M{x - 380 * s:.0f},{y + 130 * s:.0f} Q{x - 330 * s:.0f},{y + 90 * s:.0f} {x - 300 * s:.0f},{y + 120 * s:.0f}" fill="none" stroke="#166534" stroke-width="9" stroke-linecap="round"/>'
+            f'<path d="M{x + 380 * s:.0f},{y + 130 * s:.0f} Q{x + 330 * s:.0f},{y + 90 * s:.0f} {x + 300 * s:.0f},{y + 120 * s:.0f}" fill="none" stroke="#166534" stroke-width="9" stroke-linecap="round"/>'
+        )
+        return _hero_group("dino_nest", int(780 * s), inner), int(780 * s)
+    if hero_prop == "sunken_dome":
+        # Fidelity Round 2: glass dome over a sunken crystal city.
+        x, y = cx, cy
+        inner = (
+            f'<ellipse cx="{x}" cy="{y + 300 * s:.0f}" rx="{400 * s:.0f}" ry="{42 * s:.0f}" fill="#05070e" fill-opacity="0.35"/>'
+            f'<path d="M{x - 360 * s:.0f},{y + 280 * s:.0f} L{x - 360 * s:.0f},{y + 40 * s:.0f} Q{x},{y - 380 * s:.0f} {x + 360 * s:.0f},{y + 40 * s:.0f} L{x + 360 * s:.0f},{y + 280 * s:.0f} Z" fill="#0c4a6e" stroke="{INK}" stroke-width="6"/>'
+            + "".join(
+                f'<rect x="{x + dx * s:.0f}" y="{y + dy * s:.0f}" width="{w * s:.0f}" height="{h * s:.0f}" fill="#e0f2fe" stroke="{INK}" stroke-width="4"/>'
+                for dx, dy, w, h in ((-280, 60, 90, 220), (-170, -40, 80, 320), (-70, 110, 100, 170), (50, -90, 80, 370), (150, 40, 90, 240), (250, 120, 70, 160))
+            )
+            + "".join(
+                f'<rect x="{x + dx * s:.0f}" y="{y + dy * s:.0f}" width="16" height="16" fill="#fde047"/>'
+                for dx, dy in ((-260, 90), (-260, 140), (-150, -10), (-150, 40), (-50, 140), (70, -60), (70, -10), (170, 70), (170, 120), (265, 150))
+            )
+            + f'<polygon points="{x - 40 * s:.0f},{y - 140 * s:.0f} {x + 40 * s:.0f},{y - 140 * s:.0f} {x + 15 * s:.0f},{y - 240 * s:.0f} {x - 15 * s:.0f},{y - 240 * s:.0f}" fill="#67e8f9" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+            f'<path d="M{x - 360 * s:.0f},{y + 40 * s:.0f} Q{x},{y - 380 * s:.0f} {x + 360 * s:.0f},{y + 40 * s:.0f} L{x + 360 * s:.0f},{y + 280 * s:.0f} L{x - 360 * s:.0f},{y + 280 * s:.0f} Z" fill="#bae6fd" fill-opacity="0.22" stroke="#e0f2fe" stroke-width="5"/>'
+            f'<path d="M{x - 260 * s:.0f},{y - 120 * s:.0f} Q{x - 160 * s:.0f},{y - 260 * s:.0f} {x - 60 * s:.0f},{y - 300 * s:.0f}" fill="none" stroke="#ffffff" stroke-width="16" stroke-linecap="round" stroke-opacity="0.75"/>'
+            f'<path d="M{x - 340 * s:.0f},{y + 280 * s:.0f} L{x + 340 * s:.0f},{y + 280 * s:.0f}" stroke="{INK}" stroke-width="8"/>'
+            + "".join(
+                f'<circle cx="{x + dx * s:.0f}" cy="{y + dy * s:.0f}" r="{r * s:.0f}" fill="#e0f2fe" fill-opacity="0.75" stroke="#7dd3fc" stroke-width="3"/>'
+                for dx, dy, r in ((-300, -320, 18), (-230, -360, 13), (240, -300, 16), (310, -350, 12), (60, -330, 14))
+            )
+        )
+        return _hero_group("sunken_dome", int(860 * s), inner), int(860 * s)
+    if hero_prop == "floating_island":
+        # Fidelity Round 2: floating island — grass top, rock underside,
+        # hanging roots, a falling water thread, cloud puffs.
+        x, y = cx, cy
+        inner = (
+            f'<path d="M{x - 340 * s:.0f},{y - 120 * s:.0f} L{x + 340 * s:.0f},{y - 120 * s:.0f} L{x + 220 * s:.0f},{y + 60 * s:.0f} L{x + 90 * s:.0f},{y + 260 * s:.0f} L{x},{y + 360 * s:.0f} L{x - 90 * s:.0f},{y + 260 * s:.0f} L{x - 220 * s:.0f},{y + 60 * s:.0f} Z" fill="#78716c" stroke="{INK}" stroke-width="7" stroke-linejoin="round"/>'
+            f'<path d="M{x - 340 * s:.0f},{y - 120 * s:.0f} L{x + 340 * s:.0f},{y - 120 * s:.0f} L{x + 260 * s:.0f},{y - 20 * s:.0f} L{x - 260 * s:.0f},{y - 20 * s:.0f} Z" fill="#65a30d" stroke="{INK}" stroke-width="6" stroke-linejoin="round"/>'
+            f'<ellipse cx="{x}" cy="{y - 120 * s:.0f}" rx="{340 * s:.0f}" ry="{52 * s:.0f}" fill="#84cc16" stroke="{INK}" stroke-width="5"/>'
+            f'<path d="M{x - 200 * s:.0f},{y + 10 * s:.0f} L{x + 200 * s:.0f},{y + 10 * s:.0f}" stroke="#57534e" stroke-width="6"/>'
+            f'<path d="M{x - 120 * s:.0f},{y + 110 * s:.0f} L{x + 120 * s:.0f},{y + 110 * s:.0f}" stroke="#57534e" stroke-width="6"/>'
+            f'<path d="M{x - 60 * s:.0f},{y + 220 * s:.0f} L{x + 60 * s:.0f},{y + 220 * s:.0f}" stroke="#57534e" stroke-width="6"/>'
+            f'<path d="M{x - 140 * s:.0f},{y + 60 * s:.0f} L{x - 120 * s:.0f},{y + 150 * s:.0f} M{x - 60 * s:.0f},{y + 60 * s:.0f} L{x - 70 * s:.0f},{y + 140 * s:.0f} M{x + 100 * s:.0f},{y + 60 * s:.0f} L{x + 120 * s:.0f},{y + 150 * s:.0f}" fill="none" stroke="#166534" stroke-width="6" stroke-linecap="round"/>'
+            f'<path d="M{x + 200 * s:.0f},{y - 100 * s:.0f} Q{x + 210 * s:.0f},{y + 80 * s:.0f} {x + 190 * s:.0f},{y + 220 * s:.0f}" fill="none" stroke="#7dd3fc" stroke-width="12" stroke-linecap="round" stroke-opacity="0.85"/>'
+            f'<line x1="{x - 120 * s:.0f}" y1="{y - 170 * s:.0f}" x2="{x - 120 * s:.0f}" y2="{y - 290 * s:.0f}" stroke="#78350f" stroke-width="10"/>'
+            f'<circle cx="{x - 120 * s:.0f}" cy="{y - 330 * s:.0f}" r="{70 * s:.0f}" fill="#166534" stroke="{INK}" stroke-width="5"/>'
+            f'<circle cx="{x - 165 * s:.0f}" cy="{y - 300 * s:.0f}" r="{42 * s:.0f}" fill="#22c55e" stroke="{INK}" stroke-width="4"/>'
+            f'<circle cx="{x - 80 * s:.0f}" cy="{y - 300 * s:.0f}" r="{42 * s:.0f}" fill="#22c55e" stroke="{INK}" stroke-width="4"/>'
+            f'<ellipse cx="{x - 330 * s:.0f}" cy="{y + 300 * s:.0f}" rx="{110 * s:.0f}" ry="{42 * s:.0f}" fill="#f8fafc" stroke="{INK}" stroke-width="4"/>'
+            f'<ellipse cx="{x + 330 * s:.0f}" cy="{y + 330 * s:.0f}" rx="{110 * s:.0f}" ry="{42 * s:.0f}" fill="#f8fafc" stroke="{INK}" stroke-width="4"/>'
+        )
+        return _hero_group("floating_island", int(800 * s), inner), int(800 * s)
+    if hero_prop in ("wind_jewel", "fire_crystal", "clockwork_jewel"):
+        # Fidelity Round 2: one gem geometry, three identities. The
+        # time_crystal keeps its emerald + clock-tick look; these are
+        # distinct heroes with their own colours and marks.
+        x, y = cx, cy
+        if hero_prop == "wind_jewel":
+            main, light, dark, glow, mark = "#38bdf8", "#bae6fd", "#0369a1", "#e0f2fe", "swirl"
+        elif hero_prop == "fire_crystal":
+            main, light, dark, glow, mark = "#ef4444", "#fca5a5", "#7f1d1d", "#fee2e2", "flame"
+        else:
+            main, light, dark, glow, mark = "#f59e0b", "#fde68a", "#78350f", "#fef3c7", "gear"
+        ticks = ""
+        if mark == "gear":
+            ticks = "".join(
+                f'<rect x="{x + 250 * s * math.cos(a) - 13 * s:.0f}" y="{y - 40 * s + 250 * s * math.sin(a) - 13 * s:.0f}" width="{26 * s:.0f}" height="{26 * s:.0f}" fill="{main}" stroke="{INK}" stroke-width="3" transform="rotate({math.degrees(a):.0f} {x + 250 * s * math.cos(a):.0f} {y - 40 * s + 250 * s * math.sin(a):.0f})"/>'
+                for a in (0, math.pi / 4, math.pi / 2, 3 * math.pi / 4, math.pi, 5 * math.pi / 4, 3 * math.pi / 2, 7 * math.pi / 4)
+            )
+            ticks += f'<circle cx="{x}" cy="{y - 40 * s:.0f}" r="{52 * s:.0f}" fill="{light}" stroke="{INK}" stroke-width="4"/><line x1="{x}" y1="{y - 40 * s:.0f}" x2="{x}" y2="{y - 76 * s:.0f}" stroke="{INK}" stroke-width="5" stroke-linecap="round"/><line x1="{x}" y1="{y - 40 * s:.0f}" x2="{x + 24 * s:.0f}" y2="{y - 28 * s:.0f}" stroke="{INK}" stroke-width="5" stroke-linecap="round"/>'
+        elif mark == "swirl":
+            ticks = (
+                f'<path d="M{x - 110 * s:.0f},{y - 40 * s:.0f} Q{x - 40 * s:.0f},{y - 120 * s:.0f} {x + 60 * s:.0f},{y - 70 * s:.0f} Q{x + 130 * s:.0f},{y - 30 * s:.0f} {x + 60 * s:.0f},{y + 20 * s:.0f} Q{x},{y + 60 * s:.0f} {x - 40 * s:.0f},{y + 10 * s:.0f}" fill="none" stroke="#ffffff" stroke-width="12" stroke-linecap="round"/>'
+                f'<path d="M{x - 190 * s:.0f},{y - 260 * s:.0f} Q{x - 90 * s:.0f},{y - 300 * s:.0f} {x - 20 * s:.0f},{y - 240 * s:.0f}" fill="none" stroke="{glow}" stroke-width="9" stroke-linecap="round"/>'
+                f'<path d="M{x + 140 * s:.0f},{y - 280 * s:.0f} Q{x + 230 * s:.0f},{y - 300 * s:.0f} {x + 260 * s:.0f},{y - 220 * s:.0f}" fill="none" stroke="{glow}" stroke-width="9" stroke-linecap="round"/>'
+            )
+        else:
+            ticks = (
+                f'<path d="M{x},{y - 260 * s:.0f} Q{x + 90 * s:.0f},{y - 180 * s:.0f} {x + 50 * s:.0f},{y - 80 * s:.0f} Q{x + 110 * s:.0f},{y - 140 * s:.0f} {x + 40 * s:.0f},{y - 20 * s:.0f} Q{x},{y + 40 * s:.0f} {x - 50 * s:.0f},{y - 60 * s:.0f} Q{x - 100 * s:.0f},{y - 160 * s:.0f} {x},{y - 260 * s:.0f} Z" fill="#f97316" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+                f'<circle cx="{x - 190 * s:.0f}" cy="{y + 160 * s:.0f}" r="{16 * s:.0f}" fill="#f97316"/>'
+                f'<circle cx="{x + 200 * s:.0f}" cy="{y + 120 * s:.0f}" r="{12 * s:.0f}" fill="#f97316"/>'
+            )
+        inner = (
+            f'<ellipse cx="{x}" cy="{y + 300 * s:.0f}" rx="{330 * s:.0f}" ry="{46 * s:.0f}" fill="#05070e" fill-opacity="0.45"/>'
+            f'<circle cx="{x}" cy="{y - 40 * s:.0f}" r="{270 * s:.0f}" fill="{main}" fill-opacity="0.18"/>'
+            + ticks
+            + f'<polygon points="{x - 220 * s:.0f},{y + 300 * s:.0f} {x + 220 * s:.0f},{y + 300 * s:.0f} {x + 165 * s:.0f},{y + 180 * s:.0f} {x - 165 * s:.0f},{y + 180 * s:.0f}" fill="#475569" stroke="{INK}" stroke-width="7"/>'
+            f'<polygon points="{x - 185 * s:.0f},{y + 180 * s:.0f} {x + 185 * s:.0f},{y + 180 * s:.0f} {x + 135 * s:.0f},{y + 90 * s:.0f} {x - 135 * s:.0f},{y + 90 * s:.0f}" fill="#64748b" stroke="{INK}" stroke-width="6"/>'
+            f'<polygon points="{x},{y - 420 * s:.0f} {x + 140 * s:.0f},{y - 140 * s:.0f} {x + 80 * s:.0f},{y + 90 * s:.0f} {x - 80 * s:.0f},{y + 90 * s:.0f} {x - 140 * s:.0f},{y - 140 * s:.0f}" fill="{main}" stroke="{INK}" stroke-width="7" stroke-linejoin="round"/>'
+            f'<polygon points="{x},{y - 420 * s:.0f} {x + 55 * s:.0f},{y - 140 * s:.0f} {x},{y + 90 * s:.0f} {x - 55 * s:.0f},{y - 140 * s:.0f}" fill="{light}" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+            f'<polygon points="{x},{y - 420 * s:.0f} {x + 140 * s:.0f},{y - 140 * s:.0f} {x + 80 * s:.0f},{y + 90 * s:.0f} {x},{y - 140 * s:.0f}" fill="{dark}" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+            f'<ellipse cx="{x}" cy="{y - 140 * s:.0f}" rx="{48 * s:.0f}" ry="{64 * s:.0f}" fill="#ffffff" fill-opacity="0.9"/>'
+            f'<circle cx="{x}" cy="{y - 140 * s:.0f}" r="{27 * s:.0f}" fill="#ffffff"/>'
+        )
+        return _hero_group(hero_prop, int(620 * s), inner), int(620 * s)
     # Fallback: generic wide hero (cliff + sun) for unknown hero_prop values.
     x, y = cx, cy
     inner = (
@@ -1530,7 +1825,7 @@ def _build_shot_intent_svg(scene: dict, theme: str, mood: str, rng: random.Rando
             if intent.get("subject") == "island":
                 parts.append(f'<polygon points="120,{floor_y - 170} 220,{floor_y - 330} 330,{floor_y - 190} 430,{floor_y - 170}" fill="#334155" stroke="{INK}" stroke-width="4"/>')
                 parts.append(f'<polygon points="700,{floor_y - 170} 810,{floor_y - 300} 930,{floor_y - 170}" fill="#1e293b" stroke="{INK}" stroke-width="4"/>')
-        ground_col = "#e7c27a" if theme == "nature_park" else ("#1e293b" if is_dark else "#94a3b8")
+        ground_col = "#e7c27a" if theme == "nature_park" else ("#78716c" if theme == "steampunk_city" else ("#1e293b" if is_dark else "#94a3b8"))
         parts.append(f'<rect x="0" y="{floor_y}" width="1080" height="{1920 - floor_y}" fill="{ground_col}" stroke="{INK}" stroke-width="6"/>')
         parts.append(f'<line x1="0" y1="{floor_y}" x2="1080" y2="{floor_y}" stroke="{INK}" stroke-width="6"/>')
 
@@ -1563,6 +1858,13 @@ def _build_shot_intent_svg(scene: dict, theme: str, mood: str, rng: random.Rando
         anchor = (float(scene.get("stickman_x", 0.5)) * 1080.0, float(scene.get("stickman_y", 0.67)) * 1920.0)
     except (TypeError, ValueError):
         anchor = None
+    if framing == "silhouette":
+        # Fidelity Round 2: the silhouette veil + rim halo are a
+        # BACKDROP for the hero, not a wash over it. Drawing them
+        # after the hero (the old order) faded the eyes/mass pale
+        # grey-pink. Same ordering as _build_recipe_hero_overlay.
+        parts.append('<rect x="0" y="0" width="1080" height="1920" fill="#03040a" fill-opacity="0.42"/>')
+        parts.append(f'<circle cx="{hero_cx}" cy="{hero_cy}" r="430" fill="#e2e8f0" fill-opacity="0.16"/>')
     if "green_glow" in overlay_fx:
         parts.append(_fx_fragment("green_glow", rng))
     frag, _hero_w = _hero_fragment(hero_prop, hero_cx, hero_cy, hero_s, rng, anchor=anchor)
@@ -1573,9 +1875,6 @@ def _build_shot_intent_svg(scene: dict, theme: str, mood: str, rng: random.Rando
             '<circle cx="150" cy="1500" r="430" fill="#0b1220" stroke="#141724" stroke-width="7"/>'
             '<path d="M-80,1920 Q60,1620 420,1700 L540,1920 Z" fill="#0b1220" stroke="#141724" stroke-width="6"/>'
         )
-    if framing == "silhouette":
-        parts.append('<rect x="0" y="0" width="1080" height="1920" fill="#03040a" fill-opacity="0.42"/>')
-        parts.append(f'<circle cx="{hero_cx}" cy="{hero_cy}" r="430" fill="#e2e8f0" fill-opacity="0.16"/>')
     for tok in ("black_smoke", "collapse", "burn_ash"):
         if tok in overlay_fx:
             parts.append(_fx_fragment(tok, rng))
@@ -1761,6 +2060,56 @@ def _build_scene_svg_core(scene: Optional[dict], theme: str) -> str:
             parts.append(f'<rect x="{dx}" y="1680" width="96" height="16" rx="6" fill="#facc15" fill-opacity="0.88"/>')
         return _svg_wrap(sky_defs, "\n".join(parts))
 
+    # ── 1b. STEAMPUNK CITY (Fidelity Round 2): foggy brick city, clock
+    # tower, gears, brass pipes, cobblestone street. Deliberately NO
+    # modern glass skyline and NO cars — those read as a modern city.
+    if theme == "steampunk_city":
+        ground_y = 1460
+        parts = [_svg_sky_backdrop("storm_overcast", rng, ground_y)]
+        # Distant brick rooftops + chimneys with smoke
+        parts.append(f'<path d="M0,1080 L0,700 L150,700 L150,620 L260,620 L260,780 L430,780 L430,600 L560,600 L560,740 L760,740 L760,640 L900,640 L900,780 L1080,780 L1080,1080 Z" fill="#57534e" stroke="{INK}" stroke-width="5"/>')
+        for chx, chy in ((200, 560), (500, 540), (830, 580)):
+            parts.append(f'<rect x="{chx}" y="{chy}" width="56" height="150" fill="#44403c" stroke="{INK}" stroke-width="4"/>')
+            parts.append(f'<ellipse cx="{chx + 28}" cy="{chy - 40}" rx="46" ry="30" fill="#d6d3d1" fill-opacity="0.55"/>')
+            parts.append(f'<ellipse cx="{chx + 48}" cy="{chy - 80}" rx="60" ry="36" fill="#d6d3d1" fill-opacity="0.45"/>')
+        # Clock tower (right of centre) with lit clock face
+        parts.append(f'<rect x="640" y="480" width="170" height="980" fill="#78350f" stroke="{INK}" stroke-width="6"/>')
+        parts.append(f'<polygon points="620,480 725,380 830,480" fill="#44403c" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>')
+        parts.append(f'<circle cx="725" cy="620" r="72" fill="#fef3c7" stroke="{INK}" stroke-width="6"/>')
+        parts.append(f'<line x1="725" y1="620" x2="725" y2="572" stroke="{INK}" stroke-width="6" stroke-linecap="round"/>')
+        parts.append(f'<line x1="725" y1="620" x2="758" y2="634" stroke="{INK}" stroke-width="6" stroke-linecap="round"/>')
+        for wy in (760, 900, 1040, 1180, 1320):
+            parts.append(f'<rect x="672" y="{wy}" width="52" height="70" fill="#fde68a" fill-opacity="0.85" stroke="{INK}" stroke-width="4"/>')
+            parts.append(f'<rect x="726" y="{wy}" width="52" height="70" fill="#fde68a" fill-opacity="0.6" stroke="{INK}" stroke-width="4"/>')
+        # Left brick building with gear + arched windows
+        parts.append(f'<rect x="60" y="820" width="330" height="640" fill="#92400e" stroke="{INK}" stroke-width="6"/>')
+        parts.append(f'<polygon points="40,820 225,700 410,820" fill="#44403c" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>')
+        for wx in (110, 190, 270):
+            parts.append(f'<path d="M{wx},920 L{wx + 52},920 L{wx + 52},1020 L{wx},1020 Z M{wx + 26},900 m-26,0 a26,26 0 1,0 52,0 a26,26 0 1,0 -52,0" fill="#fde68a" fill-opacity="0.8" stroke="{INK}" stroke-width="4"/>')
+        parts.append(f'<circle cx="225" cy="1240" r="66" fill="#d97706" stroke="{INK}" stroke-width="6"/>')
+        parts.append(f'<circle cx="225" cy="1240" r="36" fill="#f59e0b" stroke="{INK}" stroke-width="4"/>')
+        for ga in (0, 60, 120, 180, 240, 300):
+            gx = 225 + 66 * math.cos(math.radians(ga))
+            gy = 1240 + 66 * math.sin(math.radians(ga))
+            parts.append(f'<rect x="{gx - 12:.0f}" y="{gy - 12:.0f}" width="24" height="24" fill="#b45309" stroke="{INK}" stroke-width="3" transform="rotate({ga} {gx:.0f} {gy:.0f})"/>')
+        # Brass pipes along the street + gas lamp
+        parts.append(f'<rect x="0" y="1380" width="1080" height="34" fill="#b45309" stroke="{INK}" stroke-width="4"/>')
+        parts.append(f'<rect x="0" y="1426" width="1080" height="20" fill="#92400e" stroke="{INK}" stroke-width="4"/>')
+        parts.append(f'<rect x="950" y="1080" width="14" height="380" fill="#292524" stroke="{INK}" stroke-width="4"/>')
+        parts.append(f'<polygon points="930,1080 977,1080 962,1010 945,1010" fill="#292524" stroke="{INK}" stroke-width="4"/>')
+        parts.append(f'<circle cx="957" cy="1040" r="26" fill="#fde047" stroke="{INK}" stroke-width="4"/>')
+        parts.append(f'<ellipse cx="957" cy="1040" rx="52" ry="70" fill="#fde047" fill-opacity="0.18"/>')
+        # Cobblestone street
+        parts.append(f'<rect x="0" y="{ground_y}" width="1080" height="460" fill="#78716c" stroke="{INK}" stroke-width="5"/>')
+        for row, ry in enumerate((1520, 1620, 1740, 1860)):
+            off = 60 if row % 2 == 0 else 0
+            for sx in range(-60 + off, 1080, 150):
+                parts.append(f'<ellipse cx="{sx + 75}" cy="{ry}" rx="66" ry="42" fill="#a8a29e" stroke="{INK}" stroke-width="3.5"/>')
+        # Fog bands
+        for fy in (900, 1200, 1420):
+            parts.append(f'<rect x="0" y="{fy}" width="1080" height="90" fill="#e7e5e4" fill-opacity="0.16"/>')
+        return _svg_wrap(sky_defs, "\n".join(parts))
+
     # ── 2. NATURE PARK & FOREST JUNGLE & SKY CLOUDS & ARCTIC SNOW & DESERT & RUINS
     if theme in ("nature_park", "forest_jungle", "sky_clouds", "arctic_snow", "desert_heat", "ancient_ruins", "volcano_lava"):
         ground_y = 1460
@@ -1786,6 +2135,16 @@ def _build_scene_svg_core(scene: Optional[dict], theme: str) -> str:
             if layout == "B":
                 parts.append(f'<path d="M0,1620 Q360,1550 720,1630 T1080,1590 L1080,1920 L0,1920 Z" fill="#0e7490" stroke="{INK}" stroke-width="4.5"/>')
         elif theme == "sky_clouds":
+            # Fidelity Round 2 coordinator fix (black-slab root cause):
+            # the sky gradient rect ends at ground_y (1460) and the
+            # day layouts below paint only floating cloud ellipses, so
+            # the canvas below the horizon stayed TRANSPARENT — it
+            # rasterizes to BLACK whenever the camera crop reaches the
+            # bottom corners (F3 S06 walking shot). Paint the
+            # below-horizon band with the gradient's bottom color FIRST;
+            # the layout shapes draw over it unchanged. (Dark layouts
+            # already paint ground paths to 1920 over this fill.)
+            parts.append(f'<rect x="0" y="{ground_y}" width="1080" height="{1920 - ground_y}" fill="{bot_s}"/>')
             if is_dark:
                 parts.append(f'<path d="M0,1460 Q270,1260 540,1370 T1080,1290 L1080,1920 L0,1920 Z" fill="#0f172a" stroke="{INK}" stroke-width="5"/>')
                 parts.append(f'<path d="M0,1520 Q360,1360 720,1460 T1080,1410 L1080,1920 L0,1920 Z" fill="#1e293b" stroke="{INK}" stroke-width="5"/>')
@@ -1916,7 +2275,15 @@ def _build_scene_svg_core(scene: Optional[dict], theme: str) -> str:
               <path d="M80,1460 C70,1260 120,1210 140,1320 C160,1200 210,1240 200,1460 Z" fill="#ec4899" stroke="{INK}" stroke-width="5"/>
               <path d="M220,1475 C210,1350 250,1310 265,1390 C285,1310 315,1345 305,1475 Z" fill="#f97316" stroke="{INK}" stroke-width="4.5"/>
               <path d="M860,1460 C840,1220 910,1170 930,1310 C950,1190 1000,1240 990,1460 Z" fill="#22c55e" stroke="{INK}" stroke-width="5"/>
-              <circle cx="805" cy="1475" r="46" fill="#a855f7" stroke="{INK}" stroke-width="4.5"/>
+              <!-- Sea urchin on the sand (was a bare purple ball) -->
+              <g stroke="{INK}" stroke-width="3.5" stroke-linecap="round">
+                <line x1="805" y1="1405" x2="805" y2="1432"/><line x1="760" y1="1420" x2="776" y2="1442"/><line x1="850" y1="1420" x2="834" y2="1442"/>
+                <line x1="738" y1="1455" x2="762" y2="1462"/><line x1="872" y1="1455" x2="848" y2="1462"/>
+                <line x1="742" y1="1495" x2="765" y2="1485"/><line x1="868" y1="1495" x2="845" y2="1485"/>
+                <line x1="765" y1="1525" x2="780" y2="1505"/><line x1="845" y1="1525" x2="830" y2="1505"/>
+              </g>
+              <circle cx="805" cy="1475" r="42" fill="#7e22ce" stroke="{INK}" stroke-width="4.5"/>
+              <circle cx="792" cy="1462" r="12" fill="#c084fc"/>
             '''
         elif layout == "C":
             # Deep Dark Abyssal Trench with Bioluminescent Flora

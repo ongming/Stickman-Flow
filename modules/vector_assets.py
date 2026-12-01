@@ -97,7 +97,7 @@ def is_asset_allowed_for_theme(asset_id: str, theme: str, scene: Optional[dict] 
 OUTDOOR_THEMES = frozenset({
     "city_street", "nature_park", "sky_clouds", "desert_heat",
     "cyberpunk_alley", "underwater_ocean", "swimming_pool", "volcano_lava", "arctic_snow",
-    "ancient_ruins", "rooftop_skyline", "forest_jungle",
+    "ancient_ruins", "rooftop_skyline", "forest_jungle", "steampunk_city",
 })
 
 ROAD_THEMES = frozenset({"city_street", "cyberpunk_alley"})
@@ -1642,7 +1642,16 @@ def infer_animated_assets(scene: dict) -> list[dict]:
         add("soda_sugar", x=0.24, y=0.62, zone="table")
     if has_kw(text, ("salad", "vegetable", "vegan", "fiber", "rau", "chất xơ")) and is_indoor:
         add("vegetable_salad", x=0.78, y=0.62, zone="table")
-    if has_kw(text, ("scorching sun", "blazing sun", "solar", "orbiting the sun", "mặt trời")) and is_outdoor:
+    # Fidelity Round 2: the preset sky painter already draws a sun for
+    # these themes (day_sunny / golden_sunset) — a blazing_sun sprite
+    # would be a SECOND sun. Gated out here; kept for volcano_lava
+    # (red_emergency sky has no sun) and steampunk_city (storm_overcast
+    # sky has no sun) — except a steampunk sunset cue, where the
+    # shot-intent painter draws a golden sun from the intent mood.
+    _sky_paints_sun = theme in ("city_street", "nature_park", "forest_jungle", "sky_clouds", "arctic_snow", "desert_heat", "ancient_ruins") or (
+        theme == "steampunk_city" and has_kw(text, ("hoàng hôn", "sunset", "golden hour", "mặt trời lặn", "bình minh", "sunrise", "dawn"))
+    )
+    if has_kw(text, ("scorching sun", "blazing sun", "solar", "orbiting the sun", "mặt trời")) and is_outdoor and not _sky_paints_sun:
         add("blazing_sun", x=0.18, y=0.18, zone="sky")
     if has_kw(text, ("stardust", "vaporize", "atoms", "bụi sao", "tan biến")) and theme in ("outer_space", "science_lab", "dramatic_void"):
         add("stardust_cloud", x=0.50, y=0.44)
@@ -1762,7 +1771,18 @@ def infer_animated_assets(scene: dict) -> list[dict]:
         "apex predator", "hàm sắc nhọn", "raptor", "predator", "predators", "stalking", "stalk",
         "săn mồi", "rình rập", "mãnh thú",
     )) or (is_prehistoric_ep and has_kw(text, ("beast", "creature", "hunter", "chased", "truy đuổi"))):
-        add("trex_dinosaur", x=0.66, y=0.62, zone="floor")
+        # Fidelity Round 2: on a RUN/tracking shot the full-size T-Rex
+        # at x=0.66 stands THROUGH the actor. Pull it back and up as a
+        # distant background animal instead of removing it.
+        _running = (
+            str(scene.get("stickman_anim") or "").lower() in ("run_fast", "run", "sprint", "run_away", "flee")
+            or str(scene.get("shot_type") or "").lower() == "tracking"
+            or has_kw(text, ("chạy trốn", "chạy", "running", "fleeing", "sprinting"))
+        )
+        if _running:
+            add("trex_dinosaur", x=0.82, y=0.46, zone="floor", size_mult=0.5)
+        else:
+            add("trex_dinosaur", x=0.66, y=0.62, zone="floor")
     if has_kw(text, ("fern", "ferns", "dương xỉ", "prehistoric", "tiền sử", "foliage", "bụi rậm", "thung lũng", "nguyên thủy")) or is_prehistoric_ep:
         add("prehistoric_fern", x=0.16, y=0.74, zone="floor")
         if is_prehistoric_ep and len(selected) < 3:
@@ -1880,7 +1900,8 @@ def infer_animated_assets(scene: dict) -> list[dict]:
             ("cash_bills", {"x": 0.20, "y": 0.24, "zone": "free", "speed": 0.7}),
         ],
         "desert_heat": [
-            ("sun_rays", {"x": 0.78, "y": 0.16, "zone": "sky", "speed": 0.4}),
+            # Fidelity Round 2: no sun_rays — the golden_sunset sky
+            # painter already draws a sun; the sprite was a second sun.
             ("cracked_earth", {"x": 0.82, "y": 0.75, "zone": "floor", "speed": 0.6}),
         ],
         "underground_bunker": [
@@ -1901,7 +1922,15 @@ def infer_animated_assets(scene: dict) -> list[dict]:
             ("aurora_ribbon", {"x": 0.50, "y": 0.15, "zone": "sky", "speed": 0.6}),
         ],
         "ancient_ruins": [
-            ("sun_rays", {"x": 0.78, "y": 0.15, "zone": "sky", "speed": 0.35}),
+            # Fidelity Round 2: no sun_rays — the day_sunny sky painter
+            # already draws a sun; the sprite was a second sun.
+        ],
+        "steampunk_city": [
+            # Fidelity Round 2: fog + steam only — NO modern cars, NO
+            # glass-skyline ambience. The clock tower / gears / pipes
+            # live in the steampunk preset painter itself.
+            ("cloud_fluffy", {"x": 0.24, "y": 0.12, "zone": "sky", "speed": 0.5}),
+            ("coffee_steam", {"x": 0.20, "y": 0.55, "zone": "free", "speed": 0.8}),
         ],
         "gym_fitness": [
             ("clock_hands", {"x": 0.84, "y": 0.16, "zone": "wall", "speed": 0.9}),
@@ -1944,6 +1973,17 @@ def infer_animated_assets(scene: dict) -> list[dict]:
         ],
     }
 
+    # Fidelity Round 2: the unconditional underwater default put a
+    # submarine in 7/10 F1 shots. Keep it only when the shot mentions
+    # a submarine or is a wide establishing shot (F1 S01/S08/S10).
+    if theme == "underwater_ocean":
+        _sub_wanted = (
+            has_kw(f"{text} {topic_ctx}", ("submarine", "tàu ngầm", "periscope", "kính tiềm vọng", "tàu lặn", "u-boat"))
+            or str(scene.get("shot_type") or "").lower() == "wide"
+        )
+        if not _sub_wanted:
+            theme_defaults["underwater_ocean"] = [e for e in theme_defaults["underwater_ocean"] if e[0] != "submarine_periscope"]
+
     for asset_id, opts in theme_defaults.get(theme, []):
         add(asset_id, **opts)
 
@@ -1977,6 +2017,19 @@ _SUBJECT_AMBIENT_TOKENS = {
     "hand": {"lock", "padlock", "skull", "bone", "gold", "key", "chain"},
     "dust": {"sand", "dust", "gold", "coin", "wind", "hourglass"},
     "stone": {"skull", "stone", "crystal", "fire", "ghost"},
+    # Fidelity Round 2: relevance tokens for the new subjects, so
+    # ambient assets on hero shots stay on-subject.
+    "whale": {"whale", "sea", "fish", "bubble", "wave", "water"},
+    "airship": {"airship", "balloon", "cloud", "sky", "steam", "gear", "clock"},
+    "golem": {"lava", "fire", "rock", "flame", "ember", "smoke"},
+    "dome": {"dome", "sea", "bubble", "fish", "city"},
+    "floating_island": {"island", "cloud", "sky", "bird"},
+    "nest": {"egg", "nest", "fern", "leaf", "dino"},
+    "egg": {"egg", "nest", "fern", "leaf", "dino"},
+    "pearl": {"pearl", "shell", "sea", "gem", "bubble"},
+    "jewel": {"jewel", "gem", "crystal", "clock", "gear"},
+    "robot": {"robot", "gear", "clock", "steam", "brass"},
+    "crystal": {"crystal", "gem", "jewel", "fire", "flame", "ember"},
 }
 
 _THEME_AMBIENT_TOKENS = {
@@ -1984,6 +2037,10 @@ _THEME_AMBIENT_TOKENS = {
     "underwater_ocean": {"fish", "bubble", "sea", "wave"},
     "dramatic_void": {"atom", "lightbulb", "star"},
     "city_street": {"cloud", "car", "bus"},
+    "steampunk_city": {"steam", "gear", "clock", "pipe", "smoke", "fog", "cloud"},
+    "forest_jungle": {"fern", "leaf", "bird", "cloud", "dino"},
+    "sky_clouds": {"cloud", "bird", "sky"},
+    "volcano_lava": {"lava", "fire", "flame", "ember", "smoke", "storm", "cloud"},
 }
 
 

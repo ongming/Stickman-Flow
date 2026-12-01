@@ -58,6 +58,7 @@ WORLD_THEMES = (
     "volcano_lava",
     "arctic_snow",
     "ancient_ruins",
+    "steampunk_city",
     "gym_fitness",
     "subway_train",
     "rooftop_skyline",
@@ -891,6 +892,21 @@ def parse_shot_intent(block_text: str, shot_type: Optional[str] = None) -> dict:
                                 "phun lửa", "breathes fire", "breathing fire", "sừng sững")))
     _crystal = any(k in text for k in ("tinh thể thời gian", "time crystal",
                                        "tinh thể", "glowing crystal"))
+    # Fidelity Round 2: a FIRE crystal is its own red hero, not the
+    # emerald time crystal. Fire phrasing wins over bare "tinh thể".
+    _fire_crystal = any(k in text for k in ("tinh thể lửa", "fire crystal",
+                                           "flame crystal", "tinh thể đỏ",
+                                           "crystal of fire", "red crystal"))
+    # Fidelity Round 2: a lava golem is the subject even when the cue
+    # also mentions smoke (F2 S10) — but a mere "lava monster" with
+    # eyes (F2 S07) stays the glowing-eyes shot, and an extreme
+    # close-up OF THE EXPLORER'S EYES that merely mentions the golem
+    # (F2 S03) stays an eyes shot: the eyes branch below must win.
+    _eyes_closeup = any(k in text for k in ("đôi mắt", "siêu cận", "macro eye", "extreme close-up of the eyes", "extreme closeup of the eyes", "close-up of the eyes")) and any(k in text for k in ("mắt", "eye", "eyes"))
+    _golem = any(k in text for k in ("golem dung nham", "lava golem",
+                                     "golem lava", "molten golem",
+                                     "golem bằng dung nham", "golem khổng lồ",
+                                     "khổng lồ dung nham")) and not _eyes_closeup
     # Fidelity: bare "pha lê" (a crystal dome / crystal architecture) is not
     # a time-crystal object and must not summon the time_crystal hero.
     _breath_only = (
@@ -918,13 +934,18 @@ def parse_shot_intent(block_text: str, shot_type: Optional[str] = None) -> dict:
         # A formless / looming entity rising from the treasure: the entity
         # is the subject; "kho báu" in the same cue must not win as chest.
         subject, hero_prop = "entity", "monster_silhouettes"
+    elif _golem:
+        # Lava golem BEFORE smoke: F2 S10 names both the golem and the
+        # smoke, and the golem is the subject of the shot.
+        subject, hero_prop = "golem", "lava_golem"
     elif any(k in text for k in ("khói", "smoke", "bốc khói", "luồng khói")) and not _breath_only:
         # Smoke: an atmosphere subject. No object hero; the black_smoke
         # fx overlay (emitted below) carries the shot.
         subject, hero_prop = "smoke", None
-    elif any(k in text for k in ("sụp đổ", "collapse", "collapsing", "crumbling", "đổ sập", "sập đổ")):
+    elif any(k in text for k in ("sụp đổ", "collapse", "collapsing", "crumbling", "đổ sập", "sập đổ", "vỡ ra", "vỡ vụn", "breaking apart", "breaks apart", "nứt ra", "vỡ thành")):
         # Collapse: an atmosphere subject. No object hero; the collapse
-        # fx overlay (emitted below) carries the shot.
+        # fx overlay (emitted below) carries the shot. Fidelity: "vỡ ra"
+        # (breaking apart, F3 S05 cliff) is a collapse cue too.
         subject, hero_prop = "collapse", None
     elif any(k in text for k in ("đôi mắt", "siêu cận", "macro eye", "extreme close-up of the eyes", "extreme closeup of the eyes", "close-up of the eyes")) and any(k in text for k in ("mắt", "eye", "eyes")):
         # A human explorer/astronaut/knight's own shocked eyes are carried
@@ -960,6 +981,10 @@ def parse_shot_intent(block_text: str, shot_type: Optional[str] = None) -> dict:
         # QA Round 3: the fire dragon is its own hero (fire_dragon),
         # never the generic black monster silhouette.
         subject, hero_prop = "dragon", "fire_dragon"
+    elif _fire_crystal:
+        # Fidelity Round 2: fire crystal BEFORE the time crystal —
+        # "tinh thể lửa" must not summon the emerald time_crystal.
+        subject, hero_prop = "crystal", "fire_crystal"
     elif _crystal:
         # QA Round 3: a glowing time crystal is its own hero.
         subject, hero_prop = "crystal", "time_crystal"
@@ -969,6 +994,41 @@ def parse_shot_intent(block_text: str, shot_type: Optional[str] = None) -> dict:
         subject, hero_prop = "monsters", "monster_silhouettes"
     elif any(k in text for k in ("rương", "treasure chest", "chest of gold", "kho báu", "gold coins", "đống vàng", "pile of gold")):
         subject, hero_prop = "chest", "treasure_chest"
+    elif any(k in text for k in ("cá voi", "whale", "giant whale", "sky whale", "cá voi bay", "cá voi khổng lồ")):
+        # Fidelity Round 2: the whale BEFORE island/ship — F3 S10 names
+        # both the sky whale and the floating islands; the whale is the
+        # subject. Placed after chest so a treasure cue still wins first.
+        subject, hero_prop = "whale", "whale"
+    elif any(k in text for k in ("khinh khí cầu", "airship", "steam balloon", "zeppelin", "blimp", "balloon ship", "khinh khí cầu hơi nước")):
+        # Fidelity Round 2: the airship BEFORE pointing — F3/F5 S04 are
+        # pointing shots AT an airship; the airship is what is pointed at.
+        subject, hero_prop = "airship", "airship"
+    elif any(k in text for k in ("mái vòm", "glass dome", "crystal dome", "vòm pha lê", "vòm kính", "vòm thủy tinh", "sunken dome")):
+        # Fidelity Round 2: a dome requires "vòm"/"dome" — bare "pha lê"
+        # alone (crystal architecture) must NOT summon a hero.
+        subject, hero_prop = "dome", "sunken_dome"
+    elif any(k in text for k in ("đảo bay", "hòn đảo bay", "quần đảo bay", "floating island", "floating islands", "island in the sky", "đảo lơ lửng", "đảo nổi trên mây")):
+        # Fidelity Round 2: a FLYING island is its own hero, not the
+        # beach island_wide. Walking (earlier branch) still wins for
+        # F3 S06 "đi bộ trên đảo bay".
+        subject, hero_prop = "floating_island", "floating_island"
+    elif any(k in text for k in ("tổ khủng long", "dinosaur nest", "khủng long nest")):
+        # Fidelity Round 2: nest BEFORE egg — F4 S04 names both the nest
+        # and its three eggs; the nest is the subject. Strict keywords so
+        # F4 S09 ("tổ rơm" only) still falls through to the egg rule.
+        subject, hero_prop = "nest", "dino_nest"
+    elif any(k in text for k in ("trứng khủng long", "dinosaur egg", "quả trứng", "giant egg", "trứng phát sáng")):
+        subject, hero_prop = "egg", "dino_egg"
+    elif any(k in text for k in ("ngọc trai", "pearl", "giant pearl", "viên ngọc trai")):
+        subject, hero_prop = "pearl", "pearl"
+    elif any(k in text for k in ("ngọc gió", "wind jewel", "jewel of wind", "viên ngọc gió")):
+        subject, hero_prop = "jewel", "wind_jewel"
+    elif any(k in text for k in ("ngọc đồng hồ", "clockwork jewel", "brass jewel", "ngọc bánh răng")):
+        subject, hero_prop = "jewel", "clockwork_jewel"
+    elif any(k in text for k in ("người máy đồng hồ", "clockwork robot", "robot đồng hồ", "robot hơi nước", "steam robot", "brass robot")):
+        # Fidelity Round 2: the clockwork robot BEFORE face — F5 S03 is
+        # a robot-face macro; the robot itself is the subject.
+        subject, hero_prop = "robot", "clockwork_robot"
     elif any(k in text for k in ("hòn đảo", "đảo hoang", "đảo nhỏ", "trên đảo", "ra đảo", "island", "on the island")):
         # NOTE: bare "đảo" is deliberately NOT a keyword — "chao đảo"
         # (rocking) would false-match it and steal ghost-ship shots.
@@ -995,7 +1055,7 @@ def parse_shot_intent(block_text: str, shot_type: Optional[str] = None) -> dict:
             subject, hero_prop = "eyes", None
 
     # Framing: parsed shot_type wins; keywords only refine macro/top-down/low.
-    small_prop = hero_prop in ("torn_map", "bone_hand_lock", "spike_trap", "curse_tablet", "glowing_eyes", "time_crystal")
+    small_prop = hero_prop in ("torn_map", "bone_hand_lock", "spike_trap", "curse_tablet", "glowing_eyes", "time_crystal", "fire_crystal", "wind_jewel", "clockwork_jewel", "pearl", "dino_egg")
     if shot in ("bird_eye_down", "high_angle") or any(k in text for k in ("từ trên cao", "nhìn xuống", "bird", "overhead", "top-down", "top down", "aerial", "tít trên cao")):
         framing = "top_down"
     elif shot in ("worm_eye_up", "low_angle") or any(k in text for k in ("sát đất", "ngước lên", "low angle", "low-angle", "worm")):
@@ -1048,7 +1108,7 @@ def parse_shot_intent(block_text: str, shot_type: Optional[str] = None) -> dict:
     # collapse subjects), and alongside a hero (burning map, green glow).
     if any(k in text for k in ("khói", "smoke", "bốc khói", "luồng khói")) and not _breath_only:
         fx.append("black_smoke")
-    if any(k in text for k in ("sụp đổ", "collapse", "collapsing", "crumbling", "đổ sập", "sập đổ")):
+    if any(k in text for k in ("sụp đổ", "collapse", "collapsing", "crumbling", "đổ sập", "sập đổ", "vỡ ra", "vỡ vụn", "breaking apart", "breaks apart", "nứt ra", "vỡ thành")):
         fx.append("collapse")
     # NOTE: bare "ash" is NOT a keyword — "flash" would false-match it.
     if any(k in text for k in ("cháy", "burn", "tro tàn", "đốt cháy", " ash", "ashes")):
@@ -1522,6 +1582,15 @@ def _infer_best_theme(raw_theme: str, bg_desc: str, narration: str, title: str =
     ):
         return "underground_bunker"
 
+    # Fidelity Round 2 pre-rule (like the cave rule above): a cloud
+    # castle is sky, not a stone ruin — unless medieval context
+    # (throne/knight/dungeon) makes it a real castle after all.
+    if (
+        has_kw(primary_text, ("cloud castle", "lâu đài mây", "castle in the sky", "castle in the clouds", "floating castle", "castle on a cloud"))
+        and not has_kw(primary_text, ("throne", "knight", "medieval", "hiệp sĩ", "ngai vàng", "dungeon", "hầm ngục", "tavern"))
+    ):
+        return "sky_clouds"
+
     if premise in ("water_open", "bathtub_soak", "pool_soak"):
         if has_kw(primary_text, ("hospital", "ambulance", "emergency room", "icu", "paramedics", "bệnh viện", "cấp cứu")):
             return "hospital_room"
@@ -1535,6 +1604,16 @@ def _infer_best_theme(raw_theme: str, bg_desc: str, narration: str, title: str =
         return "underwater_ocean"
 
     keyword_rules = [
+        # Fidelity Round 2, FIRST: steampunk city evidence (compound
+        # phrases only — bare "steam"/"đồng hồ" must not hijack other
+        # episodes). Before city_street/sky_clouds so F5 reads as
+        # steampunk, and before the castle rule so a steam clock tower
+        # is not a medieval castle. The airship-only phrase
+        # "khinh khí cầu hơi nước" is deliberately NOT here, so
+        # F3 S04 (airship over sky islands) stays sky_clouds.
+        ("steampunk_city", ("steampunk", "steam london", "london", "steam clock tower", "tháp đồng hồ hơi nước", "tháp đồng hồ", "phố đá cuội", "cobblestone street", "cobblestone", "người máy đồng hồ", "cỗ xe hơi nước", "ống khói hơi nước", "steam pipes", "đường ống hơi nước", "thành phố hơi nước", "steam city", "clockwork city")),
+        # (Cloud-castle handling lives in the pre-rule above, with a
+        # medieval-context exception the flat list cannot express.)
         # Phase 6 narrow sea rules, BEFORE haunted_mansion: "ghost" alone
         # must not hijack a ghost-ship / storm-sea / skull-island shot into
         # a haunted interior. All three map to the existing nature_park
@@ -1601,10 +1680,42 @@ def _infer_best_theme(raw_theme: str, bg_desc: str, narration: str, title: str =
         ("subway_train", ("subway", "metro train", "train station", "tàu điện", "nhà ga")),
         ("rooftop_skyline", ("rooftop", "skyscraper roof", "sân thượng")),
         ("desert_heat", ("desert", "cactus", "sand dune", "sand dunes", "dunes", "đụn cát", "sa mạc", "cát nóng")),
-        ("nature_park", ("park", "forest", "meadow", "mountain", "lake", "river", "công viên", "khu rừng", "bờ hồ")),
+        ("nature_park", ("park", "forest", "meadow", "mountain", "lake", "river", "công viên", "khu rừng", "bờ hồ",
+                       # Generalize-to-all-topics (coordinator, fidelity round 2):
+                       # farm/pastoral vocabulary fell through to dramatic_void
+                       # for every farm topic. Closest existing preset is
+                       # nature_park. Compounds only for "field" (bare
+                       # "field" would swallow magnetic/football fields);
+                       # bare "đồng" is deliberately NOT here ("đồng hồ"
+                       # = clock would hijack clock topics).
+                       "farm", "barn", "pasture", "hay bale", "hay bales",
+                       "wheat field", "cornfield", "corn field", "rice field",
+                       "paddy field", "paddy", "countryside", "nông trại",
+                       "trang trại", "chuồng trại", "đồng lúa", "cánh đồng",
+                       "ruộng lúa", "ruộng")),
+        # Generalize-to-all-topics (coordinator): a plain underground /
+        # cave / tunnel scene with no treasure/darkness cue fell through
+        # to dramatic_void. Placed AFTER the coastal rules above (a
+        # shore scene mentioning a cave keeps its coastal theme) and
+        # before the generic fallbacks; the Phase-8 cave+treasure
+        # pre-rule still runs first.
+        ("underground_bunker", ("underground", "tunnel", "tunnels", "cave", "caves",
+                               "cavern", "subterranean", "dưới lòng đất",
+                               "đường hầm", "hang động", "lòng đất")),
         # Generic fallbacks, evaluated last (see sky_clouds note above).
         ("city_street", ("street", "city", "traffic", "sidewalk", "crosswalk", "downtown", "đường phố", "thành phố")),
-        ("sky_clouds", ("clouds", "freefall", "falling from sky", "airplane", "parachute", "tầng mây", "rơi tự do")),
+        ("sky_clouds", ("clouds", "freefall", "falling from sky", "airplane", "parachute", "tầng mây", "rơi tự do",
+                       # Fidelity Round 2 (coordinator verification): a sky
+                       # scene described without the word "clouds" — an
+                       # airship over floating islands under a blue sky —
+                       # fell through to dramatic_void. Floating islands /
+                       # blue sky are sky evidence. "airship" / "khinh khí
+                       # cầu" are deliberately NOT here: the same steam
+                       # airship phrase appears in F5 S04, where episode
+                       # continuity (prev_theme) must keep steampunk_city.
+                       # Evaluated last, so specific themes still win.
+                       "floating island", "floating islands",
+                       "đảo bay", "hòn đảo bay", "blue sky", "bầu trời")),
     ]
 
     def _match_rule(txt: str) -> Optional[str]:

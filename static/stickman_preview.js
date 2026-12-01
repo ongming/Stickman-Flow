@@ -80,6 +80,7 @@
     underground_bunker: "Hầm trú ẩn bê tông",
     haunted_mansion: "Biệt thự cổ ma ám (Gothic)",
     pitch_black_void: "Bóng tối đèn pin nghẹt thở",
+    steampunk_city: "Thành phố hơi nước Steampunk",
   };
 
   function clamp(v, lo, hi) {

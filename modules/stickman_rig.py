@@ -1910,11 +1910,15 @@ def draw_stickman_on_image(
         face_shift = side_dir * 14 * s
         if side_dir != 0:
             n_col = (250, 204, 21, 255) if species in ("eagle", "phoenix") else (accent_main if is_creature else WHITE)
-            nose_base_x = (head_r + 6 * s) if (species in ("eagle", "phoenix") or is_creature) else (head_r - 2 * s)
+            nose_base_x = (head_r + 6 * s) if (species in ("eagle", "phoenix") or is_creature) else (head_r - 8 * s)
             if species in ("eagle", "phoenix") or is_creature:
                 n_pts = [_rot_pt(hx + side_dir * nose_base_x + px, hy + 6 * s + py, hx, hy, eye_ang) for px, py in [(-side_dir * 14 * s, -9 * s), (side_dir * 20 * s, 1 * s), (-side_dir * 12 * s, 12 * s)]]
             else:
-                n_pts = [_rot_pt(hx + side_dir * nose_base_x + px, hy + 6 * s + py, hx, hy, eye_ang) for px, py in [(-side_dir * 4 * s, -7 * s), (side_dir * 10 * s, 0 * s), (-side_dir * 4 * s, 6 * s)]]
+                # Fidelity Round 2: the human nose used to protrude past
+                # the head outline as a floating triangle on the cheek.
+                # It now sits INSIDE the head silhouette — a nose line on
+                # the face, not a spike sticking out of it.
+                n_pts = [_rot_pt(hx + side_dir * nose_base_x + px, hy + 6 * s + py, hx, hy, eye_ang) for px, py in [(-side_dir * 4 * s, -7 * s), (side_dir * 2 * s, 0 * s), (-side_dir * 4 * s, 6 * s)]]
             d.polygon(n_pts, fill=n_col)
             d.line(n_pts + [n_pts[0]], fill=OUTLINE, width=max(2, int(4 * s)), joint="curve")
         elif species in ("eagle", "phoenix"):
@@ -2015,10 +2019,19 @@ def draw_stickman_on_image(
             p2 = (hx + math.cos(a) * r2, hy + math.sin(a) * r2)
             _draw_capsule(d, p1, p2, max(2, int(5 * s)), (255, 224, 50, 245), OUTLINE, max(2, int(3 * s)))
     elif fx == "idea_bulb":
-        bx, by = hx + 62 * s, hy - 88 * s + 6 * math.sin(t * 6.0)
-        br = 23 * s
-        d.ellipse([bx - br * 1.5, by - br * 1.5, bx + br * 1.5, by + br * 1.5], fill=(255, 232, 65, 85))
+        # Fidelity Round 2: the old plain disc + wide halo read as a
+        # SECOND SUN at giant/pointing scale. A real lightbulb: smaller,
+        # closer to the head, teardrop glass + screw base + filament +
+        # short rays, so it can never be mistaken for the sky sun.
+        bx, by = hx + 52 * s, hy - 78 * s + 6 * math.sin(t * 6.0)
+        br = 17 * s
+        d.ellipse([bx - br * 1.35, by - br * 1.35, bx + br * 1.35, by + br * 1.35], fill=(255, 232, 65, 60))
         d.ellipse([bx - br, by - br, bx + br, by + br], fill=(255, 232, 55, 255), outline=OUTLINE, width=max(2, int(4 * s)))
+        d.polygon([(bx - br * 0.45, by + br * 0.75), (bx + br * 0.45, by + br * 0.75), (bx + br * 0.30, by + br * 1.55), (bx - br * 0.30, by + br * 1.55)], fill=(148, 163, 184, 255), outline=OUTLINE, width=max(2, int(3 * s)))
+        d.line([(bx - br * 0.42, by + br * 1.05), (bx + br * 0.42, by + br * 1.05)], fill=OUTLINE, width=max(2, int(3 * s)))
+        d.line([(bx - br * 0.5, by + br * 0.55), (bx - br * 0.18, by - br * 0.15), (bx + br * 0.18, by - br * 0.15), (bx + br * 0.5, by + br * 0.55)], fill=(249, 115, 22, 255), width=max(2, int(3 * s)), joint="curve")
+        for _rx, _ry in ((-1.35, -0.9), (0, -1.5), (1.35, -0.9)):
+            d.line([(bx + _rx * br, by + _ry * br), (bx + _rx * br * 1.35, by + _ry * br * 1.35)], fill=(255, 232, 55, 230), width=max(2, int(3 * s)))
     elif fx == "impact_dust":
         age = max(0.0, t - 1.28)
         if age < 1.2:

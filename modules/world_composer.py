@@ -558,7 +558,13 @@ def infer_offline_world_recipe(scene: dict, topic: str = "") -> Optional[dict]:
     # Fidelity: bare "vách đá" (cliff) must NOT force a beach recipe — a
     # volcanic cliff or a valley cliff is not a shore. Only explicit shore
     # phrases (or island + shore evidence) may trigger the sand/sea recipe.
-    if has_kw(txt, ("beach", "shore", "shoreline", "island", "seaside", "sea cliff", "rocky cliff", "ocean cliff", "cove", "bờ biển", "bãi biển", "bãi cát", "hòn đảo", "vịnh biển")) and not has_kw(scene_txt, ("underwater", "submerged", "dưới nước", "đáy biển", "on deck", "boong tàu")):
+    # Fidelity Round 2: a FLOATING island is not a shore either — with
+    # floating-island evidence and no shore evidence, skip the beach
+    # recipe so the sky preset + floating-island hero can carry the shot.
+    if has_kw(txt, ("beach", "shore", "shoreline", "island", "seaside", "sea cliff", "rocky cliff", "ocean cliff", "cove", "bờ biển", "bãi biển", "bãi cát", "hòn đảo", "vịnh biển")) and not has_kw(scene_txt, ("underwater", "submerged", "dưới nước", "đáy biển", "on deck", "boong tàu")) and not (
+        has_kw(txt, ("đảo bay", "hòn đảo bay", "quần đảo bay", "floating island", "floating islands", "đảo lơ lửng", "island in the sky"))
+        and not has_kw(txt, ("beach", "shore", "bãi biển", "bờ biển", "bãi cát", "seaside"))
+    ):
         if has_kw(txt, ("sunset", "dusk", "golden hour", "hoàng hôn")):
             shore_sky = "golden_sunset"
         elif has_kw(txt, ("night", "midnight", "moonlit", "ban đêm", "nửa đêm")):
@@ -623,8 +629,34 @@ def infer_offline_world_recipe(scene: dict, topic: str = "") -> Optional[dict]:
             ],
         }
 
+    # 1f. Fidelity Round 2: steampunk city (BEFORE castle: a steam clock
+    # tower is not a medieval castle). Foggy brick street, storm sky,
+    # brass pipes. Airship-only / floating-island evidence without any
+    # city evidence must NOT trigger it (F3 S04 stays sky).
+    if has_kw(txt, ("steampunk", "steam london", "london", "tháp đồng hồ hơi nước", "tháp đồng hồ", "phố đá cuội", "cobblestone", "người máy đồng hồ", "cỗ xe hơi nước", "ống khói hơi nước", "steam pipes", "đường ống hơi nước", "thành phố hơi nước", "steam city")) and not (
+        has_kw(txt, ("đảo bay", "quần đảo bay", "floating island", "floating islands"))
+        and not has_kw(txt, ("london", "steampunk", "phố đá cuội", "cobblestone"))
+    ):
+        return {
+            "shell": "outdoor_open",
+            "wall_mat": "none",
+            "floor_mat": "stone_brick",
+            "horizon": "storm_clouds",
+            "sky": "storm_overcast",
+            "arch_modules": ["pipes_machinery"],
+            "focal_props": [
+                {"query": "clock", "slot": "center_back", "scale": 1.6},
+                {"query": "gear", "slot": "left_floor", "scale": 1.1},
+            ],
+        }
+
     # 2. Medieval castle / dungeon / throne / tavern
-    if has_kw(txt, ("castle", "dungeon", "medieval", "throne", "knight", "tavern", "dragon", "lâu đài", "hầm ngục", "hiệp sĩ")):
+    # Fidelity Round 2: a cloud castle ("lâu đài mây") with no medieval
+    # context (throne/knight/dungeon) is sky, not a stone interior.
+    if has_kw(txt, ("castle", "dungeon", "medieval", "throne", "knight", "tavern", "dragon", "lâu đài", "hầm ngục", "hiệp sĩ")) and not (
+        has_kw(txt, ("cloud castle", "lâu đài mây", "castle in the sky", "castle in the clouds", "floating castle"))
+        and not has_kw(txt, ("throne", "knight", "medieval", "hiệp sĩ", "ngai vàng", "dungeon", "hầm ngục", "tavern"))
+    ):
         return {
             "shell": "interior_room",
             "wall_mat": "stone_brick",
