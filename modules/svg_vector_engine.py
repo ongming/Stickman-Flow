@@ -219,6 +219,48 @@ def _svg_cloud(cx: int, cy: int, scale: float, color: str, opacity: float) -> st
     )
 
 
+def _head_x_from_scene(scene) -> Optional[float]:
+    """Stage x of the actor's head anchor (stickman_x * 1080), or None."""
+    if not isinstance(scene, dict):
+        return None
+    try:
+        return float(scene.get("stickman_x", 0.5)) * 1080.0
+    except (TypeError, ValueError):
+        return None
+
+
+# Fidelity Round 5: bolt placement must stay clear of the actor's head.
+# The thick bolt body spans ~124px either side of its centre line (plus
+# branches to ~96px), and the head is ~59px radius, so a centre closer
+# than ~220px to the head x can visually sit on the head once the camera
+# crops/zooms (Round 4: F2 S05 bolt right on the actor's crown).
+# _bolt_x therefore rejects centres inside the head zone; the 140..940
+# band keeps the whole bolt inside the 1080px stage. No topic gating:
+# the exclusion is purely geometric, from the scene anchor.
+_BOLT_X_MIN, _BOLT_X_MAX = 140, 940
+_BOLT_HEAD_CLEAR = 220
+
+
+def _bolt_x(rng: random.Random, head_x: Optional[float] = None) -> int:
+    """Bolt centre x: in-frame and clear of the head zone.
+
+    head_x=None (bare sky calls with no scene) falls back to the stage
+    centre, where the head usually sits in head-less compositions.
+    """
+    hx = 540.0
+    if head_x is not None:
+        try:
+            hx = float(head_x)
+        except (TypeError, ValueError):
+            hx = 540.0
+    for _ in range(8):
+        lx = rng.randint(_BOLT_X_MIN, _BOLT_X_MAX)
+        if abs(lx - hx) >= _BOLT_HEAD_CLEAR:
+            return lx
+    # Degenerate (head zone covers the band): farthest in-frame edge.
+    return _BOLT_X_MIN if hx >= 540.0 else _BOLT_X_MAX
+
+
 def _thick_lightning_bolt(lx: float, y_top: float, height: float = 640.0) -> str:
     """A thick, filled lightning bolt with glow + branches.
 
@@ -253,7 +295,8 @@ def _thick_lightning_bolt(lx: float, y_top: float, height: float = 640.0) -> str
     )
 
 
-def _svg_sky_v2(mood: str, rng: random.Random, floor_y: int = 1450, theme: Optional[str] = None) -> str:
+def _svg_sky_v2(mood: str, rng: random.Random, floor_y: int = 1450, theme: Optional[str] = None,
+                head_x: Optional[float] = None) -> str:
     # Fidelity Round 4: sun/moon discs only under an open sky. With
     # theme=None (bare calls / legacy callers) the discs are kept, so
     # existing pins are unchanged.
@@ -302,15 +345,16 @@ def _svg_sky_v2(mood: str, rng: random.Random, floor_y: int = 1450, theme: Optio
     elif mood == "storm_overcast":
         for cx, cy, rx, ry in [(200, 180, 340, 110), (500, 120, 420, 130), (800, 200, 360, 100), (350, 300, 500, 120)]:
             out.append(f'<ellipse cx="{cx}" cy="{cy}" rx="{rx}" ry="{ry}" fill="#334155" fill-opacity="0.82"/>')
-        lx = rng.randint(300, 780)
+        lx = _bolt_x(rng, head_x)
         out.append(_thick_lightning_bolt(lx, 180))
     elif mood == "red_emergency":
         out.append('<rect x="0" y="0" width="1080" height="1920" fill="#991b1b" fill-opacity="0.20"/>')
     return "\n".join(out)
 
 
-def _svg_sky_backdrop(mood: str, rng: random.Random, floor_y: int = 1450, theme: Optional[str] = None) -> str:
-    return _svg_sky_v2(mood, rng, floor_y, theme=theme)
+def _svg_sky_backdrop(mood: str, rng: random.Random, floor_y: int = 1450, theme: Optional[str] = None,
+                      head_x: Optional[float] = None) -> str:
+    return _svg_sky_v2(mood, rng, floor_y, theme=theme, head_x=head_x)
 
 
 def _svg_perspective_room(
@@ -2026,7 +2070,9 @@ def _build_recipe_hero_overlay(scene: dict, base_svg: str, mood: str, rng: rando
 
     parts: list[str] = []
     if "flash" in fx:
-        lx = rng.randint(280, 800)
+        # Fidelity Round 5: flash bolt clear of the actor's head (anchor
+        # x is the design head x in stage coordinates).
+        lx = _bolt_x(rng, anchor[0] if anchor else _head_x_from_scene(scene))
         parts.append(_thick_lightning_bolt(lx, 120))
         parts.append(f'<circle cx="{lx}" cy="200" r="150" fill="#fef9c3" fill-opacity="0.18"/>')
     if framing in ("closeup", "macro"):
@@ -2090,6 +2136,9 @@ def _build_shot_intent_svg(scene: dict, theme: str, mood: str, rng: random.Rando
     else:
         floor_y = 1425
 
+    # Fidelity Round 5: head x for bolt placement (sky storm bolt below
+    # and the flash bolt must both stay clear of the actor's head).
+    _head_x = _head_x_from_scene(scene)
     parts: list[str] = []
     if framing == "top_down":
         parts.append('<rect x="0" y="0" width="1080" height="1920" fill="#0e7490"/>')
@@ -2099,7 +2148,7 @@ def _build_shot_intent_svg(scene: dict, theme: str, mood: str, rng: random.Rando
             parts.append(f'<path d="M{wx},420 q60,-34 120,0 t120,0" fill="none" stroke="#e0f2fe" stroke-width="6" stroke-opacity="0.6"/>')
             parts.append(f'<path d="M{wx},1520 q60,-34 120,0 t120,0" fill="none" stroke="#e0f2fe" stroke-width="6" stroke-opacity="0.6"/>')
     else:
-        parts.append(_svg_sky_v2(sky_mood, rng, floor_y, theme=theme))
+        parts.append(_svg_sky_v2(sky_mood, rng, floor_y, theme=theme, head_x=_head_x))
         # Midground horizon: sea band + distant silhouette for sea subjects.
         if intent.get("subject") in ("ship", "island", "chest", "dust", "general"):
             parts.append(f'<path d="M0,{floor_y - 170} Q270,{floor_y - 230} 540,{floor_y - 160} T1080,{floor_y - 180} L1080,{floor_y} L0,{floor_y} Z" fill="#155e75" stroke="{INK}" stroke-width="4"/>')
@@ -2115,7 +2164,7 @@ def _build_shot_intent_svg(scene: dict, theme: str, mood: str, rng: random.Rando
         for fy in (620, 920, 1240):
             parts.append(f'<rect x="0" y="{fy}" width="1080" height="110" fill="#e2e8f0" fill-opacity="0.14"/>')
     if "flash" in fx:
-        lx = rng.randint(280, 800)
+        lx = _bolt_x(rng, _head_x)
         parts.append(_thick_lightning_bolt(lx, 120))
         parts.append(f'<circle cx="{lx}" cy="200" r="150" fill="#fef9c3" fill-opacity="0.18"/>')
     if framing in ("closeup", "macro"):
@@ -2266,7 +2315,7 @@ def _build_scene_svg_core(scene: Optional[dict], theme: str) -> str:
             top_s, mid_s, bot_s, is_dark = _sky_palette(mood)
             sky_defs = f'<linearGradient id="skyG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="{top_s}"/><stop offset="56%" stop-color="{mid_s}"/><stop offset="100%" stop-color="{bot_s}"/></linearGradient>'
         ground_y = 1450
-        parts = [_svg_sky_backdrop(mood, rng, ground_y, theme=theme)]
+        parts = [_svg_sky_backdrop(mood, rng, ground_y, theme=theme, head_x=_head_x_from_scene(scene))]
         if scale_mode == "giant":
             # Miniature City Skyline (buildings only 240-520px tall so giant Stickman towers over them!)
             b_cols = ("#d97757", "#548c9e", "#6c75a8", "#a86454", "#475569")
@@ -2352,7 +2401,7 @@ def _build_scene_svg_core(scene: Optional[dict], theme: str) -> str:
     # modern glass skyline and NO cars — those read as a modern city.
     if theme == "steampunk_city":
         ground_y = 1460
-        parts = [_svg_sky_backdrop("storm_overcast", rng, ground_y, theme=theme)]
+        parts = [_svg_sky_backdrop("storm_overcast", rng, ground_y, theme=theme, head_x=_head_x_from_scene(scene))]
         # Distant brick rooftops + chimneys with smoke
         parts.append(f'<path d="M0,1080 L0,700 L150,700 L150,620 L260,620 L260,780 L430,780 L430,600 L560,600 L560,740 L760,740 L760,640 L900,640 L900,780 L1080,780 L1080,1080 Z" fill="#57534e" stroke="{INK}" stroke-width="5"/>')
         for chx, chy in ((200, 560), (500, 540), (830, 580)):
@@ -2400,7 +2449,7 @@ def _build_scene_svg_core(scene: Optional[dict], theme: str) -> str:
     # ── 2. NATURE PARK & FOREST JUNGLE & SKY CLOUDS & ARCTIC SNOW & DESERT & RUINS
     if theme in ("nature_park", "forest_jungle", "sky_clouds", "arctic_snow", "desert_heat", "ancient_ruins", "volcano_lava"):
         ground_y = 1460
-        parts = [_svg_sky_backdrop(mood, rng, ground_y, theme=theme)]
+        parts = [_svg_sky_backdrop(mood, rng, ground_y, theme=theme, head_x=_head_x_from_scene(scene))]
         if theme == "forest_jungle":
             # 4 Layouts: Dense canopy (A), Swamp/stream (B), Vine clearing (C), Misty twilight jungle (D)
             bg_c = "#064e3b" if is_dark or layout == "D" else "#14532d"
@@ -2665,7 +2714,7 @@ def _build_scene_svg_core(scene: Optional[dict], theme: str) -> str:
 
     if theme == "rooftop_skyline":
         ground_y = 1460
-        parts = [_svg_sky_backdrop(mood, rng, ground_y, theme=theme)]
+        parts = [_svg_sky_backdrop(mood, rng, ground_y, theme=theme, head_x=_head_x_from_scene(scene))]
         is_balcony = layout == "D" or (scene and "balcony" in str(scene.get("narration") or "").lower())
         for bx in range(0, 1080, 130):
             bh = rng.randint(460, 920)
@@ -3126,7 +3175,7 @@ def _build_scene_svg_core(scene: Optional[dict], theme: str) -> str:
             '''
         elif theme == "swimming_pool":
             props = f'''
-              {_svg_sky_backdrop(mood, rng, 1060, theme=theme)}
+              {_svg_sky_backdrop(mood, rng, 1060, theme=theme, head_x=_head_x_from_scene(scene))}
               <rect x="0" y="1060" width="1080" height="400" fill="#e2e8f0" stroke="{INK}" stroke-width="5"/>
               <rect x="85" y="760" width="190" height="300" rx="10" fill="#334155" stroke="{INK}" stroke-width="5"/>
               <rect x="850" y="980" width="24" height="360" fill="#94a3b8" stroke="{INK}" stroke-width="4"/>

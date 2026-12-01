@@ -411,8 +411,15 @@ def compile_world_recipe_to_svg(
         # Fidelity Round 4: pass the scene theme so the sky painter
         # gates sun/moon discs for no-open-sky themes (underwater /
         # enclosed) on the recipe path too.
+        # Fidelity Round 5: pass the head x so a storm bolt stays clear
+        # of the actor's head on the recipe path too.
+        _head_x = None
+        try:
+            _head_x = float((scene or {}).get("stickman_x", 0.5)) * 1080.0
+        except (TypeError, ValueError):
+            _head_x = None
         parts.append(_svg_sky_v2(eff_mood, rng, hy if shell != "aerial_sky" else 1920,
-                                 theme=str((scene or {}).get("world_theme") or "")))
+                                 theme=str((scene or {}).get("world_theme") or ""), head_x=_head_x))
         parts.append(_svg_horizon(str(rc.get("horizon") or "none"), hy, is_dark, rng))
 
     # 2. Floor / Deck / Ground Plane (calibrated to dynamic camera horizon hy!)

@@ -404,14 +404,16 @@ def compute_pose(anim: str, t: float) -> dict:
         fx = "idea_bulb"
         dy = -6 * abs(math.sin(t * 3.0))
         head_tilt = -0.08 + 0.05 * math.sin(t * 3.0)
-        l_sh, l_el = 2.15, 2.55
-        # QA Round 3: point, don't wave. The old pose raised the forearm
-        # straight up beside the head (r_el ~ -87 deg), which read as a
-        # greeting wave. The pointing arm is now nearly straight and
-        # near-horizontal, hand well clear of the head, aimed sideways
-        # at the target. Mirrored in static/stickman_preview.js.
-        r_sh = -0.35 + 0.05 * math.sin(t * 5.0)
-        r_el = -0.18 + 0.05 * math.sin(t * 5.0)
+        # Fidelity Round 5: hold the point, don't wave. The Round 3 pose
+        # still read as a wave in some shots: the arm sloped UP to chin
+        # height (r_sh -0.35), rocked at 5 rad/s, and the other arm hung
+        # angled outward. The pointing arm is now level/slightly down
+        # (hand at shoulder height, finger aiming at the target below
+        # eye level), FROZEN (no oscillation — a held point, unlike
+        # panic_wave's 15 rad/s rock), and the other arm hangs straight
+        # down close to the body. Mirrored in static/stickman_preview.js.
+        l_sh, l_el = 1.75, 1.85
+        r_sh, r_el = 0.02, 0.10
         string_swing = 0.12 * math.sin(t * 4.0)
 
     elif anim == "hungry_clutch":
@@ -1794,7 +1796,9 @@ def draw_stickman_on_image(
         _flen = math.hypot(_fx1 - _fx0, _fy1 - _fy0)
         if _flen > 1.0:
             _ux, _uy = (_fx1 - _fx0) / _flen, (_fy1 - _fy0) / _flen
-            _tip = (_fx1 + _ux * 26 * s, _fy1 + _uy * 26 * s)
+            # Fidelity Round 5: longer finger (26 -> 36px) so the point
+            # reads at video scale; still along the forearm axis.
+            _tip = (_fx1 + _ux * 36 * s, _fy1 + _uy * 36 * s)
             _draw_capsule(d, r_hand_p, _tip, max(3, int(round(9 * s))), limb_col_front, OUTLINE, max(2, int(round(4 * s))))
 
     if pose["fx"] == "eat_prop":

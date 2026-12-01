@@ -307,10 +307,11 @@
       fx = "idea_bulb";
       dy = -6 * Math.abs(Math.sin(t * 3.0));
       headTilt = -0.08 + 0.05 * Math.sin(t * 3.0);
-      lSh = 2.15; lEl = 2.55;
-      // QA Round 3: point, don't wave (mirrors Python compute_pose).
-      rSh = -0.35 + 0.05 * Math.sin(t * 5.0);
-      rEl = -0.18 + 0.05 * Math.sin(t * 5.0);
+      lSh = 1.75; lEl = 1.85;
+      // Fidelity Round 5: hold the point, don't wave (mirrors Python
+      // compute_pose) — level arm, frozen angles, other arm straight down.
+      rSh = 0.02;
+      rEl = 0.10;
       stringSwing = 0.12 * Math.sin(t * 4.0);
     } else if (anim === "hungry_clutch") {
       eyeMode = "dizzy";
