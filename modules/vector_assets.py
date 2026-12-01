@@ -9,6 +9,7 @@ from collections import OrderedDict
 import hashlib
 import io
 import math
+import random
 import re
 import threading
 from typing import Optional
@@ -1278,6 +1279,224 @@ def get_asset_png_bytes(
         while len(_PNG_CACHE) > 160:
             _PNG_CACHE.popitem(last=False)
     return data
+
+
+# ── Stream A: plan-view (top-down) hero fragments ─────────────────────────
+# Flat, from-above drawings in 1080x1920 STAGE coordinates, for the
+# plan-view compiler in svg_vector_engine._build_plan_view_svg. A hero
+# with no sensible flat form (faces, floating eyes, silhouettes) maps
+# to "" — drawing its side-view form on a map would be worse than
+# omitting it. No topic names, no narration keywords: the key is the
+# hero_prop mechanism shared by every topic.
+def plan_view_fragment(hero_prop: str, cx: float, cy: float, s: float,
+                       rng: random.Random) -> tuple[str, int]:
+    """Return (svg_group, width_px) for a hero seen from directly above.
+
+    The group carries BOTH markers: ``data-hero``/``data-hero-w`` (the
+    established hero-presence contract — the hero IS present, drawn
+    flat) and ``data-plan-hero``/``data-plan-hero-w`` (records that
+    this drawing is the flat plan-view form, not the side-view form).
+    """
+    hp = str(hero_prop or "")
+    x, y = float(cx), float(cy)
+
+    def _group(name: str, width: int, inner: str) -> tuple[str, int]:
+        return (f'<g data-plan-hero="{name}" data-plan-hero-w="{width}" '
+                f'data-hero="{name}" data-hero-w="{width}">{inner}</g>', width)
+
+    if hp in ("island_wide", "floating_island"):
+        # Island top: sand disc, grass ring, palm seen from above
+        # (frond star), rock blob, surrounding wave ring.
+        fronds = ""
+        for k in range(6):
+            ang = math.radians(k * 60 + 15)
+            fx = x + 95 * s * math.cos(ang)
+            fy = y - 20 * s + 95 * s * math.sin(ang)
+            fronds += (f'<ellipse cx="{fx:.0f}" cy="{fy:.0f}" rx="{88 * s:.0f}" ry="{26 * s:.0f}" '
+                       f'fill="#22c55e" stroke="{INK}" stroke-width="4" '
+                       f'transform="rotate({k * 60 + 15:.0f} {fx:.0f} {fy:.0f})"/>')
+        inner = (
+            f'<ellipse cx="{x}" cy="{y}" rx="{330 * s:.0f}" ry="{250 * s:.0f}" fill="#e7c27a" stroke="{INK}" stroke-width="6"/>'
+            f'<ellipse cx="{x}" cy="{y}" rx="{285 * s:.0f}" ry="{210 * s:.0f}" fill="#4ade80" stroke="{INK}" stroke-width="4"/>'
+            f'<ellipse cx="{x - 150 * s:.0f}" cy="{y + 90 * s:.0f}" rx="{70 * s:.0f}" ry="{48 * s:.0f}" fill="#94a3b8" stroke="{INK}" stroke-width="4"/>'
+            f'<ellipse cx="{x}" cy="{y}" rx="{395 * s:.0f}" ry="{300 * s:.0f}" fill="none" stroke="#e0f2fe" stroke-width="7" stroke-opacity="0.7"/>'
+            + fronds +
+            f'<circle cx="{x}" cy="{y - 20 * s:.0f}" r="{26 * s:.0f}" fill="#78350f" stroke="{INK}" stroke-width="4"/>'
+        )
+        return _group(hp, int(790 * s), inner)
+    if hp == "skull_island":
+        inner = (
+            f'<ellipse cx="{x}" cy="{y}" rx="{300 * s:.0f}" ry="{230 * s:.0f}" fill="#94a3b8" stroke="{INK}" stroke-width="6"/>'
+            f'<ellipse cx="{x - 105 * s:.0f}" cy="{y - 40 * s:.0f}" rx="{62 * s:.0f}" ry="{52 * s:.0f}" fill="#1e293b"/>'
+            f'<ellipse cx="{x + 105 * s:.0f}" cy="{y - 40 * s:.0f}" rx="{62 * s:.0f}" ry="{52 * s:.0f}" fill="#1e293b"/>'
+            f'<rect x="{x - 70 * s:.0f}" y="{y + 90 * s:.0f}" width="{140 * s:.0f}" height="{70 * s:.0f}" rx="18" fill="#e2e8f0" stroke="{INK}" stroke-width="4"/>'
+            f'<ellipse cx="{x}" cy="{y}" rx="{370 * s:.0f}" ry="{285 * s:.0f}" fill="none" stroke="#e0f2fe" stroke-width="7" stroke-opacity="0.7"/>'
+        )
+        return _group(hp, int(740 * s), inner)
+    if hp == "whale":
+        inner = (
+            f'<ellipse cx="{x}" cy="{y}" rx="{310 * s:.0f}" ry="{95 * s:.0f}" fill="#334155" stroke="{INK}" stroke-width="6"/>'
+            f'<ellipse cx="{x - 60 * s:.0f}" cy="{y - 18 * s:.0f}" rx="{180 * s:.0f}" ry="{58 * s:.0f}" fill="#64748b"/>'
+            f'<polygon points="{x + 300 * s:.0f},{y} {x + 420 * s:.0f},{y - 70 * s:.0f} {x + 400 * s:.0f},{y} {x + 420 * s:.0f},{y + 70 * s:.0f}" fill="#475569" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+            f'<circle cx="{x - 230 * s:.0f}" cy="{y - 20 * s:.0f}" r="{14 * s:.0f}" fill="#0b1220"/>'
+            f'<circle cx="{x - 260 * s:.0f}" cy="{y - 90 * s:.0f}" r="{10 * s:.0f}" fill="#e0f2fe" fill-opacity="0.8"/>'
+            f'<circle cx="{x - 240 * s:.0f}" cy="{y - 130 * s:.0f}" r="{13 * s:.0f}" fill="#e0f2fe" fill-opacity="0.6"/>'
+        )
+        return _group(hp, int(840 * s), inner)
+    if hp == "ghost_ship":
+        inner = (
+            f'<ellipse cx="{x}" cy="{y}" rx="{330 * s:.0f}" ry="{120 * s:.0f}" fill="#78350f" stroke="{INK}" stroke-width="6"/>'
+            f'<rect x="{x - 260 * s:.0f}" y="{y - 70 * s:.0f}" width="{520 * s:.0f}" height="{140 * s:.0f}" rx="60" fill="#92400e" stroke="{INK}" stroke-width="5"/>'
+            f'<line x1="{x - 260 * s:.0f}" y1="{y}" x2="{x + 260 * s:.0f}" y2="{y}" stroke="{INK}" stroke-width="4"/>'
+            f'<circle cx="{x - 120 * s:.0f}" cy="{y}" r="{30 * s:.0f}" fill="#451a03" stroke="{INK}" stroke-width="4"/>'
+            f'<circle cx="{x + 120 * s:.0f}" cy="{y}" r="{30 * s:.0f}" fill="#451a03" stroke="{INK}" stroke-width="4"/>'
+            f'<polygon points="{x + 330 * s:.0f},{y} {x + 430 * s:.0f},{y - 34 * s:.0f} {x + 430 * s:.0f},{y + 34 * s:.0f}" fill="#57534e" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+        )
+        return _group(hp, int(860 * s), inner)
+    if hp == "treasure_chest":
+        inner = (
+            f'<rect x="{x - 190 * s:.0f}" y="{y - 130 * s:.0f}" width="{380 * s:.0f}" height="{260 * s:.0f}" rx="26" fill="#92400e" stroke="{INK}" stroke-width="6"/>'
+            f'<rect x="{x - 190 * s:.0f}" y="{y - 34 * s:.0f}" width="{380 * s:.0f}" height="{68 * s:.0f}" fill="#78350f" stroke="{INK}" stroke-width="4"/>'
+            f'<circle cx="{x}" cy="{y}" r="{42 * s:.0f}" fill="#facc15" stroke="{INK}" stroke-width="5"/>'
+            f'<circle cx="{x - 130 * s:.0f}" cy="{y - 80 * s:.0f}" r="{16 * s:.0f}" fill="#fde047"/>'
+            f'<circle cx="{x + 130 * s:.0f}" cy="{y + 80 * s:.0f}" r="{16 * s:.0f}" fill="#fde047"/>'
+        )
+        return _group(hp, int(380 * s), inner)
+    if hp in ("time_crystal", "fire_crystal", "wind_jewel"):
+        col = {"time_crystal": "#34d399", "fire_crystal": "#ef4444", "wind_jewel": "#22d3ee"}[hp]
+        col2 = {"time_crystal": "#a7f3d0", "fire_crystal": "#fca5a5", "wind_jewel": "#a5f3fc"}[hp]
+        inner = (
+            f'<polygon points="{x},{y - 190 * s:.0f} {x + 150 * s:.0f},{y - 60 * s:.0f} {x + 110 * s:.0f},{y + 150 * s:.0f} {x - 110 * s:.0f},{y + 150 * s:.0f} {x - 150 * s:.0f},{y - 60 * s:.0f}" fill="{col}" stroke="{INK}" stroke-width="6" stroke-linejoin="round"/>'
+            f'<polygon points="{x},{y - 190 * s:.0f} {x + 150 * s:.0f},{y - 60 * s:.0f} {x},{y + 20 * s:.0f} {x - 150 * s:.0f},{y - 60 * s:.0f}" fill="{col2}" stroke="{INK}" stroke-width="3"/>'
+            f'<circle cx="{x}" cy="{y + 20 * s:.0f}" r="{30 * s:.0f}" fill="#ffffff" fill-opacity="0.85"/>'
+        )
+        return _group(hp, int(300 * s), inner)
+    if hp == "clockwork_jewel":
+        teeth = ""
+        for k in range(8):
+            ang = math.radians(k * 45)
+            tx = x + 150 * s * math.cos(ang)
+            ty = y + 150 * s * math.sin(ang)
+            teeth += f'<rect x="{tx - 22 * s:.0f}" y="{ty - 22 * s:.0f}" width="{44 * s:.0f}" height="{44 * s:.0f}" fill="#b45309" stroke="{INK}" stroke-width="3" transform="rotate({k * 45:.0f} {tx:.0f} {ty:.0f})"/>'
+        inner = (teeth +
+            f'<circle cx="{x}" cy="{y}" r="{140 * s:.0f}" fill="#f59e0b" stroke="{INK}" stroke-width="6"/>'
+            f'<circle cx="{x}" cy="{y}" r="{62 * s:.0f}" fill="#fef3c7" stroke="{INK}" stroke-width="4"/>'
+            f'<circle cx="{x}" cy="{y}" r="{24 * s:.0f}" fill="#dc2626"/>')
+        return _group(hp, int(390 * s), inner)
+    if hp == "pearl":
+        inner = (
+            f'<path d="M{x - 220 * s:.0f},{y + 60 * s:.0f} Q{x},{y + 220 * s:.0f} {x + 220 * s:.0f},{y + 60 * s:.0f} Q{x + 110 * s:.0f},{y - 120 * s:.0f} {x},{y - 60 * s:.0f} Q{x - 110 * s:.0f},{y - 120 * s:.0f} {x - 220 * s:.0f},{y + 60 * s:.0f} Z" fill="#c084fc" stroke="{INK}" stroke-width="5"/>'
+            f'<circle cx="{x}" cy="{y - 10 * s:.0f}" r="{95 * s:.0f}" fill="#fdf4ff" stroke="{INK}" stroke-width="5"/>'
+            f'<circle cx="{x - 32 * s:.0f}" cy="{y - 42 * s:.0f}" r="{26 * s:.0f}" fill="#ffffff"/>'
+        )
+        return _group(hp, int(440 * s), inner)
+    if hp == "dino_egg":
+        inner = (
+            f'<ellipse cx="{x}" cy="{y}" rx="{150 * s:.0f}" ry="{185 * s:.0f}" fill="#fef3c7" stroke="{INK}" stroke-width="6"/>'
+            f'<circle cx="{x - 60 * s:.0f}" cy="{y - 60 * s:.0f}" r="{18 * s:.0f}" fill="#d6a35c"/>'
+            f'<circle cx="{x + 55 * s:.0f}" cy="{y + 20 * s:.0f}" r="{22 * s:.0f}" fill="#d6a35c"/>'
+            f'<circle cx="{x - 20 * s:.0f}" cy="{y + 90 * s:.0f}" r="{15 * s:.0f}" fill="#d6a35c"/>'
+            f'<polyline points="{x - 90 * s:.0f},{y - 120 * s:.0f} {x - 30 * s:.0f},{y - 60 * s:.0f} {x - 70 * s:.0f},{y} {x},{y + 50 * s:.0f}" fill="none" stroke="{INK}" stroke-width="4"/>'
+        )
+        return _group(hp, int(300 * s), inner)
+    if hp == "dino_nest":
+        eggs = ""
+        for dx, dy in ((-95, -30), (95, -20), (0, 80)):
+            eggs += f'<ellipse cx="{x + dx * s:.0f}" cy="{y + dy * s:.0f}" rx="{62 * s:.0f}" ry="{78 * s:.0f}" fill="#fef3c7" stroke="{INK}" stroke-width="4"/>'
+        inner = (
+            f'<circle cx="{x}" cy="{y}" r="{250 * s:.0f}" fill="none" stroke="#a16207" stroke-width="{70 * s:.0f}"/>'
+            f'<circle cx="{x}" cy="{y}" r="{250 * s:.0f}" fill="none" stroke="#d97706" stroke-width="{70 * s:.0f}" stroke-dasharray="{46 * s:.0f} {30 * s:.0f}"/>'
+            + eggs
+        )
+        return _group(hp, int(570 * s), inner)
+    if hp == "airship":
+        inner = (
+            f'<ellipse cx="{x}" cy="{y - 60 * s:.0f}" rx="{110 * s:.0f}" ry="{300 * s:.0f}" fill="#dc2626" stroke="{INK}" stroke-width="6"/>'
+            f'<ellipse cx="{x}" cy="{y - 60 * s:.0f}" rx="{110 * s:.0f}" ry="{300 * s:.0f}" fill="none" stroke="#fca5a5" stroke-width="10" stroke-dasharray="{60 * s:.0f} {40 * s:.0f}"/>'
+            f'<rect x="{x - 70 * s:.0f}" y="{y + 180 * s:.0f}" width="{140 * s:.0f}" height="{150 * s:.0f}" rx="24" fill="#78350f" stroke="{INK}" stroke-width="5"/>'
+            f'<polygon points="{x},{y + 240 * s:.0f} {x - 90 * s:.0f},{y + 330 * s:.0f} {x + 90 * s:.0f},{y + 330 * s:.0f}" fill="#92400e" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+            f'<line x1="{x}" y1="{y + 240 * s:.0f}" x2="{x}" y2="{y + 180 * s:.0f}" stroke="{INK}" stroke-width="5"/>'
+        )
+        return _group(hp, int(220 * s), inner)
+    if hp == "trex_dinosaur":
+        inner = (
+            f'<ellipse cx="{x}" cy="{y}" rx="{230 * s:.0f}" ry="{120 * s:.0f}" fill="#15803d" stroke="{INK}" stroke-width="6"/>'
+            f'<circle cx="{x - 250 * s:.0f}" cy="{y - 20 * s:.0f}" r="{80 * s:.0f}" fill="#16a34a" stroke="{INK}" stroke-width="5"/>'
+            f'<polygon points="{x + 220 * s:.0f},{y} {x + 420 * s:.0f},{y - 40 * s:.0f} {x + 420 * s:.0f},{y + 40 * s:.0f}" fill="#15803d" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+            f'<ellipse cx="{x - 110 * s:.0f}" cy="{y + 110 * s:.0f}" rx="{42 * s:.0f}" ry="{30 * s:.0f}" fill="#14532d" stroke="{INK}" stroke-width="4"/>'
+            f'<ellipse cx="{x + 90 * s:.0f}" cy="{y + 110 * s:.0f}" rx="{42 * s:.0f}" ry="{30 * s:.0f}" fill="#14532d" stroke="{INK}" stroke-width="4"/>'
+            f'<circle cx="{x - 270 * s:.0f}" cy="{y - 40 * s:.0f}" r="{12 * s:.0f}" fill="#0b1220"/>'
+            f'<polyline points="{x - 320 * s:.0f},{y + 10 * s:.0f} {x - 280 * s:.0f},{y + 34 * s:.0f} {x - 230 * s:.0f},{y + 10 * s:.0f}" fill="none" stroke="#e2e8f0" stroke-width="5"/>'
+        )
+        return _group(hp, int(840 * s), inner)
+    if hp == "fire_dragon":
+        inner = (
+            f'<path d="M{x - 320 * s:.0f},{y + 60 * s:.0f} Q{x - 120 * s:.0f},{y - 140 * s:.0f} {x + 80 * s:.0f},{y - 20 * s:.0f} Q{x + 220 * s:.0f},{y + 60 * s:.0f} {x + 330 * s:.0f},{y - 60 * s:.0f}" fill="none" stroke="#b91c1c" stroke-width="{64 * s:.0f}" stroke-linecap="round"/>'
+            f'<polygon points="{x - 60 * s:.0f},{y - 90 * s:.0f} {x - 220 * s:.0f},{y - 260 * s:.0f} {x - 140 * s:.0f},{y - 40 * s:.0f}" fill="#dc2626" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+            f'<polygon points="{x + 40 * s:.0f},{y - 80 * s:.0f} {x + 200 * s:.0f},{y - 250 * s:.0f} {x + 130 * s:.0f},{y - 30 * s:.0f}" fill="#ef4444" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+            f'<circle cx="{x + 340 * s:.0f}" cy="{y - 70 * s:.0f}" r="{52 * s:.0f}" fill="#7f1d1d" stroke="{INK}" stroke-width="5"/>'
+            f'<circle cx="{x + 356 * s:.0f}" cy="{y - 84 * s:.0f}" r="{10 * s:.0f}" fill="#facc15"/>'
+        )
+        return _group(hp, int(760 * s), inner)
+    if hp == "lava_golem":
+        inner = (
+            f'<polygon points="{x - 200 * s:.0f},{y + 140 * s:.0f} {x - 230 * s:.0f},{y - 60 * s:.0f} {x - 90 * s:.0f},{y - 190 * s:.0f} {x + 110 * s:.0f},{y - 170 * s:.0f} {x + 220 * s:.0f},{y - 30 * s:.0f} {x + 180 * s:.0f},{y + 150 * s:.0f}" fill="#44403c" stroke="{INK}" stroke-width="6" stroke-linejoin="round"/>'
+            f'<polyline points="{x - 120 * s:.0f},{y + 100 * s:.0f} {x - 40 * s:.0f},{y} {x - 90 * s:.0f},{y - 110 * s:.0f}" fill="none" stroke="#f97316" stroke-width="12" stroke-linecap="round"/>'
+            f'<polyline points="{x + 60 * s:.0f},{y + 110 * s:.0f} {x + 40 * s:.0f},{y - 10 * s:.0f} {x + 130 * s:.0f},{y - 90 * s:.0f}" fill="none" stroke="#f97316" stroke-width="12" stroke-linecap="round"/>'
+            f'<circle cx="{x}" cy="{y - 120 * s:.0f}" r="{58 * s:.0f}" fill="#57534e" stroke="{INK}" stroke-width="5"/>'
+            f'<circle cx="{x - 22 * s:.0f}" cy="{y - 130 * s:.0f}" r="{10 * s:.0f}" fill="#fbbf24"/>'
+            f'<circle cx="{x + 22 * s:.0f}" cy="{y - 130 * s:.0f}" r="{10 * s:.0f}" fill="#fbbf24"/>'
+        )
+        return _group(hp, int(460 * s), inner)
+    if hp == "sunken_dome":
+        dots = ""
+        for dx, dy in ((-110, -40), (60, -90), (120, 60), (-40, 90), (0, 0)):
+            dots += f'<rect x="{x + dx * s - 26 * s:.0f}" y="{y + dy * s - 26 * s:.0f}" width="{52 * s:.0f}" height="{52 * s:.0f}" fill="#94a3b8" stroke="{INK}" stroke-width="3"/>'
+        inner = (
+            f'<circle cx="{x}" cy="{y}" r="{270 * s:.0f}" fill="#bae6fd" fill-opacity="0.55" stroke="{INK}" stroke-width="6"/>'
+            f'<circle cx="{x}" cy="{y}" r="{200 * s:.0f}" fill="none" stroke="#e0f2fe" stroke-width="6" stroke-opacity="0.8"/>'
+            + dots +
+            f'<circle cx="{x}" cy="{y}" r="{270 * s:.0f}" fill="none" stroke="#ffffff" stroke-width="4" stroke-opacity="0.5"/>'
+        )
+        return _group(hp, int(540 * s), inner)
+    if hp == "clockwork_robot":
+        inner = (
+            f'<rect x="{x - 130 * s:.0f}" y="{y - 150 * s:.0f}" width="{260 * s:.0f}" height="{300 * s:.0f}" rx="40" fill="#94a3b8" stroke="{INK}" stroke-width="6"/>'
+            f'<circle cx="{x}" cy="{y - 190 * s:.0f}" r="{80 * s:.0f}" fill="#cbd5e1" stroke="{INK}" stroke-width="5"/>'
+            f'<circle cx="{x - 28 * s:.0f}" cy="{y - 200 * s:.0f}" r="{14 * s:.0f}" fill="#dc2626"/>'
+            f'<circle cx="{x + 28 * s:.0f}" cy="{y - 200 * s:.0f}" r="{14 * s:.0f}" fill="#dc2626"/>'
+            f'<circle cx="{x - 160 * s:.0f}" cy="{y}" r="{52 * s:.0f}" fill="#f59e0b" stroke="{INK}" stroke-width="4"/>'
+            f'<circle cx="{x + 160 * s:.0f}" cy="{y}" r="{52 * s:.0f}" fill="#f59e0b" stroke="{INK}" stroke-width="4"/>'
+            f'<circle cx="{x}" cy="{y + 20 * s:.0f}" r="{44 * s:.0f}" fill="#fef3c7" stroke="{INK}" stroke-width="4"/>'
+        )
+        return _group(hp, int(430 * s), inner)
+    if hp == "torn_map":
+        inner = (
+            f'<polygon points="{x - 210 * s:.0f},{y - 140 * s:.0f} {x + 190 * s:.0f},{y - 160 * s:.0f} {x + 220 * s:.0f},{y + 130 * s:.0f} {x - 180 * s:.0f},{y + 150 * s:.0f}" fill="#fde68a" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+            f'<path d="M{x - 140 * s:.0f},{y - 60 * s:.0f} Q{x},{y - 120 * s:.0f} {x + 130 * s:.0f},{y - 40 * s:.0f} T{x + 120 * s:.0f},{y + 80 * s:.0f}" fill="none" stroke="#92400e" stroke-width="5" stroke-dasharray="{22 * s:.0f} {14 * s:.0f}"/>'
+            f'<polyline points="{x - 60 * s:.0f},{y + 40 * s:.0f} {x + 60 * s:.0f},{y + 110 * s:.0f} {x - 60 * s:.0f},{y + 110 * s:.0f} {x + 60 * s:.0f},{y + 40 * s:.0f}" fill="none" stroke="#dc2626" stroke-width="8"/>'
+        )
+        return _group(hp, int(440 * s), inner)
+    if hp == "spike_trap":
+        spikes = ""
+        for dx, dy in ((-90, -50), (90, -50), (0, 0), (-90, 70), (90, 70)):
+            spikes += f'<polygon points="{x + dx * s:.0f},{y + dy * s - 44 * s:.0f} {x + dx * s - 26 * s:.0f},{y + dy * s + 30 * s:.0f} {x + dx * s + 26 * s:.0f},{y + dy * s + 30 * s:.0f}" fill="#e2e8f0" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+        inner = (
+            f'<circle cx="{x}" cy="{y}" r="{220 * s:.0f}" fill="#78716c" stroke="{INK}" stroke-width="6"/>'
+            + spikes
+        )
+        return _group(hp, int(440 * s), inner)
+    if hp == "curse_tablet":
+        inner = (
+            f'<rect x="{x - 170 * s:.0f}" y="{y - 210 * s:.0f}" width="{340 * s:.0f}" height="{420 * s:.0f}" rx="30" fill="#a8a29e" stroke="{INK}" stroke-width="6"/>'
+            f'<line x1="{x - 110 * s:.0f}" y1="{y - 120 * s:.0f}" x2="{x + 110 * s:.0f}" y2="{y - 120 * s:.0f}" stroke="{INK}" stroke-width="6"/>'
+            f'<line x1="{x - 110 * s:.0f}" y1="{y - 40 * s:.0f}" x2="{x + 110 * s:.0f}" y2="{y - 40 * s:.0f}" stroke="{INK}" stroke-width="6"/>'
+            f'<circle cx="{x}" cy="{y + 90 * s:.0f}" r="{52 * s:.0f}" fill="#7f1d1d" stroke="{INK}" stroke-width="4"/>'
+        )
+        return _group(hp, int(340 * s), inner)
+    # No flat form: faces, floating eyes, silhouettes, swords held in a
+    # hand. Returning "" keeps the side-view drawing off the map.
+    return "", 0
 
 
 def _resolve_anchor_xy(spec: dict, meta: dict, seed_idx: int) -> tuple[float, float, float]:

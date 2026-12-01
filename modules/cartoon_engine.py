@@ -86,25 +86,237 @@ def get_scene_actor_scale(theme: str, base_scale: float = 1.05, shot_type: Optio
     return max(0.25, min(3.20, float(base_scale) * factor))
 
 
-# ── Phase 8: keep the actor off the shot-intent hero ──────────────────────
-# In the Python composite (render_unified_2d_frame, used by the video
-# renderer) the actor is drawn ON TOP of the background, so on macro /
-# closeup / silhouette shots it covers the hero prop (the captain's face,
-# the glowing eyes, the monsters). Hide the actor when a hero prop owns
-# the frame; on a silhouette monster/entity shot shrink it and push it to
-# the screen edge instead, as the cue directs ("ép nhân vật lùi sát mép").
-# Shots WITHOUT a hero (walking, watchful eyes, smoke, collapse, pointing)
+# ── Stream C: layout-solver geometry ───────────────────────────────────────
+# Actor bbox measured by rasterising the actor alone across anims/facings
+# (see arch_stream_C.md §6): hip-relative offsets in units of
+# s = (stage_width / 1080) * s_scale. The standing box covers pointing
+# arms, panic waves and raised (fly) arms; horizontal/rotating anims
+# sweep a wider, flatter box.
+_ACTOR_BOX_STANDING = (-240.0, -350.0, 240.0, 215.0)
+_ACTOR_BOX_HORIZONTAL = (-300.0, -300.0, 300.0, 310.0)
+# Core box (head + torso, no outstretched arms): the overlap that reads
+# as "the actor covers the hero". A pointing arm reaching INTO the hero
+# bbox is the pointing gesture itself, not an occlusion bug, so the
+# layout solver decides overlap on the core box and only uses the full
+# box for in-frame checks.
+_ACTOR_CORE_BOX = (-160.0, -260.0, 170.0, 215.0)
+_ACTOR_HORIZONTAL_ANIMS = frozenset({
+    "lie_flat_floor", "faint_flat", "crawl_ground", "freefall",
+    "fall_tumble", "backflip_spin", "trip_fall",
+})
+
+
+def actor_box_from_xy(ax_px: float, ay_px: float, s_px: float,
+                      anim: Optional[str] = None, core: bool = False) -> tuple[float, float, float, float]:
+    """Hip-relative actor bbox in stage pixels (s_px already includes W/1080)."""
+    if core:
+        _o = _ACTOR_CORE_BOX
+    else:
+        _o = _ACTOR_BOX_HORIZONTAL if str(anim or "").lower() in _ACTOR_HORIZONTAL_ANIMS else _ACTOR_BOX_STANDING
+    return (ax_px + _o[0] * s_px, ay_px + _o[1] * s_px,
+            ax_px + _o[2] * s_px, ay_px + _o[3] * s_px)
+
+
+def design_actor_anchor(scene: dict, sx_raw: float, sy_raw: float) -> tuple[float, float, float]:
+    """Design-time (sx, sy, s_scale) for a raw actor point.
+
+    Mirrors render_unified_2d_frame's shot-type position/scale
+    adjustments. This is only the DESIGN estimate used by the SVG-side
+    solver and by ctx-less calls; the runtime solver in
+    resolve_hero_actor_adjustment uses the exact values when a ctx is
+    supplied, so drift here can only cost margin, never correctness.
+    """
+    _sc = scene if isinstance(scene, dict) else {}
+    _theme = str(_sc.get("world_theme") or "city_street")
+    _shot = str(_sc.get("shot_type") or "medium")
+    _anim = str(_sc.get("stickman_anim") or "")
+    _raw = float(_sc.get("stickman_scale", 1.05) or 1.05)
+    _s = get_scene_actor_scale(_theme, _raw, shot_type=_shot)
+    _sx, _sy = float(sx_raw), float(sy_raw)
+    _fg_lock = _sc.get("fg_container") not in (None, "none", "auto")
+    _mode = _sc.get("scale_mode")
+    if _shot == "extreme_closeup":
+        _s *= 1.15
+    elif _shot == "closeup":
+        _s *= 1.08
+    elif _shot == "medium" and _mode not in ("giant", "tiny"):
+        _s *= 1.16
+    elif _shot == "wide" and _mode not in ("giant", "tiny"):
+        _s = max(_s * 0.68, 0.58)
+        if not _fg_lock and _anim not in ("freefall", "fly_sky"):
+            _sy = max(_sy, 0.75)
+    elif _shot == "over_the_shoulder" and not _fg_lock:
+        if _anim == "slump_desk":
+            _sx, _sy = 0.48, 0.72
+            _s *= 1.45
+        else:
+            _sx, _sy = 0.28, 0.84
+            _s = max(_s * 1.95, 1.75)
+    elif _shot == "silhouette_backlit":
+        _s *= 1.32
+    elif _shot in ("worm_eye_up", "low_angle") and _mode != "tiny":
+        _s *= (1.72 if _shot == "worm_eye_up" else 1.38)
+        if not _fg_lock and _anim not in ("freefall", "fly_sky"):
+            _sy = max(_sy, 0.82 if _shot == "worm_eye_up" else 0.77)
+    elif _shot in ("bird_eye_down", "high_angle") and _mode != "giant":
+        _s *= (0.72 if _shot == "bird_eye_down" else 0.80)
+        if not _fg_lock and _anim not in ("freefall", "fall_tumble", "fly_sky", "float_panic"):
+            _sy = max(0.60, min(0.72, _sy))
+    elif _shot == "rule_thirds_left" and not _fg_lock:
+        _sx = min(_sx, 0.34)
+        _s *= 1.18
+    elif _shot == "rule_thirds_right" and not _fg_lock:
+        _sx = max(_sx, 0.66)
+        _s *= 1.18
+    return _sx, _sy, _s
+
+
+def actor_stage_bbox(scene: dict, t: float = 0.75, dur: float = 1.5,
+                     mult: float = 1.0, edge_x: Optional[float] = None,
+                     hide: bool = False, core: bool = False,
+                     stage_size: tuple[int, int] = (1188, 2112)) -> tuple[float, float, float, float]:
+    """Design-time actor bbox in stage pixels at time t (probe/solver use).
+
+    Interpolates the raw start->end path with the renderer's ease, then
+    applies the design anchor adjustments. Returns an empty box when
+    the actor is hidden.
+    """
+    if hide:
+        return (0.0, 0.0, 0.0, 0.0)
+    _sc = scene if isinstance(scene, dict) else {}
+    _W, _H = stage_size
+    try:
+        _sx0 = float(_sc.get("stickman_x", 0.5))
+        _sy0 = float(_sc.get("stickman_y", 0.67))
+        _sx1 = float(_sc.get("stickman_end_x", _sx0))
+        _sy1 = float(_sc.get("stickman_end_y", _sy0))
+    except (TypeError, ValueError):
+        _sx0 = _sx1 = 0.5
+        _sy0 = _sy1 = 0.67
+    _prog = min(1.0, max(0.0, float(t) / max(float(dur), 0.25)))
+    _p = _ease_out_cubic(_prog)
+    _sx, _sy, _s = design_actor_anchor(_sc, _sx0 + (_sx1 - _sx0) * _p, _sy0 + (_sy1 - _sy0) * _p)
+    if edge_x is not None:
+        _sx = float(edge_x)
+    return actor_box_from_xy(_sx * _W, _sy * _H, (_W / 1080.0) * _s * float(mult),
+                             str(_sc.get("stickman_anim") or ""), core=core)
+
+
+# ── Stream C: geometry-based hero/actor layout ───────────────────────────
+# The actor is drawn ON TOP of the background, so it can cover the hero
+# prop. The decision below is computed from MEASURED bboxes AFTER the
+# camera crop (hero bbox from the SVG placement solver, actor bbox from
+# the measured actor box, crop window from compute_crop_window) — not
+# from framing/hero-name heuristics. One deliberate piece of art
+# metadata remains: _HERO_OWNS_FRAME (face/entity portraits whose art
+# owns the frame; the actor in front of them reads as covering the
+# subject). Everything else is pure bbox geometry. Shots WITHOUT a hero
 # are carried by the actor and are never hidden. An explicit
 # force_actor_visible flag on the scene opts out.
-def resolve_hero_actor_adjustment(scene: dict) -> tuple[bool, float, Optional[float]]:
-    """Return (hide_actor, scale_multiplier, edge_x_or_None)."""
+_HERO_OWNS_FRAME = frozenset({"captain_face", "glowing_eyes", "monster_silhouettes"})
+_SUBJECT_FRAMINGS = frozenset({"closeup", "macro", "silhouette", "top_down", "low_angle"})
+
+
+def _bbox_overlap_area(a: tuple[float, float, float, float],
+                       b: tuple[float, float, float, float]) -> float:
+    _ox = min(a[2], b[2]) - max(a[0], b[0])
+    _oy = min(a[3], b[3]) - max(a[1], b[1])
+    return max(0.0, _ox) * max(0.0, _oy)
+
+
+def _bbox_intersect(a: tuple[float, float, float, float],
+                    b: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+    return (max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3]))
+
+
+def _design_sample(scene: dict, prog: float, dur: float, W: int, H: int) -> tuple:
+    """One design-time evaluation sample (no ctx): interpolated actor
+    anchor + face, mirroring resolve_hero_actor_adjustment's grid."""
+    try:
+        _sx0 = float(scene.get("stickman_x", 0.5))
+        _sy0 = float(scene.get("stickman_y", 0.67))
+        _sx1 = float(scene.get("stickman_end_x", _sx0))
+        _sy1 = float(scene.get("stickman_end_y", _sy0))
+    except (TypeError, ValueError):
+        _sx0 = _sx1 = 0.5
+        _sy0 = _sy1 = 0.67
+    _p = _ease_out_cubic(prog)
+    _ax, _ay, _ss = design_actor_anchor(
+        scene, _sx0 + (_sx1 - _sx0) * _p, _sy0 + (_sy1 - _sy0) * _p)
+    return (prog * dur, (_ax, _ay), _ss,
+            (_ax * W, _ay * H - 187.0 * _ss * (W / 1080.0)))
+
+
+def post_crop_state(scene: dict, t: float, dur: float = 1.5,
+                    mult: float = 1.0, edge_x: Optional[float] = None,
+                    stage_size: tuple[int, int] = (1188, 2112),
+                    hide: bool = False) -> tuple:
+    """Post-crop geometry for one design-time frame, measured exactly as
+    the solver evaluates it: (win_box, actor_core_box, hero_box,
+    hero_vis_box, actor_vis_box, overlap_area, hero_fill, face_xy).
+
+    ``mult``/``edge_x`` are a resolve_hero_actor_adjustment decision;
+    the face stays the design-time face (as in the solver's grid), the
+    actor anchor follows ``edge_x`` when given.
+    """
+    from modules.svg_vector_engine import _hero_bbox, _hero_placement
+    intent = scene.get("shot_intent") if isinstance(scene.get("shot_intent"), dict) else {}
+    hero_prop = str(intent.get("hero_prop") or "")
+    framing = str(intent.get("framing") or "medium").lower()
+    shot_type = str(scene.get("shot_type") or "medium")
+    camera_motion = str(scene.get("camera_motion") or "zoom_in")
+    tr_in = str(scene.get("transition_in") or "cut_clean")
+    tr_out = str(scene.get("transition_out") or "cut_clean")
+    anim = str(scene.get("stickman_anim") or "")
+    _W, _H = int(stage_size[0]), int(stage_size[1])
+    _kx, _ky = _W / 1080.0, _H / 1920.0
+    hero_cx, hero_cy, hero_s = _hero_placement(scene, framing, shot_type, hero_prop)
+    _hb1080 = _hero_bbox(hero_prop, hero_cx, hero_cy, hero_s)
+    hero_box = (_hb1080[0] * _kx, _hb1080[1] * _ky, _hb1080[2] * _kx, _hb1080[3] * _ky)
+    _prog = min(1.0, max(0.0, t / dur)) if dur else 0.0
+    _t, (_ax, _ay), _ss, _face = _design_sample(scene, _prog, dur, _W, _H)
+    if edge_x is not None:
+        _ax = edge_x
+    _win = compute_crop_window(_W, _H, shot_type, camera_motion, t, dur,
+                               (_ax, _ay), _face, _ss * mult, True, tr_in, tr_out)
+    win_box = (_win[0], _win[1], _win[0] + _win[2], _win[1] + _win[3])
+    ab = actor_box_from_xy(_ax * _W, _ay * _H, (_W / 1080.0) * _ss * mult, anim, core=True)
+    hb_vis = _bbox_intersect(hero_box, win_box)
+    ab_vis = _bbox_intersect(ab, win_box)
+    ov = _bbox_overlap_area(hb_vis, ab_vis)
+    fill = max(0.0, hb_vis[2] - hb_vis[0]) / max(_win[2], 1.0)
+    return win_box, ab, hero_box, hb_vis, ab_vis, ov, fill, _face
+
+
+def resolve_hero_actor_adjustment(
+    scene: dict,
+    ctx: Optional[dict] = None,
+) -> tuple[bool, float, Optional[float]]:
+    """Return (hide_actor, scale_multiplier, edge_x_or_None).
+
+    Stream C: decisions come from post-crop bboxes. ``ctx`` (supplied
+    by render_unified_2d_frame) carries the exact per-frame values
+    (t, dur, actor_xy, face_xy, s_scale, stage_size, anim, eff_t);
+    without it the solver evaluates a design-time sample grid.
+    """
     if not isinstance(scene, dict) or scene.get("force_actor_visible"):
         return False, 1.0, None
     intent = scene.get("shot_intent") if isinstance(scene.get("shot_intent"), dict) else {}
     hero_prop = str(intent.get("hero_prop") or "")
     if not hero_prop:
         return False, 1.0, None
+    try:
+        from modules.svg_vector_engine import _hero_bbox, _hero_placement, _HERO_DISCRETE_OBJECTS
+    except Exception:
+        return False, 1.0, None
     framing = str(intent.get("framing") or "medium").lower()
+    shot_type = str(scene.get("shot_type") or "medium")
+    camera_motion = str(scene.get("camera_motion") or "zoom_in")
+    tr_in = str(scene.get("transition_in") or "cut_clean")
+    tr_out = str(scene.get("transition_out") or "cut_clean")
+    anim = str(scene.get("stickman_anim") or "")
+    # Pinned Phase 8 contracts, verbatim from the pre-Stream-C resolver
+    # (order matters: the silhouette-entity rule precedes the hide rule).
     subject = str(intent.get("subject") or "")
     if framing == "silhouette" and (hero_prop == "monster_silhouettes" or subject == "entity"):
         try:
@@ -113,11 +325,203 @@ def resolve_hero_actor_adjustment(scene: dict) -> tuple[bool, float, Optional[fl
             sx0 = 0.5
         edge_x = 0.86 if 0.35 <= sx0 <= 0.65 else None
         return False, 0.45, edge_x
-    if framing in ("macro", "closeup", "silhouette") or hero_prop in (
-        "captain_face", "glowing_eyes", "monster_silhouettes",
-    ):
+    if framing in ("macro", "closeup", "silhouette") or hero_prop in _HERO_OWNS_FRAME:
         return True, 1.0, None
-    return False, 1.0, None
+    # Degenerate input (an intent-only dict, as in the Phase 8 unit
+    # pins): no stage to measure against, so keep the legacy
+    # no-adjustment behaviour. Fully specified episode scenes always
+    # carry shot_type / stickman_x / camera_motion and run the
+    # geometry below.
+    if ("shot_type" not in scene and "stickman_x" not in scene
+            and "camera_motion" not in scene):
+        return False, 1.0, None
+
+    # Hero bbox in stage coordinates (placement solver is authoritative).
+    hero_cx, hero_cy, hero_s = _hero_placement(scene, framing, shot_type, hero_prop)
+    if ctx and isinstance(ctx.get("stage_size"), (tuple, list)):
+        _W, _H = int(ctx["stage_size"][0]), int(ctx["stage_size"][1])
+    else:
+        _W, _H = 1188, 2112
+    _kx, _ky = _W / 1080.0, _H / 1920.0
+    _hb1080 = _hero_bbox(hero_prop, hero_cx, hero_cy, hero_s)
+    hero_box = (_hb1080[0] * _kx, _hb1080[1] * _ky, _hb1080[2] * _kx, _hb1080[3] * _ky)
+
+    # Evaluation samples: one exact frame (ctx) or a design-time grid.
+    if ctx:
+        _dur = float(ctx.get("dur", 1.5) or 1.5)
+        _samples = [(float(ctx.get("t", 0.75) or 0.0),
+                     (float(ctx["actor_xy"][0]), float(ctx["actor_xy"][1])),
+                     float(ctx.get("s_scale", 1.0) or 1.0),
+                     (float(ctx["face_xy"][0]), float(ctx["face_xy"][1])))]
+    else:
+        _dur = 1.5
+        _samples = []
+        try:
+            _sx0 = float(scene.get("stickman_x", 0.5))
+            _sy0 = float(scene.get("stickman_y", 0.67))
+            _sx1 = float(scene.get("stickman_end_x", _sx0))
+            _sy1 = float(scene.get("stickman_end_y", _sy0))
+        except (TypeError, ValueError):
+            _sx0 = _sx1 = 0.5
+            _sy0 = _sy1 = 0.67
+        for _prog in (0.0, 0.25, 0.5, 0.75, 1.0):
+            _p = _ease_out_cubic(_prog)
+            _ax, _ay, _ss = design_actor_anchor(
+                scene, _sx0 + (_sx1 - _sx0) * _p, _sy0 + (_sy1 - _sy0) * _p)
+            _s_px = _ss
+            _samples.append((_prog * _dur, (_ax, _ay), _ss,
+                             (_ax * _W, _ay * _H - 187.0 * _s_px * _kx)))
+
+    # Worst-sample evaluation: decide from the sample with the largest
+    # hero/actor overlap (ties: the most hero-filled crop), so a brief
+    # opening transient (e.g. zoom_in still at 1.0x) cannot drive the
+    # decision for the whole shot. A sliver overlap (<5% of the actor
+    # core area — a hero shadow/glow grazing the actor) is ignored.
+    def _face_for(_ax: float, _ay: float, _ss: float, _m: float, _t: float, _fb: tuple) -> tuple:
+        if ctx:
+            try:
+                return _compute_face_anchor(
+                    anim, float(ctx.get("eff_t", _t) or _t), (_ax, _ay),
+                    _ss * _m, _W, _H)[:2]
+            except Exception:
+                return _fb
+        return _fb
+
+    def _sample_state(_t: float, _ax: float, _ay: float, _ss: float,
+                      _face: tuple, _m: float) -> tuple:
+        _win = compute_crop_window(_W, _H, shot_type, camera_motion, _t, _dur,
+                                   (_ax, _ay), _face_for(_ax, _ay, _ss, _m, _t, _face),
+                                   _ss * _m, True, tr_in, tr_out)
+        _win_box = (_win[0], _win[1], _win[0] + _win[2], _win[1] + _win[3])
+        _ab = actor_box_from_xy(_ax * _W, _ay * _H, (_W / 1080.0) * _ss * _m, anim, core=True)
+        _hb_vis = _bbox_intersect(hero_box, _win_box)
+        _ab_vis = _bbox_intersect(_ab, _win_box)
+        _ov = _bbox_overlap_area(_hb_vis, _ab_vis)
+        _fill = max(0.0, _hb_vis[2] - _hb_vis[0]) / max(_win[2], 1.0)
+        return _win_box, _ab, _hb_vis, _ov, _fill
+
+    _best = None
+    for _t, (_ax, _ay), _ss, _face in _samples:
+        _st = _sample_state(_t, _ax, _ay, _ss, _face, 1.0)
+        _key = (_st[3], _st[4])
+        if _best is None or _key > _best[0]:
+            _best = (_key, _t, _ax, _ay, _ss, _face, _st)
+    assert _best is not None
+    (_key, _t, _ax, _ay, _ss, _face, _st) = _best
+    _win_box, _ab, _hb_vis, _ov, _fill = _st
+    _actor_area = max(1.0, (_ab[2] - _ab[0]) * (_ab[3] - _ab[1]))
+    _mult = 1.0
+    _edge: Optional[float] = None
+    if _ov > 0.05 * _actor_area:
+        if _fill > 0.75 and hero_prop not in _HERO_DISCRETE_OBJECTS:
+            # Backdrop regime: a giant non-discrete hero stands behind
+            # the actor by depth. Discrete objects always go through
+            # the geometry below (at max zoom they can fill >75% of
+            # the crop yet still need separating in the wider frames).
+            pass
+        else:
+            _m, _e = 1.0, None
+            _hero_w_full = max(1.0, hero_box[2] - hero_box[0])
+            _prev_ov: Optional[float] = None
+            _prev_m, _prev_e = 1.0, None
+            _prev_hero_vis = _hero_w_full
+            for _ in range(3):
+                _win_box, _ab, _hb_vis, _ov, _fill = _sample_state(_t, _ax, _ay, _ss, _face, _m)
+                _hero_vis_w = max(0.0, _hb_vis[2] - _hb_vis[0])
+                if _prev_ov is not None and (
+                        _ov >= _prev_ov
+                        or (_hero_vis_w < 0.85 * _hero_w_full <= _prev_hero_vis)):
+                    # Adjustment made things worse (or cut the hero by
+                    # dragging the focus): revert to the previous step.
+                    _m, _e = _prev_m, _prev_e
+                    break
+                if _ov <= 0.05 * max(1.0, (_ab[2] - _ab[0]) * (_ab[3] - _ab[1])):
+                    break
+                _prev_ov, _prev_m, _prev_e, _prev_hero_vis = _ov, _m, _e, _hero_vis_w
+                # Shift toward the actor's own side of the hero (the
+                # side it already stands on); use the other side only
+                # when its own side cannot fit the actor.
+                _hero_cx = (_hb_vis[0] + _hb_vis[2]) / 2.0
+                _actor_cx = (_ab[0] + _ab[2]) / 2.0
+                _free_left = _hb_vis[0] - _win_box[0]
+                _free_right = _win_box[2] - _hb_vis[2]
+                _full_w = (_W / 1080.0) * _ss * (_ACTOR_CORE_BOX[2] - _ACTOR_CORE_BOX[0])
+                _own_left = _actor_cx < _hero_cx
+                _own_free = _free_left if _own_left else _free_right
+                _other_free = _free_right if _own_left else _free_left
+                # Prefer the actor's own side when it can fit the actor
+                # with a shrink >= 0.45; otherwise take the freer side.
+                # (Fitting a side means the actor clears the hero without
+                # dragging the focus across the frame.)
+                _m_own = (_own_free - 8.0) / max(_full_w, 1.0)
+                _m_other = (_other_free - 8.0) / max(_full_w, 1.0)
+                if _m_own >= 0.45:
+                    _use_left, _m_side = _own_left, _m_own
+                elif _m_other >= 0.45:
+                    _use_left, _m_side = not _own_left, _m_other
+                else:
+                    _use_left = _own_free >= _other_free
+                    _m_side = 0.45
+                _free = _free_left if _use_left else _free_right
+                if shot_type != "over_the_shoulder":
+                    _m = max(0.45, min(_m, _m_side))
+                _half = _full_w * _m / 2.0
+                # Try both clear-the-hero targets (own side first) and
+                # keep the one that clears the overlap without cutting
+                # the hero — a centred actor can go either way, and the
+                # focus follows the actor, so the wrong side crops the
+                # hero on the wide opening frame.
+                _best_cand = None
+                _best_any = None
+                for _side_left in (_use_left, not _use_left):
+                    if _side_left:
+                        _tgt = _hb_vis[0] - _half - 4.0
+                    else:
+                        _tgt = _hb_vis[2] + _half + 4.0
+                    _tgt = min(max(_tgt, _win_box[0] + _half + 4.0),
+                               _win_box[2] - _half - 4.0)
+                    _cand_state = _sample_state(_t, _tgt / _W, _ay, _ss, _face, _m)
+                    _cand_vis = max(0.0, _cand_state[2][2] - _cand_state[2][0])
+                    _cand_frac = _cand_vis / _hero_w_full
+                    _cand_ok = _cand_frac >= 0.95
+                    _cand_key = (not _cand_ok, _cand_state[3])
+                    if _best_cand is None or _cand_key < _best_cand[0]:
+                        _best_cand = (_cand_key, _tgt / _W, _cand_state[3])
+                    _any_key = (-_cand_frac, _cand_state[3])
+                    if _best_any is None or _any_key < _best_any[0]:
+                        _best_any = (_any_key, _tgt / _W, _cand_state[3], _cand_frac)
+                # Prefer a side that keeps >=95% of the hero visible;
+                # when no side can (centred actor + centred hero at max
+                # zoom), accept the least-cropping side if it keeps
+                # >=85% and strictly reduces the overlap.
+                if _best_cand is not None and _best_cand[0][0] is False and _best_cand[2] < _ov:
+                    _e = _best_cand[1]
+                    _ax = _e
+                elif (_best_any is not None and _best_any[3] >= 0.85
+                        and _best_any[2] < _ov):
+                    _e = _best_any[1]
+                    _ax = _e
+                elif _prev_e is None:
+                    # No side works: shrink in place (no shift, so the
+                    # focus — and the hero — stay put) if that strictly
+                    # reduces the overlap. This minimises cover for the
+                    # floor-sized hero + centred actor geometry where
+                    # separation is impossible at max zoom.
+                    _shrink_state = _sample_state(_t, _ax, _ay, _ss, _face, 0.45)
+                    _shrink_vis = max(0.0, _shrink_state[2][2] - _shrink_state[2][0])
+                    if (_shrink_state[3] < _ov
+                            and _shrink_vis >= 0.95 * _hero_vis_w):
+                        _m, _e = 0.45, None
+                    else:
+                        _m, _e = _prev_m, _prev_e
+                    break
+                else:
+                    # No side clears the overlap while keeping the hero
+                    # in frame: revert to the previous decision.
+                    _m, _e = _prev_m, _prev_e
+                    break
+            _mult, _edge = _m, _e
+    return False, _mult, _edge
 
 WORLD_PHYSICS = {
     "normal": "Trọng lực chuẩn",
@@ -1492,6 +1896,19 @@ def _draw_bg_crowd_npcs(
     return out
 
 
+def _atmosphere_stage_profile(theme: str) -> Optional[dict]:
+    """Post-actor atmosphere spec for one theme: the rim-light colour /
+    alpha and foreground-ring colour of ``WORLD_STAGE_PROFILES``.
+
+    Architecture (Stream B): the rim-U drawn after the actor in
+    :func:`_apply_25d_rim_and_fg` and the mood washes in the SVG
+    backdrop are the two stages of the single atmosphere mechanism;
+    both read their spec from one place per medium. Values here are
+    exactly the profile dict — no remapping, no new defaults.
+    """
+    return WORLD_STAGE_PROFILES.get(theme)
+
+
 def _apply_25d_rim_and_fg(
     stage: Image.Image,
     theme: str,
@@ -1507,8 +1924,15 @@ def _apply_25d_rim_and_fg(
     dive_type: str,
     is_horiz_anim: bool = False,
 ) -> Image.Image:
-    """Apply 2.5D Environment Rim Light + Foreground Depth Framing + X-Ray Anatomy Pulse during dives."""
-    prof = WORLD_STAGE_PROFILES.get(theme)
+    """Apply 2.5D Environment Rim Light + Foreground Depth Framing + X-Ray Anatomy Pulse during dives.
+
+    Post-actor atmosphere stage (Stream B): the rim-U + foreground
+    ring below are drawn AFTER the actor, on a separate overlay, and
+    composited — never painted directly onto the actor layer (QA2
+    disc lesson). The X-ray pulse shares this overlay for historical
+    reasons; it is a dive effect, not atmosphere, and is untouched.
+    """
+    prof = _atmosphere_stage_profile(theme)
     base = stage.convert("RGBA") if stage.mode != "RGBA" else stage
     s = W / 1080.0
     ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
@@ -1766,6 +2190,267 @@ def _apply_lens_fx(
             d.rectangle([0, out_h - bar_h, out_w, out_h], fill=(6, 7, 11))
 
     return framed
+
+
+def compute_crop_window(
+    W: int,
+    H: int,
+    shot_type: str,
+    camera_motion: str,
+    t: float,
+    dur: float,
+    actor_xy: tuple[float, float],
+    face_xy: tuple[float, float],
+    s_scale: float = 1.0,
+    actor_visible: bool = True,
+    transition_in: str = "cut_clean",
+    transition_out: str = "cut_clean",
+) -> tuple[float, float, float, float, float, float, bool, bool, float, Optional[float]]:
+    """Pure crop geometry of _apply_shot_camera (Stream C layout solver).
+
+    Returns (x1, y1, cw, ch, zoom, tilt_deg, is_snap_moment, glitch_tr,
+    flash_tr_alpha, iris_r_frac) in stage pixels: the exact window
+    _apply_shot_camera crops (before resize) plus the transition state
+    the post-crop lens/transition pipeline needs. This is the SINGLE
+    source of crop truth — the SVG-side layout solver and the actor-side
+    adjustment both call it instead of maintaining a mirror copy.
+    The math below is verbatim _apply_shot_camera sections 1-3.
+    """
+    prog = min(1.0, max(0.0, t / max(dur, 0.25)))
+    s_w = W / 1080.0
+
+    ax = actor_xy[0] * W
+    ay = actor_xy[1] * H
+    hx, hy = face_xy
+
+    # 1. Base framing & Live Face-Lock focus (True Pixel-Calibrated Multi-Angle Zoom)
+    tilt_deg = 0.0
+    if shot_type == "extreme_closeup":
+        base_zoom = 3.55
+        focus_x, focus_y = hx, hy - 2 * s_w
+    elif shot_type == "closeup":
+        base_zoom = 2.35
+        focus_x, focus_y = hx, hy + 18 * s_w
+    elif shot_type == "wide":
+        base_zoom = 1.00
+        focus_x, focus_y = W * 0.5, H * 0.50
+    elif shot_type == "over_the_shoulder":
+        base_zoom = 1.10
+        focus_x, focus_y = W * 0.52, H * 0.50
+    elif shot_type == "silhouette_backlit":
+        base_zoom = 1.18
+        focus_x, focus_y = ax, hy + 70 * s_w
+    elif shot_type == "low_angle":
+        base_zoom = 1.22
+        focus_x, focus_y = ax, hy + 135 * s_w
+        tilt_deg = 4.5
+    elif shot_type == "worm_eye_up":
+        base_zoom = 1.34
+        focus_x, focus_y = ax, hy + 180 * s_w
+        tilt_deg = 4.5
+    elif shot_type == "high_angle":
+        base_zoom = 1.08
+        focus_x, focus_y = W * 0.5, hy + 10 * s_w
+        tilt_deg = -3.5
+    elif shot_type == "bird_eye_down":
+        base_zoom = 1.24
+        focus_x, focus_y = ax, hy - 35 * s_w
+        tilt_deg = -4.5
+    elif shot_type == "rule_thirds_left":
+        base_zoom = 1.24
+        focus_x, focus_y = min(W * 0.78, ax + W * 0.14), hy + 72 * s_w
+    elif shot_type == "rule_thirds_right":
+        base_zoom = 1.24
+        focus_x, focus_y = max(W * 0.22, ax - W * 0.14), hy + 72 * s_w
+    elif shot_type == "tracking":
+        base_zoom = 1.24
+        focus_x = ax
+        focus_y = hy + 85 * s_w
+    elif shot_type == "dutch_zoom":
+        base_zoom = 1.44
+        focus_x, focus_y = hx, hy + 36 * s_w
+        tilt_deg = -10.5
+    else:
+        base_zoom = 1.18
+        focus_x, focus_y = ax, hy + 95 * s_w
+
+    # 2. Spring-eased & Multi-Beat camera motions (12 options)
+    motion_mult = 1.0
+    is_snap_moment = False
+    if camera_motion == "zoom_in":
+        motion_mult = 1.0 + 0.28 * _ease_out_cubic(prog)
+    elif camera_motion == "zoom_in_fast":
+        motion_mult = 1.0 + 0.40 * _ease_out_back(min(1.0, t / 0.36))
+    elif camera_motion == "zoom_out":
+        motion_mult = 1.34 - 0.34 * _ease_out_cubic(prog)
+    elif camera_motion == "zoom_out_fast":
+        motion_mult = 1.46 - 0.46 * _ease_out_cubic(min(1.0, t / 0.38))
+    elif camera_motion == "zoom_pulse":
+        motion_mult = 1.06 + 0.16 * abs(math.sin(t * 3.4))
+    elif camera_motion == "shake":
+        decay = math.exp(-t * 2.2)
+        motion_mult = 1.14 + 0.10 * decay
+        focus_x += 34 * math.sin(t * 46.0) * decay * s_w
+        focus_y += 26 * math.cos(t * 54.0) * decay * s_w
+    elif camera_motion == "pan_left":
+        motion_mult = 1.12
+        focus_x += (0.5 - _ease_out_cubic(prog)) * 190 * s_w
+    elif camera_motion == "pan_right":
+        motion_mult = 1.12
+        focus_x += (_ease_out_cubic(prog) - 0.5) * 190 * s_w
+    elif camera_motion == "face_snap_zoom":
+        # 2-beat OverSimplified style: steady medium -> spring snap onto face!
+        if prog < 0.36:
+            motion_mult = 1.0 + 0.04 * (prog / 0.36)
+        elif prog < 0.45:
+            sp = _ease_out_back((prog - 0.36) / 0.09)
+            motion_mult = 1.04 + 0.58 * sp
+            focus_x = focus_x * (1.0 - sp) + hx * sp
+            focus_y = focus_y * (1.0 - sp) + (hy + 12 * s_w) * sp
+            tilt_deg += -2.8 * sp
+            is_snap_moment = True
+        else:
+            motion_mult = 1.62 + 0.08 * ((prog - 0.45) / 0.55)
+            focus_x, focus_y = hx, hy + 12 * s_w
+            tilt_deg += -2.8
+    elif camera_motion == "double_punch":
+        # 3-beat stepped punch-in (0%, 35%, 70%)
+        if prog < 0.35:
+            motion_mult = 1.0 + 0.06 * (prog / 0.35)
+        elif prog < 0.70:
+            sp = _ease_out_back(min(1.0, (prog - 0.35) / 0.08))
+            motion_mult = 1.06 + 0.22 * sp
+            focus_x = focus_x * (1.0 - 0.5 * sp) + hx * (0.5 * sp)
+            focus_y = focus_y * (1.0 - 0.5 * sp) + (hy + 30 * s_w) * (0.5 * sp)
+            is_snap_moment = (prog - 0.35) < 0.08
+        else:
+            sp = _ease_out_back(min(1.0, (prog - 0.70) / 0.08))
+            motion_mult = 1.28 + 0.26 * sp
+            focus_x, focus_y = hx, hy + 20 * s_w
+            is_snap_moment = (prog - 0.70) < 0.08
+    elif camera_motion == "freeze_punch":
+        if prog >= 0.35 and prog <= 0.55:
+            sp = _ease_out_back(min(1.0, (prog - 0.35) / 0.06))
+            motion_mult = 1.0 + 0.52 * sp
+            focus_x, focus_y = hx, hy + 15 * s_w
+            is_snap_moment = True
+        elif prog > 0.55:
+            sp = 1.0 - _ease_out_cubic(min(1.0, (prog - 0.55) / 0.10))
+            motion_mult = 1.0 + 0.52 * sp
+    elif camera_motion == "handheld_cinematic":
+        motion_mult = 1.06 + 0.14 * _ease_out_cubic(prog)
+        focus_x += (18 * math.sin(t * 1.9) + 9 * math.sin(t * 4.3)) * s_w
+        focus_y += (14 * math.cos(t * 2.3) + 6 * math.sin(t * 5.1)) * s_w
+
+    # 3. Zero-Desync Matched-Momentum & Targeted Anatomical Dive Transitions
+    _DIVE_IN_TYPES = ("dive_head", "dive_chest", "dive_stomach", "dive_skin_micro", "zoom_out_reveal")
+    _DIVE_OUT_TYPES = ("dive_head", "dive_chest", "dive_stomach", "dive_skin_micro")
+    tr_win = 0.34 if transition_in in (*_DIVE_IN_TYPES, "pull_out_body") else 0.18
+    tr_out_win = 0.36 if transition_out in (*_DIVE_OUT_TYPES, "pull_out_body") else 0.18
+    tr_pan_dx = 0.0
+    iris_r_frac = None
+    flash_tr_alpha = 0.0
+    glitch_tr = False
+    dive_zoom_cap = 1.0
+
+    if t < tr_win and transition_in not in ("cut_clean", "auto", ""):
+        p_in = 1.0 - _ease_out_cubic(t / tr_win)
+        if transition_in in _DIVE_IN_TYPES:
+            motion_mult *= (1.0 + 0.92 * (p_in ** 1.4))
+            flash_tr_alpha = 0.28 * p_in
+            dive_zoom_cap = max(dive_zoom_cap, 3.2)
+        elif transition_in == "pull_out_body":
+            motion_mult *= (1.0 + 1.85 * (p_in ** 1.5))
+            dive_zoom_cap = max(dive_zoom_cap, 4.2)
+        elif transition_in == "zoom_through":
+            motion_mult *= (1.0 + 0.55 * p_in)
+        elif transition_in == "whip_pan_left":
+            tr_pan_dx = 420 * p_in * s_w
+        elif transition_in == "whip_pan_right":
+            tr_pan_dx = -420 * p_in * s_w
+        elif transition_in == "flash_cut":
+            flash_tr_alpha = 0.85 * p_in
+        elif transition_in == "glitch_cut":
+            glitch_tr = True
+        elif transition_in == "iris_wipe":
+            iris_r_frac = 1.0 - p_in
+
+    rem = dur - t
+    if rem < tr_out_win and transition_out not in ("cut_clean", "auto", ""):
+        p_out = _ease_in_out_quint(1.0 - max(0.0, rem) / tr_out_win)
+        if transition_out in _DIVE_OUT_TYPES:
+            tx, ty = _resolve_dive_anchor(transition_out, W, H, ax, ay, hx, hy, s_scale)
+            focus_x = focus_x * (1.0 - p_out) + tx * p_out
+            focus_y = focus_y * (1.0 - p_out) + ty * p_out
+            motion_mult *= (1.0 + 4.2 * (p_out ** 1.65))
+            dive_zoom_cap = 6.2 if transition_out == "dive_skin_micro" else 5.6
+            is_snap_moment = is_snap_moment or (p_out > 0.32)
+            if p_out > 0.78:
+                flash_tr_alpha = max(flash_tr_alpha, 0.22 * ((p_out - 0.78) / 0.22))
+        elif transition_out == "pull_out_body":
+            iris_r_frac = max(0.05, 1.0 - 0.88 * p_out)
+            motion_mult *= max(0.65, 1.0 - 0.28 * p_out)
+        elif transition_out == "zoom_through":
+            motion_mult *= (1.0 + 0.65 * p_out)
+        elif transition_out == "whip_pan_left":
+            tr_pan_dx -= 420 * p_out * s_w
+        elif transition_out == "whip_pan_right":
+            tr_pan_dx += 420 * p_out * s_w
+        elif transition_out == "flash_cut":
+            flash_tr_alpha = max(flash_tr_alpha, 0.78 * p_out)
+        elif transition_out == "glitch_cut":
+            glitch_tr = True
+        elif transition_out == "iris_wipe":
+            iris_r_frac = max(0.02, 1.0 - p_out)
+
+    focus_x += tr_pan_dx
+    if not actor_visible:
+        base_zoom = min(base_zoom, 1.16)
+        focus_x = focus_x * 0.2 + (W * 0.50) * 0.8
+        focus_y = focus_y * 0.2 + (H * 0.48) * 0.8
+        max_zoom = max(1.24, dive_zoom_cap)
+    elif dive_zoom_cap > 3.5:
+        max_zoom = dive_zoom_cap
+    elif shot_type == "extreme_closeup":
+        max_zoom = max(4.20, dive_zoom_cap)
+    elif shot_type == "closeup":
+        max_zoom = max(2.85, dive_zoom_cap)
+    elif camera_motion in ("face_snap_zoom", "freeze_punch", "double_punch"):
+        max_zoom = max(2.25, dive_zoom_cap)
+    else:
+        max_zoom = max(1.95, dive_zoom_cap)
+    zoom = max(1.0, min(max_zoom, base_zoom * motion_mult))
+
+    if abs(tilt_deg) > 0.1:
+        zoom = max(zoom, 1.32)
+
+    cw = min(W, W / zoom)
+    ch = min(H, H / zoom)
+    x1 = max(0.0, min(W - cw, focus_x - cw / 2.0))
+    y1 = max(0.0, min(H - ch, focus_y - ch / 2.0))
+
+    # Head safety margin (QA R2): when the actor is visible, keep the
+    # whole head circle inside the crop window. Without this, OTS /
+    # worm-eye / wide-giant framings push the head off the left/top
+    # edge (head radius grows with s_scale while the focus sits
+    # elsewhere). When the head is larger than the crop itself
+    # (extreme closeup) the crop is centred on the face instead —
+    # the closeup framing itself, not an edge cut.
+    if actor_visible:
+        head_r = 59.0 * (W / 1080.0) * max(s_scale, 0.0) * 1.15 + 0.02 * W
+
+        def _head_axis_clamp_win(c1: float, csize: float, f: float, total: float) -> float:
+            lo = max(0.0, f + head_r - csize)
+            hi = min(total - csize, f - head_r)
+            if lo <= hi:
+                return min(max(c1, lo), hi)
+            return max(0.0, min(total - csize, f - csize / 2.0))
+
+        x1 = _head_axis_clamp_win(x1, cw, hx, W)
+        y1 = _head_axis_clamp_win(y1, ch, hy, H)
+
+
+    return x1, y1, cw, ch, zoom, tilt_deg, is_snap_moment, glitch_tr, flash_tr_alpha, iris_r_frac
 
 
 def _apply_shot_camera(
@@ -2141,9 +2826,17 @@ def render_unified_2d_frame(
         else:
             facing = str((character_cfg or {}).get("facing") or "front").lower()
 
-    # Phase 8: a hero prop that owns the frame hides/shrinks the actor so
-    # it cannot cover the hero. Hero-less shots keep the actor untouched.
-    hide_actor, actor_mult, actor_edge_x = resolve_hero_actor_adjustment(scene)
+    # Stream C: hero/actor layout from post-crop bboxes. The solver gets
+    # the exact per-frame values (position/scale after the shot-type
+    # adjustments above, face anchor at this frame's eff_t) via ctx;
+    # hero-less shots keep the actor untouched.
+    _eff_t0 = (dur * 0.35) if (cam_motion == "freeze_punch" and 0.35 <= prog <= 0.55) else t
+    _face0 = _compute_face_anchor(anim, _eff_t0, (sx, sy), s_scale,
+                                  canvas_size[0], canvas_size[1])
+    hide_actor, actor_mult, actor_edge_x = resolve_hero_actor_adjustment(
+        scene, ctx={"t": t, "dur": dur, "actor_xy": (sx, sy),
+                    "face_xy": (_face0[0], _face0[1]), "s_scale": s_scale,
+                    "stage_size": canvas_size, "anim": anim, "eff_t": _eff_t0})
     if actor_edge_x is not None and not has_fg_lock:
         sx = actor_edge_x
     if actor_mult != 1.0:
@@ -2204,6 +2897,15 @@ def render_unified_2d_frame(
             eff_char["story_fx"] = scene["story_fx"]
         eff_char["lighting_mood"] = scene.get("lighting_mood") or "auto"
         eff_char["world_theme"] = theme
+        # Stream A (top-down plan-view): the rig draws the actor from
+        # above only when the shot intent framing is top_down. This
+        # flag is the only channel into draw_stickman_on_image, which
+        # receives no scene dict. (Coordinator note: this is the sole
+        # Stream A touch in cartoon_engine.py, outside Stream C's
+        # resolve_hero_actor_adjustment / _apply_shot_camera.)
+        _intent_td = scene.get("shot_intent") if isinstance(scene.get("shot_intent"), dict) else {}
+        if str(_intent_td.get("framing") or "").lower() == "top_down":
+            eff_char["top_down_view"] = True
         # Silhouette guard: a "silhouette" facing only renders when the AI
         # explicitly asked for a silhouette shot (shot_type silhouette_backlit)
         # or xray mode. On wide / top-down shots a stray facing="silhouette"

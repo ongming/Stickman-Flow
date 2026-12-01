@@ -160,7 +160,28 @@ def _resolve_perspective_mode(scene: Optional[dict], theme: str) -> str:
     return "eye_level"
 
 
-def _svg_room_lighting_overlay(mood: str, theme: str, floor_y: int = 1460) -> str:
+def _fog_bands(fill: str, opacity: str, ys: tuple[int, ...], height: int) -> str:
+    """One fog-band builder for every fog wash in this module.
+
+    The intent builder and the weather-hint overlay used to draw their
+    own near-identical band rects; both now call this with their own
+    colour/opacity/positions, so the geometry lives in exactly one place
+    and the two looks stay byte-identical to before.
+    """
+    return "\n".join(
+        f'<rect x="0" y="{fy}" width="1080" height="{height}" fill="{fill}" fill-opacity="{opacity}"/>'
+        for fy in ys
+    )
+
+
+def _atmosphere_backdrop(mood: str, theme: str, floor_y: int = 1460) -> str:
+    """Backdrop-stage room lighting: the mood wash painted with the room.
+
+    This is the background-layer half of the single atmosphere mechanism:
+    it lights the room itself (under every later layer), unlike
+    :func:`_atmosphere_layer`, which is the pre-hero backlight. The
+    body-interior exclusion and every colour/opacity below are unchanged.
+    """
     if theme in ("inside_brain", "bloodstream", "stomach_interior", "lungs_airway", "cellular_micro", "human_body_inside"):
         return ""
     if mood == "3am_dark":
@@ -184,6 +205,71 @@ def _svg_room_lighting_overlay(mood: str, theme: str, floor_y: int = 1460) -> st
             '<polygon points="680,760 910,760 960,1920 260,1920" fill="#fef9c3" fill-opacity="0.18"/>'
         )
     return ""
+
+
+def _svg_room_lighting_overlay(mood: str, theme: str, floor_y: int = 1460) -> str:
+    """Back-compat alias: room lighting is the backdrop stage of the
+    single atmosphere mechanism (see :func:`_atmosphere_backdrop`)."""
+    return _atmosphere_backdrop(mood, theme, floor_y)
+
+
+def _is_strong_veil(intent_mood: str, hero_prop: str, subject: str) -> bool:
+    """Strong (0.72) silhouette veil only for dark/backlit intents and
+    monster/entity heroes — the rule the recipe overlay has always used.
+    The shot-intent builder deliberately does NOT use it: its 0.42 veil
+    is pinned by test_fidelity2 §4 / test_phase8."""
+    return (intent_mood in ("dark", "backlit") or hero_prop == "monster_silhouettes"
+            or subject in ("monsters", "entity"))
+
+
+def _atmosphere_layer(*, framing: str, intent_mood: str, subject: str,
+                      hero_prop: str, hero_cx: float, hero_cy: float,
+                      fog: bool = False, flash: bool = False,
+                      head_x: Optional[float] = None,
+                      strong_veil: bool = False, dark_veil: bool = False,
+                      green_glow: bool = False,
+                      rng: random.Random) -> str:
+    """THE single pre-hero atmosphere pass for shot-intent compositions.
+
+    Both :func:`_build_recipe_hero_overlay` and
+    :func:`_build_shot_intent_svg` call this exactly once, immediately
+    before the hero fragment, and nowhere else draws a veil, fog band,
+    closeup dim, flash halo or pre-hero green glow. Fixed internal
+    order — fog, flash bolt, flash halo, closeup dim, veil (+ rim
+    circle), green glow — matching the order the two builders used to
+    emit the same fragments by hand, so output is byte-identical to
+    before the merge. No topic names, no topic keywords: every input
+    is a mood / framing / intent field.
+
+    Why the veil stays BEFORE the hero: a veil drawn after the hero
+    washes the hero pale (the Round 2 ``glowing_eyes`` ghost-oval
+    regression, pinned by test_fidelity2 §4). This layer is the
+    backlight behind the hero; the post-actor atmosphere stage lives
+    in ``cartoon_engine._apply_25d_rim_and_fg`` (rim-U, separate
+    overlay, after the actor). The fixed final-frame order is:
+    background -> props -> backlight -> hero -> actor -> rim -> fx.
+    """
+    parts: list[str] = []
+    if fog:
+        parts.append(_fog_bands("#e2e8f0", "0.14", (620, 920, 1240), 110))
+    if flash:
+        # Fidelity Round 5: flash bolt clear of the actor's head.
+        lx = _bolt_x(rng, head_x)
+        parts.append(_thick_lightning_bolt(lx, 120))
+        parts.append(f'<circle cx="{lx}" cy="200" r="150" fill="#fef9c3" fill-opacity="0.18"/>')
+    if framing in ("closeup", "macro"):
+        parts.append('<rect x="0" y="0" width="1080" height="1920" fill="#05070e" fill-opacity="0.34"/>')
+    if framing == "silhouette":
+        veil_op = "0.72" if strong_veil else "0.42"
+        parts.append(f'<rect x="0" y="0" width="1080" height="1920" fill="#03040a" fill-opacity="{veil_op}"/>')
+        parts.append(f'<circle cx="{hero_cx}" cy="{hero_cy}" r="430" fill="#e2e8f0" fill-opacity="0.16"/>')
+    elif dark_veil:
+        parts.append('<rect x="0" y="0" width="1080" height="1920" fill="#03040a" fill-opacity="0.55"/>')
+    if green_glow:
+        parts.append(_fx_fragment("green_glow", rng))
+    return "\n".join(parts)
+
+
 
 
 def _resolve_layout_and_seed(scene: Optional[dict]) -> tuple[str, int]:
@@ -617,10 +703,7 @@ def _svg_weather_overlay(hints: dict, mood: str, rng: random.Random) -> str:
             sr = rng.randint(4, 14)
             parts.append(f'<circle cx="{sx}" cy="{sy}" r="{sr}" fill="white" fill-opacity="0.75"/>')
     elif weather == "fog":
-        for fy in (600, 900, 1200):
-            parts.append(
-                f'<rect x="0" y="{fy}" width="1080" height="120" fill="white" fill-opacity="0.12"/>'
-            )
+        parts.append(_fog_bands("white", "0.12", (600, 900, 1200), 120))
     return "\n".join(parts)
 
 
@@ -1217,8 +1300,16 @@ def _fx_fragment(token: str, rng: random.Random, theme: Optional[str] = None,
 # These run ONLY for scenes with a structured shot_intent; legacy scenes
 # never reach this code, so their SVG stays byte-identical.
 
-def _hero_group(name: str, width: int, inner: str) -> str:
-    return f'<g data-hero="{name}" data-hero-w="{width}">{inner}</g>'
+def _hero_group(name: str, width: int, inner: str, bbox: Optional[tuple[float, float, float, float]] = None) -> str:
+    # Stream C: data-hero-bbox carries the MEASURED stage bbox (see
+    # _hero_bbox/_HERO_EXTENTS) so layout code can reason about the hero
+    # that was actually drawn, not just its nominal width. The
+    # data-hero / data-hero-w prefix is unchanged (QA regexes match it).
+    _attr = ""
+    if bbox is not None:
+        _attr = (f' data-hero-bbox="{bbox[0]:.0f} {bbox[1]:.0f} '
+                 f'{bbox[2]:.0f} {bbox[3]:.0f}"')
+    return f'<g data-hero="{name}" data-hero-w="{width}"{_attr}>{inner}</g>'
 
 
 # Heroes whose drawing sits on the ground at the actor's feet and is
@@ -1238,126 +1329,382 @@ def _hero_group(name: str, width: int, inner: str) -> str:
 _GROUND_PROP_HERO_BASE_W = {"dino_nest": 800.0, "dino_egg": 620.0}
 _GROUND_PROP_HEROES = frozenset(_GROUND_PROP_HERO_BASE_W)
 
-# Base zooms / focus rules mirrored from cartoon_engine._apply_shot_camera
-# (1080-wide stage coordinates). The camera crops a focus-centred window
-# of width 1080/zoom and resizes it to the frame, so a hero placed at a
-# fixed stage x can be cut by the crop even when it fits the full stage:
-# the Round 3 clamp [300, 780] assumed the whole stage was visible.
-_CAMERA_BASE_ZOOM = {
-    "extreme_closeup": 3.55, "closeup": 2.35, "wide": 1.00,
-    "over_the_shoulder": 1.10, "silhouette_backlit": 1.18,
-    "low_angle": 1.22, "worm_eye_up": 1.34, "high_angle": 1.08,
-    "bird_eye_down": 1.24, "rule_thirds_left": 1.24,
-    "rule_thirds_right": 1.24, "tracking": 1.24, "dutch_zoom": 1.44,
+# ── Stream C: measured hero extents ─────────────────────────────────────
+# (dx0, dy0, dx1, dy1) at s=1.0, relative to the hero centre (cx, cy),
+# MEASURED by rasterising each hero fragment alone at (540, 960) and
+# reading its alpha bbox, plus a 12px pad. The nominal data-hero-w is
+# NOT the drawn extent (e.g. glowing_eyes draws 948px wide for a
+# nominal 880; whale's tail reaches +473 for a nominal 900). Any art
+# change that moves a fragment outside its table entry is caught by
+# arch_probes/test_stream_C_layout.py §A, which re-measures.
+_HERO_EXTENTS: dict[str, tuple[float, float, float, float]] = {
+    "captain_face": (-376.0, -446.0, 376.0, 376.0),
+    "glowing_eyes": (-486.0, -296.0, 486.0, 366.0),
+    "torn_map": (-438.0, -503.0, 407.0, 505.0),
+    "ghost_ship": (-476.0, -435.0, 476.0, 286.0),
+    "treasure_chest": (-432.0, -270.0, 432.0, 432.0),
+    "skull_island": (-446.0, -462.0, 457.0, 315.0),
+    "island_wide": (-446.0, -462.0, 446.0, 315.0),
+    "spike_trap": (-495.0, -653.0, 495.0, 435.0),
+    "bone_hand_lock": (-388.0, -375.0, 305.0, 605.0),
+    "curse_tablet": (-372.0, -452.0, 372.0, 452.0),
+    "sand_dust": (-485.0, -410.0, 485.0, 375.0),
+    "fire_sword": (-442.0, -346.0, 408.0, 448.0),
+    "monster_silhouettes": (-465.0, -414.0, 462.0, 362.0),
+    "fire_dragon": (-445.0, -435.0, 445.0, 416.0),
+    "time_crystal": (-372.0, -436.0, 372.0, 360.0),
+    "whale": (-432.0, -350.0, 485.0, 372.0),
+    "lava_golem": (-372.0, -385.0, 372.0, 384.0),
+    "airship": (-436.0, -316.0, 485.0, 387.0),
+    "clockwork_robot": (-312.0, -401.0, 312.0, 368.0),
+    "pearl": (-392.0, -362.0, 392.0, 358.0),
+    "dino_egg": (-342.0, -316.0, 342.0, 356.0),
+    "dino_nest": (-412.0, -300.0, 412.0, 356.0),
+    "sunken_dome": (-412.0, -387.0, 412.0, 354.0),
+    "floating_island": (-454.0, -415.0, 454.0, 386.0),
+    "wind_jewel": (-342.0, -436.0, 342.0, 358.0),
+    "fire_crystal": (-342.0, -436.0, 342.0, 358.0),
+    "clockwork_jewel": (-342.0, -436.0, 342.0, 358.0),
+    "scene_wide": (-356.0, -385.0, 357.0, 256.0),
 }
-_CAMERA_DEFAULT_BASE_ZOOM = 1.18
-# Sustained motion peaks from _apply_shot_camera (motion_mult maxima).
-_CAMERA_MOTION_PEAK = {
-    "zoom_in": 1.28, "zoom_in_fast": 1.40, "zoom_out": 1.34,
-    "zoom_out_fast": 1.46, "zoom_pulse": 1.22, "shake": 1.24,
-    "pan_left": 1.12, "pan_right": 1.12, "handheld_cinematic": 1.20,
-    "face_snap_zoom": 1.70, "double_punch": 1.54, "freeze_punch": 1.52,
+
+
+# Nominal body widths reported as data-hero-w by _hero_fragment
+# (int(nominal * s)); the drawn extents in _HERO_EXTENTS are wider
+# (rim/shadow). The solver's drawn-width floor is computed from these.
+_HERO_NOMINAL_W = {
+    "captain_face": 720.0, "glowing_eyes": 880.0, "torn_map": 720.0,
+    "ghost_ship": 780.0, "treasure_chest": 660.0, "skull_island": 720.0,
+    "island_wide": 720.0, "spike_trap": 900.0, "bone_hand_lock": 700.0,
+    "curse_tablet": 580.0, "sand_dust": 760.0, "fire_sword": 780.0,
+    "monster_silhouettes": 880.0, "fire_dragon": 900.0,
+    "time_crystal": 680.0, "whale": 900.0, "lava_golem": 760.0,
+    "airship": 900.0, "clockwork_robot": 640.0, "pearl": 640.0,
+    "dino_egg": 620.0, "dino_nest": 780.0, "sunken_dome": 860.0,
+    "floating_island": 800.0, "wind_jewel": 620.0, "fire_crystal": 620.0,
+    "clockwork_jewel": 620.0, "scene_wide": 680.0,
 }
-_CAMERA_SNAP_MOTIONS = frozenset({"face_snap_zoom", "double_punch", "freeze_punch"})
-# zoom_through transitions spike the zoom by up to 1.55x at the shot
-# edges. Dive/pull-out transitions spike far higher but dive INTO the
-# actor's body (the hero is not the subject of that beat), so they are
-# not part of the design zoom.
-_TRANSITION_ZOOM_SPIKE = 1.55
+
+
+def _hero_bbox(hero_prop: str, cx: float, cy: float, s: float) -> tuple[float, float, float, float]:
+    """Measured stage bbox of a hero fragment at (cx, cy, s).
+
+    Pure geometry from _HERO_EXTENTS; unknown hero names fall back to
+    the generic scene_wide extent (the same fallback _hero_fragment
+    draws). Coordinates are 1080x1920 stage coordinates.
+    """
+    _dx0, _dy0, _dx1, _dy1 = _HERO_EXTENTS.get(str(hero_prop), _HERO_EXTENTS["scene_wide"])
+    _s = max(float(s), 0.05)
+    return (cx + _dx0 * _s, cy + _dy0 * _s, cx + _dx1 * _s, cy + _dy1 * _s)
+
+# ── Stream C: layout solver (single mechanism) ────────────────────────────
+# Heroes that are discrete physical objects at actor scale (a nest, an
+# egg, a jewel, a chest): the actor points at / stands beside them, so
+# they must be fully visible BESIDE the actor, not loomed over. Art
+# metadata, like _HERO_EXTENTS — the solver rule itself stays geometric.
+# All other heroes are backdrop creatures/structures: the actor may
+# stand in front of them by depth.
+_HERO_DISCRETE_OBJECTS = frozenset({
+    "dino_nest", "dino_egg", "pearl", "wind_jewel", "fire_crystal",
+    "clockwork_jewel", "time_crystal", "treasure_chest", "curse_tablet",
+    "torn_map", "spike_trap", "bone_hand_lock", "clockwork_robot",
+})
+# The camera crops a focus-centred window of width 1080/zoom and resizes
+# it to the frame, so a hero placed at a fixed stage x can be cut by the
+# crop even when it fits the full stage (the Round 3 bug: a [300, 780]
+# clamp assumed the whole stage was visible). This solver uses the REAL
+# crop geometry (cartoon_engine.compute_crop_window) instead of a
+# hand-maintained mirror of zoom/focus rules, and the MEASURED hero
+# bbox (_hero_bbox) instead of the nominal data-hero-w. No topic names,
+# no hero-name rules: placement is pure bbox + framing geometry.
+# Dive/pull-out transitions are excluded from the design zoom, as
+# before: they zoom INTO the actor's body, and the hero is not the
+# subject of that beat.
+
+_SUBJECT_FRAMINGS = frozenset({"closeup", "macro", "silhouette", "top_down", "low_angle"})
+_DESIGN_DUR = 1.5
+
+
+def design_crop_window(scene: Optional[dict] = None,
+                       anchor_x: float = 540.0,
+                       hero_cx: float = 540.0) -> tuple[float, float]:
+    """Stage-x interval visible at the framing's design zoom (1080 coords).
+
+    Design zoom = the maximum zoom compute_crop_window reports over a
+    prog grid (this includes the real zoom_through spike, 1.55 in /
+    1.65 out, and the real snap-motion peaks — §17b's 1.55 mirror is
+    superseded here because the solver must use the true crop; the
+    difference is ~6% at shot edges and is absorbed by the fit margin).
+    Focus is taken from the mid-shot window. All coordinates are
+    1080-wide stage coordinates.
+    """
+    from modules.cartoon_engine import compute_crop_window, design_actor_anchor
+    _sc = scene if isinstance(scene, dict) else {}
+    _shot = str(_sc.get("shot_type") or "medium")
+    _motion = str(_sc.get("camera_motion") or "zoom_in")
+    _tr_in = str(_sc.get("transition_in") or "")
+    _tr_out = str(_sc.get("transition_out") or "")
+    try:
+        _sx0 = float(_sc.get("stickman_x", 0.5))
+        _sy0 = float(_sc.get("stickman_y", 0.67))
+        _sx1 = float(_sc.get("stickman_end_x", _sx0))
+        _sy1 = float(_sc.get("stickman_end_y", _sy0))
+    except (TypeError, ValueError):
+        _sx0 = _sx1 = 0.5
+        _sy0 = _sy1 = 0.67
+    _wins = []
+    _zoom_max = 1.0
+    for _prog in (0.0, 0.25, 0.5, 0.75, 1.0):
+        _p = 1.0 - (1.0 - _prog) ** 3  # ease_out_cubic, as in the renderer
+        _ax, _ay, _ss = design_actor_anchor(
+            _sc, _sx0 + (_sx1 - _sx0) * _p, _sy0 + (_sy1 - _sy0) * _p)
+        _face = (_ax * 1080.0, _ay * 1920.0 - 187.0 * _ss)
+        _w = compute_crop_window(1080, 1920, _shot, _motion, _prog * _DESIGN_DUR,
+                                 _DESIGN_DUR, (_ax, _ay), _face, _ss, True,
+                                 _tr_in, _tr_out)
+        _wins.append(_w)
+        _zoom_max = max(_zoom_max, _w[4])
+    _cw = 1080.0 / _zoom_max
+    _mid = _wins[2]
+    _centre = _mid[0] + _mid[2] / 2.0
+    _x1 = max(0.0, min(1080.0 - _cw, _centre - _cw / 2.0))
+    # Head-safety clamp (nominal): keep the window from drifting off the
+    # actor's head; a shift here moves the far window edge.
+    _ax_mid, _ay_mid, _ss_mid = design_actor_anchor(_sc, (_sx0 + _sx1) / 2.0, (_sy0 + _sy1) / 2.0)
+    _head_r = 59.0 * _ss_mid * 1.15 + 0.02 * 1080.0
+    _fx = _ax_mid * 1080.0
+    _lo = max(0.0, _fx + _head_r - _cw)
+    _hi = min(1080.0 - _cw, _fx - _head_r)
+    if _lo <= _hi:
+        _x1 = min(max(_x1, _lo), _hi)
+    return (_x1, _x1 + _cw)
+
+
+def solve_hero_placement(hero_prop: str, hero_cx: float, hero_cy: float, hero_s: float,
+                         framing: str, shot_type: str,
+                         scene: Optional[dict] = None) -> tuple[float, float, float]:
+    """Place a hero inside the design crop window, clear of the actor.
+
+    Returns (hero_cx, hero_cy, hero_s). Pure bbox geometry, using the
+    hero's true (possibly asymmetric) extents (dx0 <= 0 <= dx1 relative
+    to the anchor) measured by _hero_bbox. Applies ONLY to discrete
+    objects (see _HERO_DISCRETE_OBJECTS) outside the centre-by-design
+    framings (closeup/macro/top_down/low_angle); every other hero keeps
+    the builder placement, as before Stream C:
+    1. shrink (drawn-width floor, see below) until the measured hero
+       bbox fits the design window, then clamp inside it;
+    2. shrink (same floor) and/or push the hero so its edge clears the
+       actor; when hero + actor cannot both fit side by side the hero
+       stays fit-to-window and the residual overlap is the actor-side
+       solver's job.
+    """
+    _fr = str(framing or "medium").lower()
+    # Old-behaviour scope (Round 3/4): closeup/macro/top_down/low_angle
+    # centre the hero by design and are never separated; large
+    # (non-discrete) heroes loom behind the actor and keep the builder
+    # placement untouched. Only discrete objects are solved here.
+    if _fr in ("closeup", "macro", "top_down", "low_angle"):
+        return hero_cx, hero_cy, hero_s
+    if hero_prop not in _HERO_DISCRETE_OBJECTS:
+        return hero_cx, hero_cy, hero_s
+    _win_left, _win_right = design_crop_window(scene, hero_cx=hero_cx)
+    _win_w = _win_right - _win_left
+    _scale = 1.0
+    # Drawn-width floor: data-hero-w (nominal body width x total scale)
+    # must stay >= 487px (the 486px QA pin + 1px int() guard), unless
+    # the design window itself is too narrow for 487px. OTS is exempt
+    # (floor 0.35): the OTS composition rule — hero to the open side,
+    # pinned by fidelity2 §12/13 — requires the shrink, and the hero is
+    # background content seen past the shoulder there.
+    _nominal_w = float(_HERO_NOMINAL_W.get(hero_prop, 620))
+    _floor = max(0.4, 487.0 / max(1.0, _nominal_w * max(hero_s, 0.1)))
+    _floor_eff = 0.35 if _fr == "ots" else _floor
+
+    def _extents(_sc_mult: float) -> tuple[float, float, float]:
+        _hb = _hero_bbox(hero_prop, hero_cx, hero_cy, hero_s * _sc_mult)
+        return _hb[0] - hero_cx, _hb[2] - hero_cx, _hb[2] - _hb[0]
+
+    _dx0, _dx1, _hero_w = _extents(_scale)
+    if _hero_w > _win_w - 40.0 and _hero_w > 0:
+        _need = (_win_w - 40.0) / _hero_w
+        if _win_w - 40.0 >= 487.0:
+            _scale = max(_floor, _need)
+        else:
+            _scale = max(0.4, _need)
+        _dx0, _dx1, _hero_w = _extents(_scale)
+    _lo = _win_left - _dx0 + 8.0
+    _hi = _win_right - _dx1 - 8.0
+    if _lo > _hi:
+        _cx = (_win_left + _win_right) / 2.0
+    else:
+        _cx = min(max(hero_cx, _lo), _hi)
+    # Actor separation: actor design box in 1080 coords (core box: the
+    # pointing arm reaching into the hero is a gesture, not occlusion).
+    # (Only discrete heroes reach here; see the early returns above.)
+    try:
+        from modules.cartoon_engine import actor_box_from_xy, design_actor_anchor
+        _sc = scene if isinstance(scene, dict) else {}
+        try:
+            _sx0 = float(_sc.get("stickman_x", 0.5))
+            _sy0 = float(_sc.get("stickman_y", 0.67))
+        except (TypeError, ValueError):
+            _sx0, _sy0 = 0.5, 0.67
+        _ax, _ay, _ss = design_actor_anchor(_sc, _sx0, _sy0)
+        _ab = actor_box_from_xy(_ax * 1080.0, _ay * 1920.0, _ss,
+                                str(_sc.get("stickman_anim") or ""), core=True)
+        _hb2 = _hero_bbox(hero_prop, _cx, hero_cy, hero_s * _scale)
+        _ox = min(_hb2[2], _ab[2]) - max(_hb2[0], _ab[0])
+        _oy = min(_hb2[3], _ab[3]) - max(_hb2[1], _ab[1])
+        if _ox > 0 and _oy > 0:
+            _actor_w = _ab[2] - _ab[0]
+            # Shrink further (floor _floor_eff) so hero + actor fit
+            # side by side inside the window, then re-clamp.
+            _target = _win_w - _actor_w - 24.0
+            if _target > 0 and _hero_w > _target and _scale * (_target / _hero_w) >= _floor_eff:
+                _scale *= _target / _hero_w
+                _dx0, _dx1, _hero_w = _extents(_scale)
+                _lo = _win_left - _dx0 + 8.0
+                _hi = _win_right - _dx1 - 8.0
+                if _lo > _hi:
+                    _cx = (_win_left + _win_right) / 2.0
+                else:
+                    _cx = min(max(_cx, _lo), _hi)
+                _hb2 = _hero_bbox(hero_prop, _cx, hero_cy, hero_s * _scale)
+                _ox = min(_hb2[2], _ab[2]) - max(_hb2[0], _ab[0])
+                _oy = min(_hb2[3], _ab[3]) - max(_hb2[1], _ab[1])
+            if _ox > 0 and _oy > 0:
+                # Push so the hero's edge clears the actor (not merely to
+                # the window edge — the actor stands inside the window).
+                # If the actor-clear position would cut the hero, shrink
+                # the hero (discrete objects only, floor 0.35x) until it
+                # fits between the window edge and the actor.
+                _gap = 12.0
+                _go_left = _ax * 1080.0 >= (_win_left + _win_right) / 2.0
+                _sides = ("left", "right") if _go_left else ("right", "left")
+                _placed = False
+                for _side in _sides:
+                    if _side == "left":
+                        _avail = (_ab[0] - _gap) - (_win_left + 8.0)
+                    else:
+                        _avail = (_win_right - 8.0) - (_ab[2] + _gap)
+                    if _avail <= 0:
+                        continue
+                    _sc_try, _dx0_try, _dx1_try, _w_try = _scale, _dx0, _dx1, _hero_w
+                    if _w_try > _avail:
+                        _need = _avail / _w_try
+                        # Push-shrink floor is _floor_eff (the 487px
+                        # drawn-width floor, or 0.35x in OTS): the last
+                        # resort before the actor-side solver.
+                        if _sc_try * _need >= _floor_eff:
+                            _sc_try *= _need
+                            _dx0_try, _dx1_try, _w_try = _extents(_sc_try)
+                    if _w_try > _avail + 1.0:
+                        continue
+                    if _side == "left":
+                        _cand = _ab[0] - _gap - _dx1_try
+                    else:
+                        _cand = _ab[2] + _gap - _dx0_try
+                    _lo2 = _win_left - _dx0_try + 8.0
+                    _hi2 = _win_right - _dx1_try - 8.0
+                    if _lo2 - 1.0 <= _cand <= _hi2 + 1.0:
+                        _scale, _dx0, _dx1, _hero_w = _sc_try, _dx0_try, _dx1_try, _w_try
+                        _cx = min(max(_cand, _lo2), _hi2)
+                        _placed = True
+                        break
+                if not _placed:
+                    _cx = min(max(_cx, _lo), _hi) if _lo <= _hi else _cx
+    except Exception:
+        pass
+    return _cx, hero_cy, hero_s * _scale
+
+
+def _hero_placement(scene: dict, framing: str, shot_type: str,
+                    hero_prop: str) -> tuple[float, float, float]:
+    """Single hero-placement rule shared by both builders.
+
+    Initial (cx, cy, s) follow the builders' long-standing placement
+    (thirds offsets, closeup/macro/top_down/low_angle centres), then
+    solve_hero_placement fits/separates by bbox. Returns (cx, cy, s).
+    """
+    _st = str(shot_type or "medium").lower()
+    _fr = str(framing or "medium").lower()
+    _cx = 810.0 if _st == "rule_thirds_right" else (270.0 if _st == "rule_thirds_left" else 540.0)
+    if _fr == "closeup":
+        _cx, _cy, _s = 540.0, 880.0, 1.0
+    elif _fr == "macro":
+        _cx, _cy, _s = _cx, 960.0, 1.0
+    elif _fr == "top_down":
+        _cx, _cy, _s = 540.0, 960.0, 1.0
+    elif _fr == "low_angle":
+        _cx, _cy, _s = 540.0, 1080.0, 1.05
+    else:
+        _cx, _cy, _s = _cx, 1125.0, 1.0
+    if not hero_prop:
+        return _cx, _cy, _s
+    _cx, _cy, _s = solve_hero_placement(hero_prop, _cx, _cy, _s, _fr, _st, scene)
+    return _cx, _cy, _s
 
 
 def _ground_hero_crop_window(framing: str, shot_type: str, anchor_x: float,
                              scene: Optional[dict] = None,
                              hero_cx: float = 540.0) -> tuple[float, float]:
-    """Stage-x interval visible at the framing's design zoom.
+    """Compatibility wrapper over the Stream C design window.
 
-    Design zoom = base_zoom x motion peak x transition spike, capped at
-    the camera's max_zoom (1.95, 2.25 for snap motions) — the same cap
-    _apply_shot_camera applies. The window is focus-centred and clamped
-    to the stage, then narrowed by the head-safety clamp (nominal head
-    radius 150px at the actor's x, mirroring _clamp_head_axis), which
-    can shift the crop toward the actor and cut a hero on the far side.
-    All coordinates are 1080-wide stage coordinates.
+    Same signature/return as the Round 4 mirror; the window now comes
+    from compute_crop_window via design_crop_window (single mechanism).
+    When the caller passes no scene (the fidelity2 _fit pins do this),
+    a minimal scene is built from the explicit (framing, shot_type,
+    anchor_x) arguments, as the Round 4 mirror computed from them.
     """
-    _sc = scene or {}
-    _motion = str(_sc.get("camera_motion") or "zoom_in").lower()
-    _peak = _CAMERA_MOTION_PEAK.get(_motion, 1.0)
-    _spike = _TRANSITION_ZOOM_SPIKE if (
-        str(_sc.get("transition_in") or "") == "zoom_through"
-        or str(_sc.get("transition_out") or "") == "zoom_through") else 1.0
-    _cap = 2.25 if _motion in _CAMERA_SNAP_MOTIONS else 1.95
-    _st = str(shot_type or "").lower()
-    _fr = str(framing or "").lower()
-    if _st in ("rule_thirds_left", "rule_thirds_right") or _fr == "thirds":
-        _base = 1.24
-        _right_side = _st == "rule_thirds_right" or (
-            _st != "rule_thirds_left" and hero_cx >= 540.0)
-        _focus = max(238.0, anchor_x - 151.0) if _right_side else min(842.0, anchor_x + 151.0)
-    elif _st == "over_the_shoulder" or _fr == "ots":
-        _base, _focus = 1.10, 562.0
-    elif _st in _CAMERA_BASE_ZOOM:
-        _base = _CAMERA_BASE_ZOOM[_st]
-        _focus = 540.0 if _st in ("wide", "high_angle") else anchor_x
-    elif _fr == "wide":
-        _base, _focus = 1.00, 540.0
-    else:
-        _base, _focus = _CAMERA_DEFAULT_BASE_ZOOM, anchor_x
-    _zoom = min(_cap, _base * _peak * _spike)
-    _cw = 1080.0 / _zoom
-    _x1 = max(0.0, min(1080.0 - _cw, _focus - _cw / 2.0))
-    # Head-safety clamp (nominal): keep the crop window from drifting
-    # off the actor's head; a shift here moves the far window edge.
-    _head_r = 150.0
-    _lo = max(0.0, anchor_x + _head_r - _cw)
-    _hi = min(1080.0 - _cw, anchor_x - _head_r)
-    if _lo <= _hi:
-        _x1 = min(max(_x1, _lo), _hi)
-    return (_x1, _x1 + _cw)
+    _sc = dict(scene) if isinstance(scene, dict) else {}
+    if not _sc.get("shot_type"):
+        _sc["shot_type"] = shot_type
+    if "stickman_x" not in _sc:
+        _sc["stickman_x"] = float(anchor_x) / 1080.0
+    if not isinstance(_sc.get("shot_intent"), dict):
+        _sc["shot_intent"] = {"framing": framing, "subject": "general"}
+    return design_crop_window(_sc, anchor_x=anchor_x, hero_cx=hero_cx)
 
 
 def _separate_ground_hero(hero_prop: str, hero_cx: float, hero_s: float,
                           framing: str, shot_type: str,
                           anchor: Optional[tuple[float, float]],
                           scene: Optional[dict] = None) -> tuple[float, float]:
-    """Place a ground-prop hero fully inside the camera crop window.
+    """Compatibility shim over solve_hero_placement (ground props only).
 
-    Returns (hero_cx, scale_mult). Thirds/medium/wide: push the hero
-    320px to the side opposite the actor. OTS: push to the open right
-    side. The result is then CLAMPED so the whole hero (half its width
-    at the placed scale) lies inside the crop window computed by
-    _ground_hero_crop_window — the Round 3 bug was clamping only to
-    the full stage [300, 780] while the OTS/thirds crop shows a much
-    narrower, focus-centred slice. If the hero is wider than the crop
-    window itself (a 780px nest in a ~550px thirds crop), the hero is
-    scaled down until it fits the window instead of being cut.
+    Kept so the Round 3/4 pins in the shared harnesses keep calling the
+    same function: for ground-prop heroes it returns the solver's
+    (cx, scale_mult); for every other hero it returns the input
+    unchanged (large heroes loom behind the actor by design), and for
+    subject framings / a missing anchor it also returns the input
+    unchanged, exactly as before.
     """
     if hero_prop not in _GROUND_PROP_HEROES:
         return hero_cx, 1.0
-    if framing in ("closeup", "macro", "top_down", "low_angle"):
+    if str(framing or "").lower() in ("closeup", "macro", "top_down", "low_angle"):
         return hero_cx, 1.0
     if anchor is None:
         return hero_cx, 1.0
-    _win_left, _win_right = _ground_hero_crop_window(
-        framing, shot_type, anchor[0], scene, hero_cx=hero_cx)
-    _win_w = _win_right - _win_left
-    _base_w = _GROUND_PROP_HERO_BASE_W[hero_prop] * max(hero_s, 0.1)
-    # Shrink (never grow) so the hero fits the window with a 40px total
-    # margin; the margin also absorbs the brief snap/dive zoom beats
-    # excluded from the design zoom.
-    _scale = min(1.0, (_win_w - 40.0) / _base_w) if _base_w > 0 else 1.0
-    _scale = max(_scale, 0.4)
-    _hw = _base_w * _scale / 2.0
-    _lo = _win_left + _hw + 8.0
-    _hi = _win_right - _hw - 8.0
-    if _lo > _hi:
-        _cx = (_win_left + _win_right) / 2.0
-    elif framing == "ots":
-        _cx = _hi
-    elif anchor[0] >= 540.0:
-        _cx = min(max(hero_cx - 320.0, _lo), _hi)
-    else:
-        _cx = min(max(hero_cx + 320.0, _lo), _hi)
-    return _cx, _scale
+    # Working scene: the explicit arguments win (the anchor IS the
+    # actor position, as in the Round 4 mirror); other keys
+    # (camera_motion, transitions) come from the scene when present.
+    # The fidelity2 pins call with a partial scene or none at all.
+    _sc = dict(scene) if isinstance(scene, dict) else {}
+    _sc["stickman_x"] = float(anchor[0]) / 1080.0
+    _sc["stickman_y"] = float(anchor[1]) / 1920.0
+    if not _sc.get("shot_type"):
+        _sc["shot_type"] = shot_type
+    if not _sc.get("camera_motion"):
+        _sc["camera_motion"] = "zoom_in"
+    if not _sc.get("transition_in"):
+        _sc["transition_in"] = "cut_clean"
+    if not _sc.get("transition_out"):
+        _sc["transition_out"] = "cut_clean"
+    if not isinstance(_sc.get("shot_intent"), dict):
+        _sc["shot_intent"] = {"framing": framing, "subject": "general"}
+    _cx, _cy, _s = solve_hero_placement(
+        hero_prop, hero_cx, 1125.0, hero_s, framing, shot_type, _sc)
+    return _cx, _s / max(hero_s, 0.1)
 
 
 def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.Random, anchor: Optional[tuple[float, float]] = None) -> tuple[str, int]:
@@ -1381,7 +1728,7 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
             f'<polyline points="{x - 60 * s:.0f},{y + 90 * s:.0f} {x - 20 * s:.0f},{y + 150 * s:.0f} {x - 70 * s:.0f},{y + 210 * s:.0f}" fill="none" stroke="#64748b" stroke-width="6"/>'
             f'<path d="M{x - 240 * s:.0f},{y + 300 * s:.0f} Q{x},{y + 240 * s:.0f} {x + 240 * s:.0f},{y + 300 * s:.0f} L{x + 200 * s:.0f},{y + 360 * s:.0f} L{x},{y + 310 * s:.0f} L{x - 200 * s:.0f},{y + 360 * s:.0f} Z" fill="#334155" stroke="{INK}" stroke-width="5"/>'
         )
-        return _hero_group("captain_face", int(720 * s), inner), int(720 * s)
+        return _hero_group("captain_face", int(720 * s), inner, _hero_bbox("captain_face", x, y, s)), int(720 * s)
     if hero_prop == "glowing_eyes":
         x, y = cx, cy
         def _eye(sign: int) -> str:
@@ -1403,7 +1750,7 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
             f'<polyline points="{x - 300 * s:.0f},{y + 260 * s:.0f} {x - 200 * s:.0f},{y + 150 * s:.0f} {x - 240 * s:.0f},{y + 60 * s:.0f}" fill="none" stroke="#1e293b" stroke-width="6"/>'
         )
         inner = mass + _eye(-1) + _eye(1) + f'<ellipse cx="{x}" cy="{y}" rx="{430 * s:.0f}" ry="{240 * s:.0f}" fill="#ef4444" fill-opacity="0.12"/>'
-        return _hero_group("glowing_eyes", int(880 * s), inner), int(880 * s)
+        return _hero_group("glowing_eyes", int(880 * s), inner, _hero_bbox("glowing_eyes", x, y, s)), int(880 * s)
     if hero_prop == "torn_map":
         x, y = cx, cy
         w, h = 720 * s, 940 * s
@@ -1421,7 +1768,7 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
             f'<path d="M{x - 240 * s:.0f},{y + 330 * s:.0f} L{x - 180 * s:.0f},{y + 390 * s:.0f} M{x - 180 * s:.0f},{y + 330 * s:.0f} L{x - 240 * s:.0f},{y + 390 * s:.0f}" stroke="#dc2626" stroke-width="12" stroke-linecap="round"/>'
             "</g>"
         )
-        return _hero_group("torn_map", int(720 * s), inner), int(720 * s)
+        return _hero_group("torn_map", int(720 * s), inner, _hero_bbox("torn_map", x, y, s)), int(720 * s)
     if hero_prop == "ghost_ship":
         x, y = cx, cy
         inner = (
@@ -1442,7 +1789,7 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
             )
             + f'<path d="M{x - 460 * s:.0f},{y + 250 * s:.0f} Q{x - 300 * s:.0f},{y + 210 * s:.0f} {x - 140 * s:.0f},{y + 250 * s:.0f} T{x + 180 * s:.0f},{y + 250 * s:.0f} T{x + 460 * s:.0f},{y + 250 * s:.0f}" fill="none" stroke="#e0f2fe" stroke-width="8" stroke-linecap="round"/>'
         )
-        return _hero_group("ghost_ship", int(780 * s), inner), int(780 * s)
+        return _hero_group("ghost_ship", int(780 * s), inner, _hero_bbox("ghost_ship", x, y, s)), int(780 * s)
     if hero_prop == "treasure_chest":
         x, y = cx, cy
         coins = "".join(
@@ -1458,7 +1805,7 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
             + coins
             + f'<path d="M{x - 300 * s:.0f},{y + 260 * s:.0f} L{x + 300 * s:.0f},{y + 260 * s:.0f}" stroke="#fde047" stroke-width="6" stroke-linecap="round"/>'
         )
-        return _hero_group("treasure_chest", int(660 * s), inner), int(660 * s)
+        return _hero_group("treasure_chest", int(660 * s), inner, _hero_bbox("treasure_chest", x, y, s)), int(660 * s)
     if hero_prop == "skull_island":
         x, y = cx, cy
         name = hero_prop
@@ -1480,7 +1827,7 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
             + f'<ellipse cx="{x}" cy="{y + 265 * s:.0f}" rx="{380 * s:.0f}" ry="{38 * s:.0f}" fill="#d9a066" fill-opacity="0.55"/>'
             + f'<path d="M{x - 430 * s:.0f},{y + 250 * s:.0f} Q{x - 200 * s:.0f},{y + 205 * s:.0f} {x},{y + 250 * s:.0f} T{x + 430 * s:.0f},{y + 250 * s:.0f}" fill="none" stroke="#e0f2fe" stroke-width="7" stroke-linecap="round"/>'
         )
-        return _hero_group(name, int(720 * s), inner), int(720 * s)
+        return _hero_group(name, int(720 * s), inner, _hero_bbox(name, x, y, s)), int(720 * s)
     if hero_prop == "island_wide":
         # Fidelity: a generic / deserted island is NOT a skull island. The
         # old shared branch drew the skull rock for both names. island_wide
@@ -1499,7 +1846,7 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
             + f'<ellipse cx="{x}" cy="{y + 265 * s:.0f}" rx="{380 * s:.0f}" ry="{38 * s:.0f}" fill="#e7c07a" fill-opacity="0.55"/>'
             + f'<path d="M{x - 430 * s:.0f},{y + 250 * s:.0f} Q{x - 200 * s:.0f},{y + 205 * s:.0f} {x},{y + 250 * s:.0f} T{x + 430 * s:.0f},{y + 250 * s:.0f}" fill="none" stroke="#e0f2fe" stroke-width="7" stroke-linecap="round"/>'
         )
-        return _hero_group("island_wide", int(720 * s), inner), int(720 * s)
+        return _hero_group("island_wide", int(720 * s), inner, _hero_bbox("island_wide", x, y, s)), int(720 * s)
     if hero_prop == "spike_trap":
         x, y = cx, cy
         spikes = ""
@@ -1515,7 +1862,7 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
             + f'<path d="M{x - 420 * s:.0f},{y - 480 * s:.0f} Q{x},{y - 620 * s:.0f} {x + 420 * s:.0f},{y - 480 * s:.0f}" fill="none" stroke="#f8fafc" stroke-width="7" stroke-opacity="0.7" stroke-dasharray="20 16"/>'
             + f'<path d="M{x - 340 * s:.0f},{y - 560 * s:.0f} Q{x},{y - 680 * s:.0f} {x + 340 * s:.0f},{y - 560 * s:.0f}" fill="none" stroke="#fde047" stroke-width="6" stroke-opacity="0.8"/>'
         )
-        return _hero_group("spike_trap", int(900 * s), inner), int(900 * s)
+        return _hero_group("spike_trap", int(900 * s), inner, _hero_bbox("spike_trap", x, y, s)), int(900 * s)
     if hero_prop == "bone_hand_lock":
         x, y = cx, cy
         fingers = ""
@@ -1543,7 +1890,7 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
             + f'<circle cx="{x + 170 * s:.0f}" cy="{y + 110 * s:.0f}" r="{30 * s:.0f}" fill="#1e293b"/>'
             + f'<polygon points="{x + 170 * s:.0f},{y + 120 * s:.0f} {x + 142 * s:.0f},{y + 200 * s:.0f} {x + 198 * s:.0f},{y + 200 * s:.0f}" fill="#1e293b"/>'
         )
-        return _hero_group("bone_hand_lock", int(700 * s), inner), int(700 * s)
+        return _hero_group("bone_hand_lock", int(700 * s), inner, _hero_bbox("bone_hand_lock", x, y, s)), int(700 * s)
     if hero_prop == "curse_tablet":
         x, y = cx, cy
         inner = (
@@ -1558,7 +1905,7 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
             )
             + f'<polygon points="{x - 120 * s:.0f},{y + 250 * s:.0f} {x},{y + 180 * s:.0f} {x + 120 * s:.0f},{y + 250 * s:.0f} {x},{y + 320 * s:.0f}" fill="#ef4444" fill-opacity="0.85" stroke="{INK}" stroke-width="5"/>'
         )
-        return _hero_group("curse_tablet", int(580 * s), inner), int(580 * s)
+        return _hero_group("curse_tablet", int(580 * s), inner, _hero_bbox("curse_tablet", x, y, s)), int(580 * s)
     if hero_prop == "sand_dust":
         x, y = cx, cy
         dots = "".join(
@@ -1574,7 +1921,7 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
                 for dx, op in ((-140, 0.9), (-40, 0.6), (60, 0.4), (150, 0.25))
             )
         )
-        return _hero_group("sand_dust", int(760 * s), inner), int(760 * s)
+        return _hero_group("sand_dust", int(760 * s), inner, _hero_bbox("sand_dust", x, y, s)), int(760 * s)
     if hero_prop == "fire_sword":
         # Phase 8: a SLASH, not a static sword. One tapered arc sweeping
         # diagonally across the frame; flame runs ONLY along the trailing
@@ -1620,7 +1967,7 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
                     f'fill="#451a03" stroke="{INK}" stroke-width="6" transform="rotate(-38 {start_x:.0f} {start_y:.0f})"/>'
                 )
         inner = slash + flames + coins + hilt
-        return _hero_group("fire_sword", int(780 * s), inner), int(780 * s)
+        return _hero_group("fire_sword", int(780 * s), inner, _hero_bbox("fire_sword", x, y, s)), int(780 * s)
     if hero_prop == "monster_silhouettes":
         x, y = cx, cy
         upper_teeth = "".join(
@@ -1657,7 +2004,7 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
             + f'<polygon points="{x - 430 * s:.0f},{y + 300 * s:.0f} {x - 400 * s:.0f},{y + 220 * s:.0f} {x - 370 * s:.0f},{y + 300 * s:.0f}" fill="#e2e8f0" stroke="{INK}" stroke-width="4"/>'
             + f'<polygon points="{x + 380 * s:.0f},{y + 300 * s:.0f} {x + 410 * s:.0f},{y + 230 * s:.0f} {x + 440 * s:.0f},{y + 300 * s:.0f}" fill="#e2e8f0" stroke="{INK}" stroke-width="4"/>'
         )
-        return _hero_group("monster_silhouettes", int(880 * s), inner), int(880 * s)
+        return _hero_group("monster_silhouettes", int(880 * s), inner, _hero_bbox("monster_silhouettes", x, y, s)), int(880 * s)
     if hero_prop == "fire_dragon":
         # QA Round 3: a real dragon, not the generic black monster
         # silhouette. Green scaled body, red bat wings, horned head
@@ -1704,7 +2051,7 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
             f'<polyline points="{x - 130 * s:.0f},{y + 380 * s:.0f} {x - 110 * s:.0f},{y + 400 * s:.0f} {x - 90 * s:.0f},{y + 380 * s:.0f}" fill="none" stroke="#fde68a" stroke-width="6" stroke-linecap="round"/>'
             f'<polyline points="{x + 130 * s:.0f},{y + 380 * s:.0f} {x + 110 * s:.0f},{y + 400 * s:.0f} {x + 90 * s:.0f},{y + 380 * s:.0f}" fill="none" stroke="#fde68a" stroke-width="6" stroke-linecap="round"/>'
         )
-        return _hero_group("fire_dragon", int(900 * s), inner), int(900 * s)
+        return _hero_group("fire_dragon", int(900 * s), inner, _hero_bbox("fire_dragon", x, y, s)), int(900 * s)
     if hero_prop == "time_crystal":
         # QA Round 3: a faceted glowing time crystal on a stone
         # pedestal, ringed by a clock-tick halo so it reads as TIME,
@@ -1730,7 +2077,7 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
                 for px, py in ((x - 210 * s, y - 220 * s), (x + 210 * s, y - 260 * s), (x + 180 * s, y + 20 * s))
             )
         )
-        return _hero_group("time_crystal", int(680 * s), inner), int(680 * s)
+        return _hero_group("time_crystal", int(680 * s), inner, _hero_bbox("time_crystal", x, y, s)), int(680 * s)
     if hero_prop == "whale":
         # Fidelity Round 2: giant whale — long body, tail fluke, fin,
         # eye, spout + bubbles. Reads as WHALE, not a fish or a ship.
@@ -1750,7 +2097,7 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
                 for dx, dy, r in ((-310, -300, 22), (-250, -320, 16), (-190, -290, 13), (330, -230, 16), (390, -270, 12))
             )
         )
-        return _hero_group("whale", int(900 * s), inner), int(900 * s)
+        return _hero_group("whale", int(900 * s), inner, _hero_bbox("whale", x, y, s)), int(900 * s)
     if hero_prop == "lava_golem":
         # Fidelity Round 2: lava golem — stacked rock blocks, molten
         # cracks, glowing core and eyes. Reads as a GOLEM, not a rock.
@@ -1773,7 +2120,7 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
             f'<polygon points="{x - 300 * s:.0f},{y - 190 * s:.0f} {x - 210 * s:.0f},{y - 240 * s:.0f} {x - 250 * s:.0f},{y - 130 * s:.0f}" fill="#78716c" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
             f'<polygon points="{x + 300 * s:.0f},{y - 190 * s:.0f} {x + 210 * s:.0f},{y - 240 * s:.0f} {x + 250 * s:.0f},{y - 130 * s:.0f}" fill="#78716c" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
         )
-        return _hero_group("lava_golem", int(760 * s), inner), int(760 * s)
+        return _hero_group("lava_golem", int(760 * s), inner, _hero_bbox("lava_golem", x, y, s)), int(760 * s)
     if hero_prop == "airship":
         # Fidelity Round 2: steam airship — envelope, gondola, fins,
         # propellers, portholes. Balloon + gondola = AIRSHIP, not a plane.
@@ -1809,7 +2156,7 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
             f'<circle cx="{x + 230 * s:.0f}" cy="{y + 330 * s:.0f}" r="{22 * s:.0f}" fill="#e7e5e4" fill-opacity="0.7"/>'
             f'<circle cx="{x + 270 * s:.0f}" cy="{y + 360 * s:.0f}" r="{15 * s:.0f}" fill="#e7e5e4" fill-opacity="0.6"/>'
         )
-        return _hero_group("airship", int(900 * s), inner), int(900 * s)
+        return _hero_group("airship", int(900 * s), inner, _hero_bbox("airship", x, y, s)), int(900 * s)
     if hero_prop == "clockwork_robot":
         # Fidelity Round 2: clockwork robot — brass body, gear chest,
         # rivets, glowing eyes, antenna. Brass + gears = CLOCKWORK ROBOT.
@@ -1846,7 +2193,7 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
             f'<rect x="{x - 120 * s:.0f}" y="{y + 170 * s:.0f}" width="{90 * s:.0f}" height="{130 * s:.0f}" rx="{16 * s:.0f}" fill="#92400e" stroke="{INK}" stroke-width="6"/>'
             f'<rect x="{x + 30 * s:.0f}" y="{y + 170 * s:.0f}" width="{90 * s:.0f}" height="{130 * s:.0f}" rx="{16 * s:.0f}" fill="#92400e" stroke="{INK}" stroke-width="6"/>'
         )
-        return _hero_group("clockwork_robot", int(640 * s), inner), int(640 * s)
+        return _hero_group("clockwork_robot", int(640 * s), inner, _hero_bbox("clockwork_robot", x, y, s)), int(640 * s)
     if hero_prop == "pearl":
         # Fidelity Round 2: giant glowing pearl in an open clam shell.
         x, y = cx, cy
@@ -1864,7 +2211,7 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
                 for px, py in ((x - 260 * s, y - 220 * s), (x + 260 * s, y - 180 * s), (x + 210 * s, y + 120 * s))
             )
         )
-        return _hero_group("pearl", int(640 * s), inner), int(640 * s)
+        return _hero_group("pearl", int(640 * s), inner, _hero_bbox("pearl", x, y, s)), int(640 * s)
     if hero_prop == "dino_egg":
         # Fidelity Round 2: one giant speckled dinosaur egg on a straw nest.
         x, y = cx, cy
@@ -1882,7 +2229,7 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
             )
             + f'<circle cx="{x}" cy="{y - 40 * s:.0f}" r="{250 * s:.0f}" fill="#fde047" fill-opacity="0.14"/>'
         )
-        return _hero_group("dino_egg", int(620 * s), inner), int(620 * s)
+        return _hero_group("dino_egg", int(620 * s), inner, _hero_bbox("dino_egg", x, y, s)), int(620 * s)
     if hero_prop == "dino_nest":
         # Fidelity Round 2: straw nest holding three dinosaur eggs.
         x, y = cx, cy
@@ -1906,7 +2253,7 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
             + f'<path d="M{x - 380 * s:.0f},{y + 130 * s:.0f} Q{x - 330 * s:.0f},{y + 90 * s:.0f} {x - 300 * s:.0f},{y + 120 * s:.0f}" fill="none" stroke="#166534" stroke-width="9" stroke-linecap="round"/>'
             f'<path d="M{x + 380 * s:.0f},{y + 130 * s:.0f} Q{x + 330 * s:.0f},{y + 90 * s:.0f} {x + 300 * s:.0f},{y + 120 * s:.0f}" fill="none" stroke="#166534" stroke-width="9" stroke-linecap="round"/>'
         )
-        return _hero_group("dino_nest", int(780 * s), inner), int(780 * s)
+        return _hero_group("dino_nest", int(780 * s), inner, _hero_bbox("dino_nest", x, y, s)), int(780 * s)
     if hero_prop == "sunken_dome":
         # Fidelity Round 2: glass dome over a sunken crystal city.
         x, y = cx, cy
@@ -1930,7 +2277,7 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
                 for dx, dy, r in ((-300, -320, 18), (-230, -360, 13), (240, -300, 16), (310, -350, 12), (60, -330, 14))
             )
         )
-        return _hero_group("sunken_dome", int(860 * s), inner), int(860 * s)
+        return _hero_group("sunken_dome", int(860 * s), inner, _hero_bbox("sunken_dome", x, y, s)), int(860 * s)
     if hero_prop == "floating_island":
         # Fidelity Round 2: floating island — grass top, rock underside,
         # hanging roots, a falling water thread, cloud puffs.
@@ -1951,7 +2298,7 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
             f'<ellipse cx="{x - 330 * s:.0f}" cy="{y + 300 * s:.0f}" rx="{110 * s:.0f}" ry="{42 * s:.0f}" fill="#f8fafc" stroke="{INK}" stroke-width="4"/>'
             f'<ellipse cx="{x + 330 * s:.0f}" cy="{y + 330 * s:.0f}" rx="{110 * s:.0f}" ry="{42 * s:.0f}" fill="#f8fafc" stroke="{INK}" stroke-width="4"/>'
         )
-        return _hero_group("floating_island", int(800 * s), inner), int(800 * s)
+        return _hero_group("floating_island", int(800 * s), inner, _hero_bbox("floating_island", x, y, s)), int(800 * s)
     if hero_prop in ("wind_jewel", "fire_crystal", "clockwork_jewel"):
         # Fidelity Round 2: one gem geometry, three identities. The
         # time_crystal keeps its emerald + clock-tick look; these are
@@ -1994,7 +2341,7 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
             f'<ellipse cx="{x}" cy="{y - 140 * s:.0f}" rx="{48 * s:.0f}" ry="{64 * s:.0f}" fill="#ffffff" fill-opacity="0.9"/>'
             f'<circle cx="{x}" cy="{y - 140 * s:.0f}" r="{27 * s:.0f}" fill="#ffffff"/>'
         )
-        return _hero_group(hero_prop, int(620 * s), inner), int(620 * s)
+        return _hero_group(hero_prop, int(620 * s), inner, _hero_bbox(hero_prop, x, y, s)), int(620 * s)
     # Fallback: generic wide hero (cliff + sun) for unknown hero_prop values.
     x, y = cx, cy
     inner = (
@@ -2002,7 +2349,310 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
         f'<polygon points="{x - 340 * s:.0f},{y + 240 * s:.0f} {x - 200 * s:.0f},{y - 220 * s:.0f} {x + 60 * s:.0f},{y - 320 * s:.0f} {x + 340 * s:.0f},{y + 240 * s:.0f}" fill="#475569" stroke="{INK}" stroke-width="6"/>'
         f'<path d="M{x - 340 * s:.0f},{y + 240 * s:.0f} L{x + 340 * s:.0f},{y + 240 * s:.0f}" stroke="#e0f2fe" stroke-width="8"/>'
     )
-    return _hero_group("scene_wide", int(680 * s), inner), int(680 * s)
+    return _hero_group("scene_wide", int(680 * s), inner, _hero_bbox("scene_wide", x, y, s)), int(680 * s)
+
+
+# ── Stream A: top-down plan-view compiler ────────────────────────────────
+# A shot whose intent framing is "top_down" is a view from directly
+# above: the backdrop must be a PLAN (ground seen from above, roads /
+# rivers / rings lying flat), not a side view with a sky gradient and
+# a horizon. The key is the intent framing mechanism shared by every
+# topic — never a topic name or narration keyword. Themes with no
+# spatial ground (anatomical dives, voids) keep the old path: there is
+# no ground to draw from above.
+_NO_PLAN_VIEW_THEMES = frozenset({
+    "inside_brain", "bloodstream", "stomach_interior", "lungs_airway",
+    "cellular_micro", "human_body_inside", "dramatic_void",
+    "pitch_black_void",
+})
+
+_PLAN_VIEW_INDOOR_THEMES = frozenset({
+    "bedroom_night", "living_room", "kitchen_fridge", "dining_room",
+    "work_office", "science_lab", "hospital_room", "school_classroom",
+    "bathroom_mirror", "bathroom_bathtub", "flooded_room",
+    "elevator_cabin", "underground_bunker", "supermarket_pizza",
+    "gym_fitness", "subway_train", "bank_vault", "courtroom_trial",
+    "airplane_cabin", "server_datacenter", "haunted_mansion",
+})
+
+
+def _is_top_down_scene(scene: Optional[dict]) -> bool:
+    """True when the structured shot intent framing is top_down."""
+    if not isinstance(scene, dict):
+        return False
+    intent = scene.get("shot_intent")
+    if not isinstance(intent, dict):
+        return False
+    return str(intent.get("framing") or "").lower() == "top_down"
+
+
+def _plan_view_family(theme: str) -> str:
+    """Map a theme name to a plan-view ground family (mechanism, not topic)."""
+    t = str(theme or "").lower()
+    if t in ("underwater_ocean", "swimming_pool", "flooded_room"):
+        return "water"
+    if t == "volcano_lava":
+        return "lava"
+    if t == "sky_clouds":
+        return "sky"
+    if t in ("forest_jungle", "nature_park"):
+        return "canopy"
+    if t in ("city_street", "cyberpunk_alley", "rooftop_skyline", "steampunk_city"):
+        return "city"
+    if t == "desert_heat":
+        return "desert"
+    if t == "arctic_snow":
+        return "ice"
+    if t == "outer_space":
+        return "space"
+    if t == "ancient_ruins":
+        return "ruins"
+    if t in _PLAN_VIEW_INDOOR_THEMES:
+        return "interior"
+    return "generic"
+
+
+def _plan_ground(family: str, theme: str, is_dark: bool, bot_s: str,
+                 rng: random.Random) -> list[str]:
+    """Full-bleed ground seen from above. Motifs bleed past the edges so
+    the camera's -4.5 deg bird-eye tilt + zoom never exposes a corner."""
+    parts: list[str] = []
+    if family == "water":
+        base = "#0c4a6e" if is_dark else "#0369a1"
+        parts.append(f'<rect x="0" y="0" width="1080" height="1920" fill="{base}"/>')
+        for (ex, ey, erx) in ((200, 300, 200), (880, 420, 240), (300, 1620, 230), (850, 1580, 200)):
+            parts.append(f'<ellipse cx="{ex}" cy="{ey}" rx="{erx}" ry="{int(erx * 0.7)}" fill="#e7c27a" fill-opacity="0.35"/>')
+        for rr, op in ((520, 0.30), (400, 0.42), (280, 0.55), (160, 0.65)):
+            parts.append(f'<ellipse cx="540" cy="960" rx="{rr}" ry="{int(rr * 0.78)}" fill="none" stroke="#e0f2fe" stroke-width="9" stroke-opacity="{op}"/>')
+        for _ in range(8):
+            ccx, ccy = rng.randint(-40, 1120), rng.randint(-40, 1960)
+            ccol = rng.choice(("#f472b6", "#fb923c", "#c084fc", "#facc15"))
+            for k in range(3):
+                parts.append(f'<circle cx="{ccx + rng.randint(-34, 34)}" cy="{ccy + rng.randint(-30, 30)}" r="{rng.randint(14, 30)}" fill="{ccol}" stroke="{INK}" stroke-width="3"/>')
+        for _ in range(6):
+            wx = rng.randint(40, 900)
+            wy = rng.randint(80, 1840)
+            parts.append(f'<path d="M{wx},{wy} q60,-34 120,0 t120,0" fill="none" stroke="#e0f2fe" stroke-width="6" stroke-opacity="0.55"/>')
+    elif family == "lava":
+        base = "#1c1917" if is_dark else "#292524"
+        parts.append(f'<rect x="0" y="0" width="1080" height="1920" fill="{base}"/>')
+        for _ in range(26):
+            parts.append(f'<circle cx="{rng.randint(-40, 1120)}" cy="{rng.randint(-40, 1960)}" r="{rng.randint(8, 26)}" fill="#44403c"/>')
+        for k in range(6):
+            ang = math.radians(k * 60 + rng.randint(-12, 12))
+            x1, y1 = 540 + 190 * math.cos(ang), 960 + 150 * math.sin(ang)
+            x2, y2 = 540 + 520 * math.cos(ang + 0.18), 960 + 410 * math.sin(ang + 0.18)
+            x3, y3 = 540 + 900 * math.cos(ang - 0.12), 960 + 720 * math.sin(ang - 0.12)
+            parts.append(f'<polyline points="{x1:.0f},{y1:.0f} {x2:.0f},{y2:.0f} {x3:.0f},{y3:.0f}" fill="none" stroke="#f97316" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>')
+            parts.append(f'<polyline points="{x1:.0f},{y1:.0f} {x2:.0f},{y2:.0f} {x3:.0f},{y3:.0f}" fill="none" stroke="#fde047" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>')
+        parts.append('<ellipse cx="540" cy="960" rx="200" ry="155" fill="#7c2d12" stroke="#f97316" stroke-width="10"/>')
+        parts.append('<ellipse cx="540" cy="960" rx="120" ry="92" fill="#f97316"/>')
+    elif family == "sky":
+        base = "#1e3a5f" if is_dark else bot_s
+        parts.append(f'<rect x="0" y="0" width="1080" height="1920" fill="{base}"/>')
+        for (ccx, ccy) in ((200, 320), (880, 420), (180, 1560), (880, 1620), (540, 180), (540, 1780)):
+            for dx, dy, rr in ((-90, 10, 110), (0, -20, 140), (95, 15, 105)):
+                parts.append(f'<ellipse cx="{ccx + dx}" cy="{ccy + dy}" rx="{rr}" ry="{int(rr * 0.55)}" fill="#ffffff" fill-opacity="0.85" stroke="#cbd5e1" stroke-width="3"/>')
+        for (ix, iy) in ((170, 700), (910, 760), (300, 1180), (790, 1240)):
+            parts.append(f'<ellipse cx="{ix}" cy="{iy}" rx="150" ry="105" fill="#4ade80" stroke="{INK}" stroke-width="5"/>')
+            parts.append(f'<ellipse cx="{ix}" cy="{iy}" rx="110" ry="76" fill="#22c55e"/>')
+            parts.append(f'<ellipse cx="{ix}" cy="{iy}" rx="150" ry="105" fill="none" stroke="#e0f2fe" stroke-width="5" stroke-opacity="0.6"/>')
+    elif family == "canopy":
+        base = "#14532d" if is_dark else "#166534"
+        parts.append(f'<rect x="0" y="0" width="1080" height="1920" fill="{base}"/>')
+        parts.append('<path d="M-40,200 Q300,700 180,1100 T420,1920" fill="none" stroke="#0ea5e9" stroke-width="48" stroke-linecap="round"/>')
+        parts.append('<ellipse cx="820" cy="420" rx="240" ry="170" fill="#a16207" fill-opacity="0.45"/>')
+        for _ in range(26):
+            tcx, tcy = rng.randint(-40, 1120), rng.randint(-40, 1960)
+            tr = rng.randint(55, 125)
+            tcol = rng.choice(("#15803d", "#22c55e", "#16a34a", "#14532d"))
+            parts.append(f'<circle cx="{tcx}" cy="{tcy}" r="{tr}" fill="{tcol}" stroke="{INK}" stroke-width="4"/>')
+            parts.append(f'<circle cx="{tcx - tr // 3}" cy="{tcy - tr // 3}" r="{tr // 3}" fill="#4ade80" fill-opacity="0.6"/>')
+    elif family == "city":
+        base = "#1e293b" if is_dark else "#334155"
+        parts.append(f'<rect x="0" y="0" width="1080" height="1920" fill="{base}"/>')
+        if theme == "steampunk_city":
+            roofs = ("#92400e", "#78350f", "#57534e", "#b45309")
+            edge = "#f59e0b"
+        elif theme == "cyberpunk_alley":
+            roofs = ("#1e1b4b", "#172554", "#311042", "#0f172a")
+            edge = "#22d3ee"
+        else:
+            roofs = ("#d97757", "#548c9e", "#6c75a8", "#a86454", "#78716c")
+            edge = "#fde047"
+        for (bx, by, bw, bh) in ((0, 0, 300, 380), (330, 0, 420, 380), (780, 0, 300, 380),
+                                  (0, 470, 300, 430), (780, 470, 300, 430),
+                                  (0, 1010, 300, 420), (780, 1010, 300, 420),
+                                  (0, 1540, 300, 380), (330, 1540, 420, 380), (780, 1540, 300, 380),
+                                  (330, 470, 420, 430), (330, 1010, 420, 420)):
+            col = roofs[rng.randrange(len(roofs))]
+            parts.append(f'<rect x="{bx + 14}" y="{by + 14}" width="{bw - 28}" height="{bh - 28}" fill="{col}" stroke="{INK}" stroke-width="5"/>')
+            parts.append(f'<circle cx="{bx + bw // 2}" cy="{by + bh // 2}" r="34" fill="{edge}" fill-opacity="0.55" stroke="{INK}" stroke-width="3"/>')
+        for rx in (300, 750):
+            parts.append(f'<rect x="{rx}" y="0" width="86" height="1920" fill="#0f172a"/>')
+            for dy in range(60, 1920, 150):
+                parts.append(f'<rect x="{rx + 38}" y="{dy}" width="10" height="70" fill="#facc15" fill-opacity="0.85"/>')
+        for ry in (380, 900, 1430):
+            parts.append(f'<rect x="0" y="{ry}" width="1080" height="86" fill="#0f172a"/>')
+            for dx in range(60, 1080, 150):
+                parts.append(f'<rect x="{dx}" y="{ry + 38}" width="70" height="10" fill="#facc15" fill-opacity="0.85"/>')
+        parts.append(f'<circle cx="540" cy="960" r="120" fill="#78716c" stroke="{INK}" stroke-width="5"/>')
+        parts.append(f'<circle cx="540" cy="960" r="70" fill="{edge}" fill-opacity="0.5"/>')
+    elif family == "desert":
+        base = "#d97706" if is_dark else "#f59e0b"
+        parts.append(f'<rect x="0" y="0" width="1080" height="1920" fill="{base}"/>')
+        for yy in (320, 760, 1220, 1660):
+            parts.append(f'<path d="M-40,{yy} Q300,{yy - 120} 600,{yy} T1120,{yy - 60}" fill="none" stroke="#b45309" stroke-width="12" stroke-opacity="0.55"/>')
+        parts.append('<circle cx="820" cy="420" r="140" fill="#0ea5e9" stroke="#0369a1" stroke-width="6"/>')
+        parts.append('<circle cx="820" cy="420" r="190" fill="none" stroke="#fef3c7" stroke-width="8" stroke-opacity="0.6"/>')
+        for _ in range(6):
+            rkx, rky = rng.randint(0, 1020), rng.randint(0, 1860)
+            parts.append(f'<polygon points="{rkx},{rky} {rkx + 90},{rky + 40} {rkx + 40},{rky + 90}" fill="#78716c" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>')
+    elif family == "ice":
+        base = "#bae6fd" if is_dark else "#e0f2fe"
+        parts.append(f'<rect x="0" y="0" width="1080" height="1920" fill="{base}"/>')
+        for (ccx, ccy) in ((360, 620), (720, 1300)):
+            for k in range(5):
+                ang = math.radians(k * 72 + 20)
+                parts.append(f'<polyline points="{ccx},{ccy} {ccx + 300 * math.cos(ang):.0f},{ccy + 240 * math.sin(ang):.0f} {ccx + 560 * math.cos(ang + 0.2):.0f},{ccy + 450 * math.sin(ang + 0.2):.0f}" fill="none" stroke="#0284c7" stroke-width="6" stroke-linecap="round"/>')
+        for (fx, fy) in ((180, 300), (880, 500), (240, 1560), (840, 1660)):
+            parts.append(f'<polygon points="{fx},{fy - 90} {fx + 130},{fy} {fx},{fy + 90} {fx - 130},{fy}" fill="#ffffff" stroke="#7dd3fc" stroke-width="5" stroke-linejoin="round"/>')
+        for _ in range(40):
+            parts.append(f'<circle cx="{rng.randint(0, 1080)}" cy="{rng.randint(0, 1920)}" r="{rng.randint(4, 10)}" fill="#ffffff"/>')
+    elif family == "space":
+        parts.append('<rect x="0" y="0" width="1080" height="1920" fill="#05070e"/>')
+        for _ in range(70):
+            parts.append(f'<circle cx="{rng.randint(0, 1080)}" cy="{rng.randint(0, 1920)}" r="{rng.randint(2, 6)}" fill="#ffffff" fill-opacity="{rng.choice((0.5, 0.8, 1.0))}"/>')
+        parts.append('<circle cx="1180" cy="300" r="380" fill="#1d4ed8" stroke="#60a5fa" stroke-width="6"/>')
+        parts.append('<ellipse cx="1180" cy="300" rx="520" ry="110" fill="none" stroke="#93c5fd" stroke-width="8" stroke-opacity="0.7"/>')
+        parts.append('<circle cx="540" cy="960" r="300" fill="none" stroke="#94a3b8" stroke-width="10"/>')
+        for k in range(6):
+            ang = math.radians(k * 60 + 10)
+            mx, my = 540 + 300 * math.cos(ang), 960 + 300 * math.sin(ang)
+            parts.append(f'<rect x="{mx - 62:.0f}" y="{my - 44:.0f}" width="124" height="88" rx="14" fill="#cbd5e1" stroke="{INK}" stroke-width="4" transform="rotate({k * 60 + 10:.0f} {mx:.0f} {my:.0f})"/>')
+        parts.append('<circle cx="540" cy="960" r="110" fill="#e2e8f0" stroke="#141724" stroke-width="5"/>')
+    elif family == "ruins":
+        base = "#78716c" if is_dark else "#a8a29e"
+        parts.append(f'<rect x="0" y="0" width="1080" height="1920" fill="{base}"/>')
+        parts.append('<ellipse cx="540" cy="960" rx="480" ry="365" fill="none" stroke="#0ea5e9" stroke-width="64" stroke-opacity="0.85"/>')
+        parts.append('<ellipse cx="540" cy="960" rx="480" ry="365" fill="none" stroke="#0369a1" stroke-width="64" stroke-dasharray="40 30" stroke-opacity="0.5"/>')
+        parts.append(f'<rect x="340" y="700" width="400" height="520" fill="#d6c29f" stroke="{INK}" stroke-width="6"/>')
+        for (tx, ty) in ((340, 700), (740, 700), (340, 1220), (740, 1220)):
+            parts.append(f'<circle cx="{tx}" cy="{ty}" r="74" fill="#c08e44" stroke="{INK}" stroke-width="5"/>')
+        parts.append(f'<rect x="470" y="860" width="140" height="200" fill="#92400e" stroke="{INK}" stroke-width="4"/>')
+        for (tx, ty) in ((430, 800), (650, 800), (430, 1120), (650, 1120)):
+            parts.append(f'<circle cx="{tx}" cy="{ty}" r="16" fill="#f97316" stroke="{INK}" stroke-width="3"/>')
+        for gy in (820, 980, 1140):
+            parts.append(f'<line x1="360" y1="{gy}" x2="720" y2="{gy}" stroke="{INK}" stroke-width="3" stroke-opacity="0.35"/>')
+    elif family == "interior":
+        base = "#78350f" if is_dark else "#b45309"
+        parts.append(f'<rect x="0" y="0" width="1080" height="1920" fill="{base}"/>')
+        for yy in range(120, 1920, 120):
+            parts.append(f'<line x1="0" y1="{yy}" x2="1080" y2="{yy}" stroke="{INK}" stroke-width="3" stroke-opacity="0.4"/>')
+        parts.append('<ellipse cx="540" cy="960" rx="330" ry="250" fill="#dc2626" fill-opacity="0.35" stroke="#7f1d1d" stroke-width="5"/>')
+        if theme == "hospital_room":
+            for (bx, by) in ((140, 260), (620, 260), (140, 1420), (620, 1420)):
+                parts.append(f'<rect x="{bx}" y="{by}" width="320" height="170" rx="24" fill="#f8fafc" stroke="{INK}" stroke-width="5"/>')
+                parts.append(f'<rect x="{bx + 130}" y="{by + 55}" width="60" height="60" fill="#dc2626"/>')
+                parts.append(f'<rect x="{bx + 145}" y="{by + 40}" width="30" height="90" fill="#dc2626"/>')
+        elif theme == "school_classroom":
+            for row in range(3):
+                for col in range(3):
+                    dx, dy = 120 + col * 300, 300 + row * 420
+                    parts.append(f'<rect x="{dx}" y="{dy}" width="200" height="140" rx="16" fill="#92400e" stroke="{INK}" stroke-width="5"/>')
+                    parts.append(f'<circle cx="{dx + 100}" cy="{dy + 200}" r="42" fill="#475569" stroke="{INK}" stroke-width="4"/>')
+        else:
+            parts.append(f'<rect x="140" y="300" width="360" height="220" rx="20" fill="#92400e" stroke="{INK}" stroke-width="5"/>')
+            parts.append(f'<rect x="580" y="300" width="360" height="220" rx="20" fill="#57534e" stroke="{INK}" stroke-width="5"/>')
+            parts.append(f'<rect x="140" y="1400" width="800" height="220" rx="20" fill="#1e293b" stroke="{INK}" stroke-width="5"/>')
+            for (cx2, cy2) in ((240, 700), (840, 700), (240, 1220), (840, 1220)):
+                parts.append(f'<circle cx="{cx2}" cy="{cy2}" r="46" fill="#475569" stroke="{INK}" stroke-width="4"/>')
+        parts.append('<rect x="480" y="1880" width="120" height="40" fill="#fef3c7" stroke="#141724" stroke-width="4"/>')
+    else:  # generic: any unmapped theme still reads from above.
+        base = "#334155" if is_dark else "#64748b"
+        parts.append(f'<rect x="0" y="0" width="1080" height="1920" fill="{base}"/>')
+        parts.append('<path d="M-40,300 Q360,700 240,1100 T520,1920" fill="none" stroke="#38bdf8" stroke-width="46" stroke-linecap="round"/>')
+        parts.append('<path d="M1120,500 Q700,900 820,1300 T480,1920" fill="none" stroke="#1e293b" stroke-width="56" stroke-linecap="round"/>')
+        parts.append('<path d="M1120,500 Q700,900 820,1300 T480,1920" fill="none" stroke="#facc15" stroke-width="6" stroke-dasharray="46 34"/>')
+        for _ in range(14):
+            parts.append(f'<ellipse cx="{rng.randint(-40, 1120)}" cy="{rng.randint(-40, 1960)}" rx="{rng.randint(50, 130)}" ry="{rng.randint(36, 90)}" fill="{rng.choice(("#4ade80", "#e7c27a", "#94a3b8"))}" fill-opacity="0.6"/>')
+    return parts
+
+
+def _build_plan_view_svg(scene: dict, theme: str, mood: str, rng: random.Random) -> str:
+    """Compile a top-down plan-view backdrop: flat ground + flat hero.
+
+    No sky, no horizon, no sun/moon discs, no side-view fx fragments —
+    every element lies flat on the ground plane. Deterministic: ``rng``
+    is seeded from the scene, like every other backdrop branch.
+    """
+    _top_s, _mid_s, bot_s, is_dark = _sky_palette(mood)
+    parts = _plan_ground(_plan_view_family(theme), theme, is_dark, bot_s, rng)
+    # Concentric plan rings: the signature "seen from above" cue, shared
+    # by every family (space already has its station ring; the extra
+    # faint rings still read as map markings, not sky).
+    for rr, op in ((430, 0.26), (300, 0.32), (175, 0.38)):
+        parts.append(f'<ellipse cx="540" cy="960" rx="{rr}" ry="{int(rr * 0.78)}" fill="none" stroke="#ffffff" stroke-width="6" stroke-opacity="{op}"/>')
+    intent = scene.get("shot_intent") if isinstance(scene.get("shot_intent"), dict) else {}
+    hero_prop = str(intent.get("hero_prop") or "")
+    if hero_prop:
+        from modules.vector_assets import plan_view_fragment
+        frag, _hero_w = plan_view_fragment(hero_prop, 540.0, 740.0, 1.0, rng)
+        if frag:
+            parts.append(frag)
+    fx = intent.get("fx") or []
+    if "fog" in fx or str(intent.get("mood") or "") == "fog":
+        for (mx, my, mrx) in ((240, 420, 300), (820, 700, 340), (300, 1500, 320), (760, 1620, 300)):
+            parts.append(f'<ellipse cx="{mx}" cy="{my}" rx="{mrx}" ry="90" fill="#e2e8f0" fill-opacity="0.14"/>')
+    # Flat fx: overlay tokens are shot content (a collapsing cave, smoke,
+    # ash, green light) and must not vanish just because the camera is
+    # above. Each is redrawn LYING FLAT on the ground plane, with the
+    # same data-fx marker the side-view builders emit. The collapse
+    # closing ring reuses the Round 3 theme-family strip table.
+    for tok in _resolve_overlay_fx(scene, intent):
+        if tok == "collapse":
+            strip = {"water": "#0369a1", "lava": "#7c2d12", "sky": "#94a3b8",
+                     "desert": "#a16207", "ruins": "#a16207"}.get(
+                         _plan_view_family(theme), "#57534e")
+            cracks = ""
+            for k in range(7):
+                ang = math.radians(k * 51 + rng.randint(-10, 10))
+                x1, y1 = 540 + 120 * math.cos(ang), 960 + 95 * math.sin(ang)
+                x2, y2 = 540 + 480 * math.cos(ang + 0.15), 960 + 380 * math.sin(ang + 0.15)
+                cracks += (f'<polyline points="{x1:.0f},{y1:.0f} {x2:.0f},{y2:.0f}" '
+                           f'fill="none" stroke="#1e293b" stroke-width="16" stroke-linecap="round"/>')
+            rocks = ""
+            for _ in range(8):
+                rkx, rky = rng.randint(80, 1000), rng.randint(80, 1840)
+                rocks += (f'<polygon points="{rkx},{rky} {rkx + 70},{rky + 30} {rkx + 30},{rky + 70}" '
+                          f'fill="#57534e" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>')
+            parts.append(
+                f'<g data-fx="collapse">'
+                f'<ellipse cx="540" cy="960" rx="500" ry="390" fill="none" stroke="{strip}" stroke-width="34" stroke-opacity="0.85"/>'
+                + cracks + rocks +
+                f'<ellipse cx="300" cy="500" rx="200" ry="110" fill="#d6d3d1" fill-opacity="0.35"/>'
+                f'<ellipse cx="780" cy="1440" rx="220" ry="120" fill="#d6d3d1" fill-opacity="0.35"/>'
+                f'</g>')
+        elif tok == "black_smoke":
+            parts.append(
+                '<g data-fx="black_smoke">'
+                '<ellipse cx="340" cy="560" rx="260" ry="150" fill="#1e293b" fill-opacity="0.45"/>'
+                '<ellipse cx="720" cy="1320" rx="300" ry="170" fill="#0f172a" fill-opacity="0.45"/>'
+                '<ellipse cx="540" cy="960" rx="180" ry="110" fill="#334155" fill-opacity="0.4"/>'
+                '</g>')
+        elif tok == "burn_ash":
+            ash = ""
+            for _ in range(24):
+                ash += (f'<circle cx="{rng.randint(0, 1080)}" cy="{rng.randint(0, 1920)}" '
+                        f'r="{rng.randint(4, 10)}" fill="#d6d3d1" fill-opacity="0.6"/>')
+            parts.append(f'<g data-fx="burn_ash">{ash}</g>')
+        elif tok == "green_glow":
+            parts.append(
+                '<g data-fx="green_glow">'
+                '<ellipse cx="540" cy="960" rx="330" ry="260" fill="#22c55e" fill-opacity="0.25"/>'
+                '<ellipse cx="540" cy="960" rx="190" ry="150" fill="#4ade80" fill-opacity="0.3"/>'
+                '</g>')
+    return _svg_wrap("", "\n".join(parts))
 
 
 def _build_recipe_hero_overlay(scene: dict, base_svg: str, mood: str, rng: random.Random) -> str:
@@ -2024,6 +2674,11 @@ def _build_recipe_hero_overlay(scene: dict, base_svg: str, mood: str, rng: rando
     (0.72); golden/epic shots and the neutral-mood eyes silhouette keep
     the old 0.42 so their framing is not crushed. Deterministic: ``rng``
     is seeded from the scene.
+
+    Architecture (Stream B): every pre-hero atmosphere fragment on this
+    path — flash bolt + halo, closeup dim, veil + rim, green glow —
+    comes from the single :func:`_atmosphere_layer` pass below. Fog is
+    left to the recipe, as before.
     """
     intent = scene.get("shot_intent") if isinstance(scene.get("shot_intent"), dict) else {}
     hero_prop = str(intent.get("hero_prop") or "")
@@ -2042,53 +2697,31 @@ def _build_recipe_hero_overlay(scene: dict, base_svg: str, mood: str, rng: rando
     fx = intent.get("fx") or []
     shot_type = str(scene.get("shot_type") or "medium").lower()
 
-    hero_cx = 810.0 if shot_type == "rule_thirds_right" else (270.0 if shot_type == "rule_thirds_left" else 540.0)
-    if framing == "closeup":
-        hero_cx, hero_cy, hero_s = 540.0, 880.0, 1.0
-    elif framing == "macro":
-        hero_cx, hero_cy, hero_s = hero_cx, 960.0, 1.0
-    elif framing == "top_down":
-        hero_cx, hero_cy, hero_s = 540.0, 960.0, 1.0
-    elif framing == "low_angle":
-        hero_cx, hero_cy, hero_s = 540.0, 1080.0, 1.05
-    else:
-        hero_cx, hero_cy, hero_s = hero_cx, 1125.0, 1.0
+    # Stream C: single placement rule (initial position + bbox solver).
+    hero_cx, hero_cy, hero_s = _hero_placement(scene, framing, shot_type, hero_prop)
 
     anchor: Optional[tuple[float, float]] = None
     try:
         anchor = (float(scene.get("stickman_x", 0.5)) * 1080.0, float(scene.get("stickman_y", 0.67)) * 1920.0)
     except (TypeError, ValueError):
         anchor = None
-    # Fidelity Round 3: ground-prop heroes (nest/egg) must not sit under
-    # the actor — separate them before the hero fragment is built.
-    # Fidelity Round 4: placement is clamped to the camera crop window
-    # (and the hero shrunk if wider than the window) — see
-    # _separate_ground_hero.
-    hero_cx, _hero_scale = _separate_ground_hero(
-        hero_prop, hero_cx, hero_s, framing, shot_type, anchor, scene)
-    hero_s = hero_s * _hero_scale
 
     parts: list[str] = []
-    if "flash" in fx:
-        # Fidelity Round 5: flash bolt clear of the actor's head (anchor
-        # x is the design head x in stage coordinates).
-        lx = _bolt_x(rng, anchor[0] if anchor else _head_x_from_scene(scene))
-        parts.append(_thick_lightning_bolt(lx, 120))
-        parts.append(f'<circle cx="{lx}" cy="200" r="150" fill="#fef9c3" fill-opacity="0.18"/>')
-    if framing in ("closeup", "macro"):
-        parts.append('<rect x="0" y="0" width="1080" height="1920" fill="#05070e" fill-opacity="0.34"/>')
-    if framing == "silhouette":
-        # 0.42 was too weak for monsters on a bright recipe backdrop.
-        # Strong veil only when the intent is actually dark or the hero
-        # is a monster/entity; the neutral eyes silhouette keeps 0.42.
-        strong_veil = intent_mood in ("dark", "backlit") or hero_prop == "monster_silhouettes" or subject in ("monsters", "entity")
-        veil_op = "0.72" if strong_veil else "0.42"
-        parts.append(f'<rect x="0" y="0" width="1080" height="1920" fill="#03040a" fill-opacity="{veil_op}"/>')
-        parts.append(f'<circle cx="{hero_cx}" cy="{hero_cy}" r="430" fill="#e2e8f0" fill-opacity="0.16"/>')
-    elif intent_mood in ("dark", "backlit"):
-        parts.append('<rect x="0" y="0" width="1080" height="1920" fill="#03040a" fill-opacity="0.55"/>')
-    if "green_glow" in overlay_fx:
-        parts.append(_fx_fragment("green_glow", rng))
+    # Single atmosphere pass (Stream B): flash bolt + halo, closeup dim,
+    # veil + rim circle, dark veil, pre-hero green glow — in the fixed
+    # order of _atmosphere_layer. Fog stays with the recipe (no fog flag).
+    # Fidelity Round 5: flash bolt clear of the actor's head (anchor x
+    # is the design head x in stage coordinates).
+    _atm = _atmosphere_layer(
+        framing=framing, intent_mood=intent_mood, subject=subject,
+        hero_prop=hero_prop, hero_cx=hero_cx, hero_cy=hero_cy,
+        flash="flash" in fx,
+        head_x=anchor[0] if anchor else _head_x_from_scene(scene),
+        strong_veil=_is_strong_veil(intent_mood, hero_prop, subject),
+        dark_veil=(framing != "silhouette" and intent_mood in ("dark", "backlit")),
+        green_glow="green_glow" in overlay_fx, rng=rng)
+    if _atm:
+        parts.append(_atm)
     if hero_prop:
         frag, _hero_w = _hero_fragment(hero_prop, hero_cx, hero_cy, hero_s, rng, anchor=anchor)
         parts.append(frag)
@@ -2141,12 +2774,10 @@ def _build_shot_intent_svg(scene: dict, theme: str, mood: str, rng: random.Rando
     _head_x = _head_x_from_scene(scene)
     parts: list[str] = []
     if framing == "top_down":
-        parts.append('<rect x="0" y="0" width="1080" height="1920" fill="#0e7490"/>')
-        for rr, op in ((560, 0.35), (430, 0.45), (300, 0.55)):
-            parts.append(f'<ellipse cx="540" cy="960" rx="{rr}" ry="{int(rr * 0.72)}" fill="none" stroke="#e0f2fe" stroke-width="7" stroke-opacity="{op}"/>')
-        for wx in (120, 360, 720, 960):
-            parts.append(f'<path d="M{wx},420 q60,-34 120,0 t120,0" fill="none" stroke="#e0f2fe" stroke-width="6" stroke-opacity="0.6"/>')
-            parts.append(f'<path d="M{wx},1520 q60,-34 120,0 t120,0" fill="none" stroke="#e0f2fe" stroke-width="6" stroke-opacity="0.6"/>')
+        # Stream A: direct callers get the same plan-view compiler as
+        # _build_scene_svg_core (which intercepts top-down first, so
+        # this branch is normally unreachable through the core).
+        return _build_plan_view_svg(scene, theme, mood, rng)
     else:
         parts.append(_svg_sky_v2(sky_mood, rng, floor_y, theme=theme, head_x=_head_x))
         # Midground horizon: sea band + distant silhouette for sea subjects.
@@ -2160,28 +2791,14 @@ def _build_shot_intent_svg(scene: dict, theme: str, mood: str, rng: random.Rando
         parts.append(f'<rect x="0" y="{floor_y}" width="1080" height="{1920 - floor_y}" fill="{ground_col}" stroke="{INK}" stroke-width="6"/>')
         parts.append(f'<line x1="0" y1="{floor_y}" x2="1080" y2="{floor_y}" stroke="{INK}" stroke-width="6"/>')
 
-    if "fog" in fx or intent_mood in ("fog", "storm"):
-        for fy in (620, 920, 1240):
-            parts.append(f'<rect x="0" y="{fy}" width="1080" height="110" fill="#e2e8f0" fill-opacity="0.14"/>')
-    if "flash" in fx:
-        lx = _bolt_x(rng, _head_x)
-        parts.append(_thick_lightning_bolt(lx, 120))
-        parts.append(f'<circle cx="{lx}" cy="200" r="150" fill="#fef9c3" fill-opacity="0.18"/>')
-    if framing in ("closeup", "macro"):
-        parts.append('<rect x="0" y="0" width="1080" height="1920" fill="#05070e" fill-opacity="0.34"/>')
+    # Architecture (Stream B): fog, flash, closeup dim, veil + rim and
+    # pre-hero green glow are emitted by the single _atmosphere_layer
+    # pass below, after hero placement is known (the veil + rim circle
+    # are centred on the hero). Nothing is drawn here.
 
-    # Hero placement: thirds offset, OTS shoulder foreground, silhouette rim.
-    hero_cx = 810.0 if shot_type == "rule_thirds_right" else (270.0 if shot_type == "rule_thirds_left" else 540.0)
-    if framing == "closeup":
-        hero_cx, hero_cy, hero_s = 540.0, 880.0, 1.0
-    elif framing == "macro":
-        hero_cx, hero_cy, hero_s = hero_cx, 960.0, 1.0
-    elif framing == "top_down":
-        hero_cx, hero_cy, hero_s = 540.0, 960.0, 1.0
-    elif framing == "low_angle":
-        hero_cx, hero_cy, hero_s = 540.0, 1080.0, 1.05
-    else:
-        hero_cx, hero_cy, hero_s = hero_cx, floor_y - 300.0, 1.0
+    # Hero placement: single rule shared with the recipe overlay
+    # (Stream C _hero_placement: thirds offsets + bbox solver).
+    hero_cx, hero_cy, hero_s = _hero_placement(scene, framing, shot_type, hero_prop)
     # Phase 8 fx overlays (same tokens/order as the recipe overlay).
     overlay_fx = _resolve_overlay_fx(scene, intent)
     anchor: Optional[tuple[float, float]] = None
@@ -2189,20 +2806,19 @@ def _build_shot_intent_svg(scene: dict, theme: str, mood: str, rng: random.Rando
         anchor = (float(scene.get("stickman_x", 0.5)) * 1080.0, float(scene.get("stickman_y", 0.67)) * 1920.0)
     except (TypeError, ValueError):
         anchor = None
-    # Fidelity Round 3: same ground-prop separation as the recipe overlay.
-    # Fidelity Round 4: crop-window clamp + shrink, as above.
-    hero_cx, _hero_scale = _separate_ground_hero(
-        hero_prop, hero_cx, hero_s, framing, shot_type, anchor, scene)
-    hero_s = hero_s * _hero_scale
-    if framing == "silhouette":
-        # Fidelity Round 2: the silhouette veil + rim halo are a
-        # BACKDROP for the hero, not a wash over it. Drawing them
-        # after the hero (the old order) faded the eyes/mass pale
-        # grey-pink. Same ordering as _build_recipe_hero_overlay.
-        parts.append('<rect x="0" y="0" width="1080" height="1920" fill="#03040a" fill-opacity="0.42"/>')
-        parts.append(f'<circle cx="{hero_cx}" cy="{hero_cy}" r="430" fill="#e2e8f0" fill-opacity="0.16"/>')
-    if "green_glow" in overlay_fx:
-        parts.append(_fx_fragment("green_glow", rng))
+    # Single atmosphere pass (Stream B): fog, flash bolt + halo,
+    # closeup dim, veil + rim, green glow — fixed order, 0.42 veil
+    # kept (strong-veil rule is recipe-path only, see
+    # _is_strong_veil). No dark veil on this path, as before.
+    _atm = _atmosphere_layer(
+        framing=framing, intent_mood=intent_mood,
+        subject=str(intent.get("subject") or ""), hero_prop=hero_prop,
+        hero_cx=hero_cx, hero_cy=hero_cy,
+        fog=("fog" in fx or intent_mood in ("fog", "storm")),
+        flash="flash" in fx, head_x=_head_x,
+        green_glow="green_glow" in overlay_fx, rng=rng)
+    if _atm:
+        parts.append(_atm)
     frag, _hero_w = _hero_fragment(hero_prop, hero_cx, hero_cy, hero_s, rng, anchor=anchor)
     parts.append(frag)
 
@@ -2253,7 +2869,9 @@ def build_scene_svg(scene: Optional[dict], theme: str) -> str:
         _has_recipe = isinstance(_recipe, dict) and bool(_recipe.get("shell") or _recipe.get("arch_modules"))
         _graph = scene.get("scene_graph")
         _has_graph = isinstance(_graph, dict) and _graph.get("mode") == "custom_scene_graph"
-        if not _has_recipe and not _has_graph and not _intent.get("hero_prop"):
+        if not _has_recipe and not _has_graph and not _intent.get("hero_prop") and not _is_top_down_scene(scene):
+            # Stream A guard: a plan-view backdrop must not gain a
+            # side-view hero/fx overlay from this fallback path.
             from modules.world_composer import infer_offline_world_recipe
             if not infer_offline_world_recipe(scene, str(scene.get("_topic") or "")):
                 svg_text = _build_recipe_hero_overlay(
@@ -2267,6 +2885,20 @@ def _build_scene_svg_core(scene: Optional[dict], theme: str) -> str:
     # Phase 8: render-time dedup by subject (copy only; the caller's scene
     # is never mutated, and no-intent scenes come back identical).
     scene = render_time_deduped_scene(scene)
+    # Stream A: a top-down framing is a plan view, not a side view. The
+    # plan compiler replaces EVERY side-view backdrop path below
+    # (explicit recipe, auto-recipe, preset painter) — a recipe's sky /
+    # horizon geometry cannot be re-projected from above. It must sit
+    # BEFORE both compile_world_recipe_to_svg call sites. A custom
+    # scene_graph keeps precedence (it may itself be a plan), so the
+    # graph branch below still runs first for graph scenes.
+    _has_custom_graph = bool(
+        scene and isinstance(scene.get("scene_graph"), dict)
+        and scene["scene_graph"].get("mode") == "custom_scene_graph")
+    if (_is_top_down_scene(scene) and not _has_custom_graph
+            and str(theme or "").lower() not in _NO_PLAN_VIEW_THEMES):
+        _, seed = _resolve_layout_and_seed(scene)
+        return _build_plan_view_svg(scene, theme, mood, random.Random(seed))
     if scene and isinstance(scene.get("world_recipe"), dict) and (scene["world_recipe"].get("shell") or scene["world_recipe"].get("arch_modules")):
         from modules.world_composer import compile_world_recipe_to_svg
         base_svg = compile_world_recipe_to_svg(scene["world_recipe"], scene=scene, mood=mood)

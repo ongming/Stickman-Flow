@@ -1405,6 +1405,47 @@ def draw_stickman_on_image(
     overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(overlay)
 
+    # Stream A: top-down plan view. From directly above only the top of
+    # the head, the shoulders/back and the arms read — no face, no legs,
+    # no standing pose. Gated by character["top_down_view"], set by
+    # render_unified_2d_frame from the shot intent framing (the rig
+    # receives no scene dict). The near-circular figure also survives
+    # the camera's -4.5 deg bird-eye tilt unchanged. A gentle bob keeps
+    # consecutive frames continuous instead of frozen.
+    if char.get("top_down_view"):
+        # Miniature scale: a top-down shot is a map seen from above, so
+        # the figure must read small against the ground (0.62x) instead
+        # of filling the crop like a closeup. The centre stays on the
+        # camera's face anchor; only the drawn size shrinks.
+        ts = 0.62 * s
+        bob = math.sin(float(t) * 2.0) * 3.0 * ts
+        fcx = base_x
+        fcy = base_y - 70.0 * s + bob
+        d.ellipse([fcx - 122 * ts, fcy + 6 * ts, fcx + 122 * ts, fcy + 178 * ts],
+                  fill=(10, 12, 22, 90))
+        # Arms: short capsules angled out from the shoulders.
+        for _side in (-1, 1):
+            ax0, ay0 = fcx + _side * 92 * ts, fcy + 8 * ts
+            ax1, ay1 = fcx + _side * 128 * ts, fcy + 82 * ts
+            d.line([(ax0, ay0), (ax1, ay1)], fill=hoodie_dark, width=max(8, int(26 * ts)))
+            d.ellipse([ax1 - 17 * ts, ay1 - 17 * ts, ax1 + 17 * ts, ay1 + 17 * ts],
+                      fill=(232, 196, 160, 255), outline=(10, 12, 22, 255),
+                      width=max(2, int(3 * ts)))
+        # Shoulders / back in the hoodie colour.
+        d.ellipse([fcx - 108 * ts, fcy - 52 * ts, fcx + 108 * ts, fcy + 96 * ts],
+                  fill=hoodie_main, outline=(10, 12, 22, 255), width=max(3, int(5 * ts)))
+        d.ellipse([fcx - 68 * ts, fcy - 40 * ts, fcx + 68 * ts, fcy + 34 * ts],
+                  fill=hoodie_hi)
+        # Head: hair disc seen from above + crown swirl, no face.
+        d.ellipse([fcx - 54 * ts, fcy - 62 * ts, fcx + 54 * ts, fcy + 46 * ts],
+                  fill=(18, 18, 26, 255), outline=(10, 12, 22, 255),
+                  width=max(3, int(5 * ts)))
+        d.ellipse([fcx - 26 * ts, fcy - 38 * ts, fcx + 26 * ts, fcy + 14 * ts],
+                  fill=(58, 58, 76, 255))
+        d.ellipse([fcx - 8 * ts, fcy - 20 * ts, fcx + 8 * ts, fcy - 4 * ts],
+                  fill=(96, 96, 120, 255))
+        return Image.alpha_composite(bg_rgba, overlay)
+
     # 1. Soft Dual-Ring Ground Shadow + Backlit Elongated Shadow (skip when mid-air)
     lighting_mood = str(char.get("lighting_mood") or "auto").lower()
     if anim not in ("freefall", "fall_tumble", "fly_sky", "float_panic"):
