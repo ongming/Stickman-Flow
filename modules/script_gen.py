@@ -1611,7 +1611,7 @@ def _infer_best_theme(raw_theme: str, bg_desc: str, narration: str, title: str =
         # is not a medieval castle. The airship-only phrase
         # "khinh khí cầu hơi nước" is deliberately NOT here, so
         # F3 S04 (airship over sky islands) stays sky_clouds.
-        ("steampunk_city", ("steampunk", "steam london", "london", "steam clock tower", "tháp đồng hồ hơi nước", "tháp đồng hồ", "phố đá cuội", "cobblestone street", "cobblestone", "người máy đồng hồ", "cỗ xe hơi nước", "ống khói hơi nước", "steam pipes", "đường ống hơi nước", "thành phố hơi nước", "steam city", "clockwork city")),
+        ("steampunk_city", ("steampunk", "steam london", "london", "steam clock tower", "clock tower", "tháp đồng hồ hơi nước", "tháp đồng hồ", "phố đá cuội", "cobblestone street", "cobblestone", "người máy đồng hồ", "cỗ xe hơi nước", "ống khói hơi nước", "steam pipes", "đường ống hơi nước", "thành phố hơi nước", "steam city", "clockwork city")),
         # (Cloud-castle handling lives in the pre-rule above, with a
         # medieval-context exception the flat list cannot express.)
         # Phase 6 narrow sea rules, BEFORE haunted_mansion: "ghost" alone
@@ -1650,7 +1650,7 @@ def _infer_best_theme(raw_theme: str, bg_desc: str, narration: str, title: str =
         # over a cyberpunk city, a castle, a glacier) became a sky preset.
         # The generic sky_clouds / city_street rules now live at the end
         # of this list (specific themes win).
-        ("science_lab", ("laboratory", "microscope", "beaker", "test tube", "scientist", "phòng thí nghiệm")),
+        ("science_lab", ("laboratory", "science lab", "microscope", "beaker", "test tube", "scientist", "phòng thí nghiệm")),
         ("work_office", ("office", "laptop", "computer desk", "workplace", "boardroom", "văn phòng", "bàn làm việc")),
         ("underground_bunker", ("bunker", "bomb shelter", "vault", "underground tunnel", "hầm trú ẩn", "dưới lòng đất")),
         ("cyberpunk_alley", ("cyberpunk", "neon alley", "hologram", "futuristic city", "hẻm neon")),

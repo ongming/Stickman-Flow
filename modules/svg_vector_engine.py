@@ -30,6 +30,26 @@ _MAX_CACHE_ITEMS = 72
 
 INK = "#141724"
 
+# Fidelity Round 4: themes with no open sky — the sky painter must not
+# draw a sun disc or a moon in them (a crescent moon hanging over an
+# underwater scene, or a sun inside a sealed room, reads as wrong).
+# Mirrors cartoon_engine.INDOOR_THEMES plus the submerged / stage
+# themes, which have no sky at all. Open-air themes (including
+# outer_space, volcano_lava, swimming_pool) are NOT listed: night sky
+# there legitimately shows a moon. Windows draw their own small moon
+# via _svg_window and are unaffected by this gate.
+_NO_OPEN_SKY_THEMES = frozenset({
+    "bedroom_night", "living_room", "kitchen_fridge", "dining_room",
+    "work_office", "science_lab", "hospital_room", "school_classroom",
+    "bathroom_mirror", "bathroom_bathtub", "flooded_room",
+    "elevator_cabin", "underground_bunker", "supermarket_pizza",
+    "gym_fitness", "subway_train", "human_body_inside", "inside_brain",
+    "bloodstream", "stomach_interior", "lungs_airway", "cellular_micro",
+    "bank_vault", "courtroom_trial", "airplane_cabin",
+    "server_datacenter", "haunted_mansion", "pitch_black_void",
+    "underwater_ocean", "dramatic_void",
+})
+
 LIGHTING_MOODS = {
     "auto": "Tự động theo kịch bản",
     "day_sunny": "Ban ngày nắng đẹp",
@@ -199,26 +219,66 @@ def _svg_cloud(cx: int, cy: int, scale: float, color: str, opacity: float) -> st
     )
 
 
-def _svg_sky_v2(mood: str, rng: random.Random, floor_y: int = 1450) -> str:
+def _thick_lightning_bolt(lx: float, y_top: float, height: float = 640.0) -> str:
+    """A thick, filled lightning bolt with glow + branches.
+
+    Fidelity Round 4: the old storm/flash bolts were single polylines
+    (stroke-width 4–6 in a 1080px-wide stage) that rendered as a
+    hair-thin coloured thread, split into RGB fringes by the lens fx.
+    This reuses the filled ``lightning_bolt`` asset polygon (the thick
+    bolt that already reads clearly in storm frames), stretched to the
+    requested height, wrapped in a soft glow and given two side
+    branches. The bolt body is ~110px wide — an order of magnitude
+    thicker than the old thread.
+    """
+    # Asset polygon in its 160x300 viewBox, centred on lx.
+    _pts = [(94, 10), (38, 146), (78, 146), (46, 290), (132, 124), (88, 124)]
+    _sc = height / 280.0
+
+    def _poly(x_factor: float, y_pad: float) -> str:
+        return " ".join(
+            f"{lx + (px - 85.0) * _sc * x_factor:.0f},{y_top - y_pad + (py - 10.0) * _sc + y_pad:.0f}"
+            for px, py in _pts
+        )
+
+    _mid_y = y_top + height * 0.45
+    _br_y = y_top + height * 0.62
+    return (
+        f'<g data-bolt="thick">'
+        f'<polygon points="{_poly(1.15, 26.0)}" fill="#fde047" fill-opacity="0.22"/>'
+        f'<polyline points="{lx - 8:.0f},{_mid_y:.0f} {lx - 64:.0f},{_br_y:.0f} {lx - 96:.0f},{_br_y + 60:.0f}" fill="none" stroke="#fde047" stroke-width="13" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.9"/>'
+        f'<polyline points="{lx + 6:.0f},{y_top + height * 0.58:.0f} {lx + 58:.0f},{y_top + height * 0.72:.0f}" fill="none" stroke="#fde047" stroke-width="11" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.9"/>'
+        f'<polygon points="{_poly(0.55, 0.0)}" fill="#fde047" stroke="{INK}" stroke-width="5.5" stroke-linejoin="round"/>'
+        f'</g>'
+    )
+
+
+def _svg_sky_v2(mood: str, rng: random.Random, floor_y: int = 1450, theme: Optional[str] = None) -> str:
+    # Fidelity Round 4: sun/moon discs only under an open sky. With
+    # theme=None (bare calls / legacy callers) the discs are kept, so
+    # existing pins are unchanged.
+    _celestial = str(theme or "").strip().lower() not in _NO_OPEN_SKY_THEMES
     top, mid, bot, is_dark = _sky_palette(mood)
     out = [
         f'<rect x="0" y="0" width="1080" height="{floor_y}" fill="url(#skyG)"/>',
     ]
     if mood == "day_sunny":
         sx = rng.randint(180, 900)
-        out.append(f'<circle cx="{sx}" cy="220" r="130" fill="#fde047" fill-opacity="0.18"/>')
-        out.append(f'<circle cx="{sx}" cy="220" r="88" fill="#fde047" fill-opacity="0.95" stroke="{INK}" stroke-width="4"/>')
-        # Diagonal volumetric god rays
-        out.append(f'<polygon points="{sx - 40},220 {sx + 40},220 {sx + 260},{floor_y} {sx - 180},{floor_y}" fill="#fef08a" fill-opacity="0.06"/>')
-        out.append(f'<polygon points="{sx - 15},220 {sx + 75},220 {sx + 480},{floor_y} {sx + 120},{floor_y}" fill="#fef08a" fill-opacity="0.04"/>')
+        if _celestial:
+            out.append(f'<circle cx="{sx}" cy="220" r="130" fill="#fde047" fill-opacity="0.18"/>')
+            out.append(f'<circle cx="{sx}" cy="220" r="88" fill="#fde047" fill-opacity="0.95" stroke="{INK}" stroke-width="4"/>')
+            # Diagonal volumetric god rays
+            out.append(f'<polygon points="{sx - 40},220 {sx + 40},220 {sx + 260},{floor_y} {sx - 180},{floor_y}" fill="#fef08a" fill-opacity="0.06"/>')
+            out.append(f'<polygon points="{sx - 15},220 {sx + 75},220 {sx + 480},{floor_y} {sx + 120},{floor_y}" fill="#fef08a" fill-opacity="0.04"/>')
         for cx, cy, scale in [(200, 320, 1.0), (540, 180, 1.3), (820, 400, 0.8)]:
             out.append(_svg_cloud(cx, cy, scale, "#ffffff", 0.88))
     elif mood == "golden_sunset":
         sx = rng.randint(280, 780)
         sun_y = min(1380, floor_y - 70)
-        out.append(f'<ellipse cx="{sx}" cy="{sun_y}" rx="220" ry="90" fill="#fb923c" fill-opacity="0.30"/>')
-        out.append(f'<ellipse cx="{sx}" cy="{sun_y}" rx="140" ry="60" fill="#f97316" fill-opacity="0.90"/>')
-        out.append(f'<polygon points="{sx - 90},{sun_y} {sx + 90},{sun_y} {sx + 380},0 {sx - 380},0" fill="#fdba74" fill-opacity="0.07"/>')
+        if _celestial:
+            out.append(f'<ellipse cx="{sx}" cy="{sun_y}" rx="220" ry="90" fill="#fb923c" fill-opacity="0.30"/>')
+            out.append(f'<ellipse cx="{sx}" cy="{sun_y}" rx="140" ry="60" fill="#f97316" fill-opacity="0.90"/>')
+            out.append(f'<polygon points="{sx - 90},{sun_y} {sx + 90},{sun_y} {sx + 380},0 {sx - 380},0" fill="#fdba74" fill-opacity="0.07"/>')
         for cx, cy in [(180, 900), (680, 780), (900, 1050)]:
             out.append(f'<ellipse cx="{cx}" cy="{cy}" rx="180" ry="28" fill="#fdba74" fill-opacity="0.55"/>')
     elif mood in ("starry_night", "cyber_neon"):
@@ -230,7 +290,7 @@ def _svg_sky_v2(mood: str, rng: random.Random, floor_y: int = 1450) -> str:
             op = rng.uniform(0.45, 0.98)
             col = rng.choice(("#ffffff", "#fef9c3", "#bae6fd", "#e9d5ff"))
             out.append(f'<circle cx="{sx}" cy="{sy}" r="{sr:.1f}" fill="{col}" fill-opacity="{op:.2f}"/>')
-        if mood == "starry_night":
+        if mood == "starry_night" and _celestial:
             mx = rng.randint(180, 880)
             my = rng.randint(160, 290)
             out.append(f'<circle cx="{mx}" cy="{my}" r="82" fill="#93c5fd" fill-opacity="0.16"/>')
@@ -243,14 +303,14 @@ def _svg_sky_v2(mood: str, rng: random.Random, floor_y: int = 1450) -> str:
         for cx, cy, rx, ry in [(200, 180, 340, 110), (500, 120, 420, 130), (800, 200, 360, 100), (350, 300, 500, 120)]:
             out.append(f'<ellipse cx="{cx}" cy="{cy}" rx="{rx}" ry="{ry}" fill="#334155" fill-opacity="0.82"/>')
         lx = rng.randint(300, 780)
-        out.append(f'<polyline points="{lx},180 {lx - 28},480 {lx + 14},480 {lx - 18},820" fill="none" stroke="#fde047" stroke-width="4" stroke-opacity="0.75"/>')
+        out.append(_thick_lightning_bolt(lx, 180))
     elif mood == "red_emergency":
         out.append('<rect x="0" y="0" width="1080" height="1920" fill="#991b1b" fill-opacity="0.20"/>')
     return "\n".join(out)
 
 
-def _svg_sky_backdrop(mood: str, rng: random.Random, floor_y: int = 1450) -> str:
-    return _svg_sky_v2(mood, rng, floor_y)
+def _svg_sky_backdrop(mood: str, rng: random.Random, floor_y: int = 1450, theme: Optional[str] = None) -> str:
+    return _svg_sky_v2(mood, rng, floor_y, theme=theme)
 
 
 def _svg_perspective_room(
@@ -954,7 +1014,8 @@ def _resolve_overlay_fx(scene: dict, intent: dict) -> list[str]:
     return tokens
 
 
-def _fx_fragment(token: str, rng: random.Random, theme: Optional[str] = None) -> str:
+def _fx_fragment(token: str, rng: random.Random, theme: Optional[str] = None,
+                 framing: Optional[str] = None) -> str:
     """Return a full-frame (1080x1920) fx fragment with a data-fx marker.
 
     ``theme`` only affects the collapse strip: the bottom band is
@@ -997,8 +1058,28 @@ def _fx_fragment(token: str, rng: random.Random, theme: Optional[str] = None) ->
         )
         return f'<g data-fx="black_smoke">{inner}</g>'
     if token == "collapse":
+        # Fidelity Round 4: low_angle shots look UP at the breaking
+        # wall, so the same fragment reads faint there (cracks + rocks
+        # + dust all shrink against the zoomed actor). Boost only for
+        # low_angle: thicker cracks, larger rocks, denser dust. The
+        # bottom strip palette (Round 3) is untouched — only the
+        # break-up itself gets louder. Other framings keep the Round 2
+        # positions/sizes (only the small rocks gain a round linejoin).
+        _low = str(framing or "").lower() == "low_angle"
+        _cw = 1.6 if _low else 1.0
+        _rs = 1.35 if _low else 1.0
+        _ds = 1.45 if _low else 1.0
+        _dop1 = "0.62" if _low else "0.45"
+        _dop2 = "0.58" if _low else "0.4"
+
+        def _rock_poly(cx: int, cy: int, pts: tuple, fill: str, sw: int) -> str:
+            _p = " ".join(
+                f"{cx + int(dx * _rs)},{cy + int(dy * _rs)}" for dx, dy in pts)
+            return (f'<polygon points="{_p}" fill="{fill}" stroke="{INK}" '
+                    f'stroke-width="{sw}" stroke-linejoin="round"/>')
+
         rocks = "".join(
-            f'<polygon points="{cx},{cy} {cx + 52},{cy - 34} {cx + 96},{cy + 18} {cx + 40},{cy + 62}" fill="#475569" stroke="{INK}" stroke-width="5"/>'
+            _rock_poly(cx, cy, ((0, 0), (52, -34), (96, 18), (40, 62)), "#475569", 5)
             for cx, cy in ((180, 620), (760, 480), (480, 820), (880, 900), (300, 1080), (640, 1180))
         )
         # Fidelity Round 2: the old fragment read as a thin zigzag +
@@ -1006,19 +1087,44 @@ def _fx_fragment(token: str, rng: random.Random, theme: Optional[str] = None) ->
         # the break-up is unmistakable. Round 3: the bottom strip colour
         # is theme-family ground (water blue only for water/coastal
         # themes) — see the palette at the top of this branch.
+        _big_at = [(120, 380), (700, 240), (380, 980)]
+        if _low:
+            _big_at.append((860, 640))
         big_rocks = "".join(
-            f'<polygon points="{cx},{cy} {cx + 110},{cy - 70} {cx + 200},{cy + 40} {cx + 80},{cy + 130}" fill="#334155" stroke="{INK}" stroke-width="7" stroke-linejoin="round"/>'
-            f'<polygon points="{cx + 30},{cy + 20} {cx + 90},{cy - 10} {cx + 130},{cy + 40} {cx + 60},{cy + 80}" fill="#64748b" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
-            for cx, cy in ((120, 380), (700, 240), (380, 980))
+            _rock_poly(cx, cy, ((0, 0), (110, -70), (200, 40), (80, 130)), "#334155", 7)
+            + _rock_poly(cx, cy, ((30, 20), (90, -10), (130, 40), (60, 80)), "#64748b", 4)
+            for cx, cy in _big_at
         )
+        _cracks = "".join(
+            f'<polyline points="{pts}" fill="none" stroke="#0f172a" '
+            f'stroke-width="{int(w * _cw)}" stroke-opacity="{op}"/>'
+            for pts, w, op in (
+                ("60,80 300,520 240,900 520,1320 460,1700", 16, "0.9"),
+                ("1020,140 780,560 860,940 580,1340 640,1720", 12, "0.85"),
+                ("540,0 500,420 580,820 520,1240", 9, "0.75"),
+                ("200,240 420,700 360,1120 560,1500", 10, "0.8"),
+            )
+        )
+        if _low:
+            _cracks += (
+                '<polyline points="300,520 400,660 340,800 460,940" fill="none" stroke="#0f172a" stroke-width="14" stroke-opacity="0.85"/>'
+                '<polyline points="780,560 700,700 760,860" fill="none" stroke="#0f172a" stroke-width="13" stroke-opacity="0.85"/>'
+            )
+        _dust = "".join(
+            f'<ellipse cx="{cx}" cy="{cy}" rx="{int(rx * _ds)}" ry="{int(ry * _ds)}" fill="#94a3b8" fill-opacity="{op}"/>'
+            for cx, cy, rx, ry, op in (
+                (300, 560, 120, 60, _dop1), (780, 520, 130, 62, _dop1),
+                (520, 1060, 150, 70, _dop2),
+            )
+        )
+        if _low:
+            _dust += (
+                f'<ellipse cx="440" cy="820" rx="{int(170 * _ds)}" ry="{int(80 * _ds)}" fill="#94a3b8" fill-opacity="0.6"/>'
+                f'<ellipse cx="660" cy="330" rx="{int(140 * _ds)}" ry="{int(66 * _ds)}" fill="#94a3b8" fill-opacity="0.6"/>'
+            )
         inner = (
-            '<polyline points="60,80 300,520 240,900 520,1320 460,1700" fill="none" stroke="#0f172a" stroke-width="16" stroke-opacity="0.9"/>'
-            '<polyline points="1020,140 780,560 860,940 580,1340 640,1720" fill="none" stroke="#0f172a" stroke-width="12" stroke-opacity="0.85"/>'
-            '<polyline points="540,0 500,420 580,820 520,1240" fill="none" stroke="#0f172a" stroke-width="9" stroke-opacity="0.75"/>'
-            '<polyline points="200,240 420,700 360,1120 560,1500" fill="none" stroke="#0f172a" stroke-width="10" stroke-opacity="0.8"/>'
-            '<ellipse cx="300" cy="560" rx="120" ry="60" fill="#94a3b8" fill-opacity="0.45"/>'
-            '<ellipse cx="780" cy="520" rx="130" ry="62" fill="#94a3b8" fill-opacity="0.45"/>'
-            '<ellipse cx="520" cy="1060" rx="150" ry="70" fill="#94a3b8" fill-opacity="0.4"/>'
+            _cracks
+            + _dust
             + big_rocks
             + rocks
             + '<rect x="0" y="1620" width="1080" height="300" fill="' + strip + '" fill-opacity="0.78"/>'
@@ -1080,30 +1186,134 @@ def _hero_group(name: str, width: int, inner: str) -> str:
 # the hero by design (the actor is hidden or shrunk there) and are
 # excluded. This is a composition rule over hero kind + framing + actor
 # anchor — never over a topic name.
-_GROUND_PROP_HEROES = frozenset({"dino_nest", "dino_egg"})
+#
+# Base widths at s=1.0, including rim/shadow extent (the value
+# _hero_fragment reports as data-hero-w is the nominal body width;
+# the nest's ground shadow reaches x±400, the egg's straw rim x±300,
+# so the fit computation uses these extents, not the nominal widths).
+_GROUND_PROP_HERO_BASE_W = {"dino_nest": 800.0, "dino_egg": 620.0}
+_GROUND_PROP_HEROES = frozenset(_GROUND_PROP_HERO_BASE_W)
+
+# Base zooms / focus rules mirrored from cartoon_engine._apply_shot_camera
+# (1080-wide stage coordinates). The camera crops a focus-centred window
+# of width 1080/zoom and resizes it to the frame, so a hero placed at a
+# fixed stage x can be cut by the crop even when it fits the full stage:
+# the Round 3 clamp [300, 780] assumed the whole stage was visible.
+_CAMERA_BASE_ZOOM = {
+    "extreme_closeup": 3.55, "closeup": 2.35, "wide": 1.00,
+    "over_the_shoulder": 1.10, "silhouette_backlit": 1.18,
+    "low_angle": 1.22, "worm_eye_up": 1.34, "high_angle": 1.08,
+    "bird_eye_down": 1.24, "rule_thirds_left": 1.24,
+    "rule_thirds_right": 1.24, "tracking": 1.24, "dutch_zoom": 1.44,
+}
+_CAMERA_DEFAULT_BASE_ZOOM = 1.18
+# Sustained motion peaks from _apply_shot_camera (motion_mult maxima).
+_CAMERA_MOTION_PEAK = {
+    "zoom_in": 1.28, "zoom_in_fast": 1.40, "zoom_out": 1.34,
+    "zoom_out_fast": 1.46, "zoom_pulse": 1.22, "shake": 1.24,
+    "pan_left": 1.12, "pan_right": 1.12, "handheld_cinematic": 1.20,
+    "face_snap_zoom": 1.70, "double_punch": 1.54, "freeze_punch": 1.52,
+}
+_CAMERA_SNAP_MOTIONS = frozenset({"face_snap_zoom", "double_punch", "freeze_punch"})
+# zoom_through transitions spike the zoom by up to 1.55x at the shot
+# edges. Dive/pull-out transitions spike far higher but dive INTO the
+# actor's body (the hero is not the subject of that beat), so they are
+# not part of the design zoom.
+_TRANSITION_ZOOM_SPIKE = 1.55
 
 
-def _separate_ground_hero(hero_prop: str, hero_cx: float, framing: str,
-                          anchor: Optional[tuple[float, float]]) -> float:
-    """Shift a ground-prop hero away from the actor so it stays readable.
+def _ground_hero_crop_window(framing: str, shot_type: str, anchor_x: float,
+                             scene: Optional[dict] = None,
+                             hero_cx: float = 540.0) -> tuple[float, float]:
+    """Stage-x interval visible at the framing's design zoom.
 
-    Thirds/medium/wide: push the hero 320px to the side opposite the
-    actor (the actor points across at it). OTS: the actor is a large
-    foreground mass on the left/centre of the crop, so the hero goes to
-    the open right side (x=720). Clamped to [300, 780] so the hero body
-    stays in frame.
+    Design zoom = base_zoom x motion peak x transition spike, capped at
+    the camera's max_zoom (1.95, 2.25 for snap motions) — the same cap
+    _apply_shot_camera applies. The window is focus-centred and clamped
+    to the stage, then narrowed by the head-safety clamp (nominal head
+    radius 150px at the actor's x, mirroring _clamp_head_axis), which
+    can shift the crop toward the actor and cut a hero on the far side.
+    All coordinates are 1080-wide stage coordinates.
+    """
+    _sc = scene or {}
+    _motion = str(_sc.get("camera_motion") or "zoom_in").lower()
+    _peak = _CAMERA_MOTION_PEAK.get(_motion, 1.0)
+    _spike = _TRANSITION_ZOOM_SPIKE if (
+        str(_sc.get("transition_in") or "") == "zoom_through"
+        or str(_sc.get("transition_out") or "") == "zoom_through") else 1.0
+    _cap = 2.25 if _motion in _CAMERA_SNAP_MOTIONS else 1.95
+    _st = str(shot_type or "").lower()
+    _fr = str(framing or "").lower()
+    if _st in ("rule_thirds_left", "rule_thirds_right") or _fr == "thirds":
+        _base = 1.24
+        _right_side = _st == "rule_thirds_right" or (
+            _st != "rule_thirds_left" and hero_cx >= 540.0)
+        _focus = max(238.0, anchor_x - 151.0) if _right_side else min(842.0, anchor_x + 151.0)
+    elif _st == "over_the_shoulder" or _fr == "ots":
+        _base, _focus = 1.10, 562.0
+    elif _st in _CAMERA_BASE_ZOOM:
+        _base = _CAMERA_BASE_ZOOM[_st]
+        _focus = 540.0 if _st in ("wide", "high_angle") else anchor_x
+    elif _fr == "wide":
+        _base, _focus = 1.00, 540.0
+    else:
+        _base, _focus = _CAMERA_DEFAULT_BASE_ZOOM, anchor_x
+    _zoom = min(_cap, _base * _peak * _spike)
+    _cw = 1080.0 / _zoom
+    _x1 = max(0.0, min(1080.0 - _cw, _focus - _cw / 2.0))
+    # Head-safety clamp (nominal): keep the crop window from drifting
+    # off the actor's head; a shift here moves the far window edge.
+    _head_r = 150.0
+    _lo = max(0.0, anchor_x + _head_r - _cw)
+    _hi = min(1080.0 - _cw, anchor_x - _head_r)
+    if _lo <= _hi:
+        _x1 = min(max(_x1, _lo), _hi)
+    return (_x1, _x1 + _cw)
+
+
+def _separate_ground_hero(hero_prop: str, hero_cx: float, hero_s: float,
+                          framing: str, shot_type: str,
+                          anchor: Optional[tuple[float, float]],
+                          scene: Optional[dict] = None) -> tuple[float, float]:
+    """Place a ground-prop hero fully inside the camera crop window.
+
+    Returns (hero_cx, scale_mult). Thirds/medium/wide: push the hero
+    320px to the side opposite the actor. OTS: push to the open right
+    side. The result is then CLAMPED so the whole hero (half its width
+    at the placed scale) lies inside the crop window computed by
+    _ground_hero_crop_window — the Round 3 bug was clamping only to
+    the full stage [300, 780] while the OTS/thirds crop shows a much
+    narrower, focus-centred slice. If the hero is wider than the crop
+    window itself (a 780px nest in a ~550px thirds crop), the hero is
+    scaled down until it fits the window instead of being cut.
     """
     if hero_prop not in _GROUND_PROP_HEROES:
-        return hero_cx
+        return hero_cx, 1.0
     if framing in ("closeup", "macro", "top_down", "low_angle"):
-        return hero_cx
-    if framing == "ots":
-        return 720.0
+        return hero_cx, 1.0
     if anchor is None:
-        return hero_cx
-    if anchor[0] >= 540.0:
-        return max(300.0, min(780.0, hero_cx - 320.0))
-    return max(300.0, min(780.0, hero_cx + 320.0))
+        return hero_cx, 1.0
+    _win_left, _win_right = _ground_hero_crop_window(
+        framing, shot_type, anchor[0], scene, hero_cx=hero_cx)
+    _win_w = _win_right - _win_left
+    _base_w = _GROUND_PROP_HERO_BASE_W[hero_prop] * max(hero_s, 0.1)
+    # Shrink (never grow) so the hero fits the window with a 40px total
+    # margin; the margin also absorbs the brief snap/dive zoom beats
+    # excluded from the design zoom.
+    _scale = min(1.0, (_win_w - 40.0) / _base_w) if _base_w > 0 else 1.0
+    _scale = max(_scale, 0.4)
+    _hw = _base_w * _scale / 2.0
+    _lo = _win_left + _hw + 8.0
+    _hi = _win_right - _hw - 8.0
+    if _lo > _hi:
+        _cx = (_win_left + _win_right) / 2.0
+    elif framing == "ots":
+        _cx = _hi
+    elif anchor[0] >= 540.0:
+        _cx = min(max(hero_cx - 320.0, _lo), _hi)
+    else:
+        _cx = min(max(hero_cx + 320.0, _lo), _hi)
+    return _cx, _scale
 
 
 def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.Random, anchor: Optional[tuple[float, float]] = None) -> tuple[str, int]:
@@ -1807,12 +2017,17 @@ def _build_recipe_hero_overlay(scene: dict, base_svg: str, mood: str, rng: rando
         anchor = None
     # Fidelity Round 3: ground-prop heroes (nest/egg) must not sit under
     # the actor — separate them before the hero fragment is built.
-    hero_cx = _separate_ground_hero(hero_prop, hero_cx, framing, anchor)
+    # Fidelity Round 4: placement is clamped to the camera crop window
+    # (and the hero shrunk if wider than the window) — see
+    # _separate_ground_hero.
+    hero_cx, _hero_scale = _separate_ground_hero(
+        hero_prop, hero_cx, hero_s, framing, shot_type, anchor, scene)
+    hero_s = hero_s * _hero_scale
 
     parts: list[str] = []
     if "flash" in fx:
         lx = rng.randint(280, 800)
-        parts.append(f'<polyline points="{lx},120 {lx - 30},420 {lx + 14},420 {lx - 20},760" fill="none" stroke="#fde047" stroke-width="6" stroke-opacity="0.9"/>')
+        parts.append(_thick_lightning_bolt(lx, 120))
         parts.append(f'<circle cx="{lx}" cy="200" r="150" fill="#fef9c3" fill-opacity="0.18"/>')
     if framing in ("closeup", "macro"):
         parts.append('<rect x="0" y="0" width="1080" height="1920" fill="#05070e" fill-opacity="0.34"/>')
@@ -1838,7 +2053,7 @@ def _build_recipe_hero_overlay(scene: dict, base_svg: str, mood: str, rng: rando
         )
     for tok in ("black_smoke", "collapse", "burn_ash"):
         if tok in overlay_fx:
-            parts.append(_fx_fragment(tok, rng, theme=str(scene.get("world_theme") or "")))
+            parts.append(_fx_fragment(tok, rng, theme=str(scene.get("world_theme") or ""), framing=framing))
 
     idx = base_svg.rfind("</svg>")
     return base_svg[:idx] + "\n".join(parts) + "\n</svg>" + base_svg[idx + len("</svg>"):]
@@ -1884,7 +2099,7 @@ def _build_shot_intent_svg(scene: dict, theme: str, mood: str, rng: random.Rando
             parts.append(f'<path d="M{wx},420 q60,-34 120,0 t120,0" fill="none" stroke="#e0f2fe" stroke-width="6" stroke-opacity="0.6"/>')
             parts.append(f'<path d="M{wx},1520 q60,-34 120,0 t120,0" fill="none" stroke="#e0f2fe" stroke-width="6" stroke-opacity="0.6"/>')
     else:
-        parts.append(_svg_sky_v2(sky_mood, rng, floor_y))
+        parts.append(_svg_sky_v2(sky_mood, rng, floor_y, theme=theme))
         # Midground horizon: sea band + distant silhouette for sea subjects.
         if intent.get("subject") in ("ship", "island", "chest", "dust", "general"):
             parts.append(f'<path d="M0,{floor_y - 170} Q270,{floor_y - 230} 540,{floor_y - 160} T1080,{floor_y - 180} L1080,{floor_y} L0,{floor_y} Z" fill="#155e75" stroke="{INK}" stroke-width="4"/>')
@@ -1901,7 +2116,7 @@ def _build_shot_intent_svg(scene: dict, theme: str, mood: str, rng: random.Rando
             parts.append(f'<rect x="0" y="{fy}" width="1080" height="110" fill="#e2e8f0" fill-opacity="0.14"/>')
     if "flash" in fx:
         lx = rng.randint(280, 800)
-        parts.append(f'<polyline points="{lx},120 {lx - 30},420 {lx + 14},420 {lx - 20},760" fill="none" stroke="#fde047" stroke-width="6" stroke-opacity="0.9"/>')
+        parts.append(_thick_lightning_bolt(lx, 120))
         parts.append(f'<circle cx="{lx}" cy="200" r="150" fill="#fef9c3" fill-opacity="0.18"/>')
     if framing in ("closeup", "macro"):
         parts.append('<rect x="0" y="0" width="1080" height="1920" fill="#05070e" fill-opacity="0.34"/>')
@@ -1926,7 +2141,10 @@ def _build_shot_intent_svg(scene: dict, theme: str, mood: str, rng: random.Rando
     except (TypeError, ValueError):
         anchor = None
     # Fidelity Round 3: same ground-prop separation as the recipe overlay.
-    hero_cx = _separate_ground_hero(hero_prop, hero_cx, framing, anchor)
+    # Fidelity Round 4: crop-window clamp + shrink, as above.
+    hero_cx, _hero_scale = _separate_ground_hero(
+        hero_prop, hero_cx, hero_s, framing, shot_type, anchor, scene)
+    hero_s = hero_s * _hero_scale
     if framing == "silhouette":
         # Fidelity Round 2: the silhouette veil + rim halo are a
         # BACKDROP for the hero, not a wash over it. Drawing them
@@ -1946,7 +2164,7 @@ def _build_shot_intent_svg(scene: dict, theme: str, mood: str, rng: random.Rando
         )
     for tok in ("black_smoke", "collapse", "burn_ash"):
         if tok in overlay_fx:
-            parts.append(_fx_fragment(tok, rng, theme=theme))
+            parts.append(_fx_fragment(tok, rng, theme=theme, framing=framing))
 
     tk_defs_inner = _texture_kit_defs_inner(scene)
     defs_inner = sky_defs + tk_defs_inner
@@ -2048,7 +2266,7 @@ def _build_scene_svg_core(scene: Optional[dict], theme: str) -> str:
             top_s, mid_s, bot_s, is_dark = _sky_palette(mood)
             sky_defs = f'<linearGradient id="skyG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="{top_s}"/><stop offset="56%" stop-color="{mid_s}"/><stop offset="100%" stop-color="{bot_s}"/></linearGradient>'
         ground_y = 1450
-        parts = [_svg_sky_backdrop(mood, rng, ground_y)]
+        parts = [_svg_sky_backdrop(mood, rng, ground_y, theme=theme)]
         if scale_mode == "giant":
             # Miniature City Skyline (buildings only 240-520px tall so giant Stickman towers over them!)
             b_cols = ("#d97757", "#548c9e", "#6c75a8", "#a86454", "#475569")
@@ -2134,7 +2352,7 @@ def _build_scene_svg_core(scene: Optional[dict], theme: str) -> str:
     # modern glass skyline and NO cars — those read as a modern city.
     if theme == "steampunk_city":
         ground_y = 1460
-        parts = [_svg_sky_backdrop("storm_overcast", rng, ground_y)]
+        parts = [_svg_sky_backdrop("storm_overcast", rng, ground_y, theme=theme)]
         # Distant brick rooftops + chimneys with smoke
         parts.append(f'<path d="M0,1080 L0,700 L150,700 L150,620 L260,620 L260,780 L430,780 L430,600 L560,600 L560,740 L760,740 L760,640 L900,640 L900,780 L1080,780 L1080,1080 Z" fill="#57534e" stroke="{INK}" stroke-width="5"/>')
         for chx, chy in ((200, 560), (500, 540), (830, 580)):
@@ -2182,7 +2400,7 @@ def _build_scene_svg_core(scene: Optional[dict], theme: str) -> str:
     # ── 2. NATURE PARK & FOREST JUNGLE & SKY CLOUDS & ARCTIC SNOW & DESERT & RUINS
     if theme in ("nature_park", "forest_jungle", "sky_clouds", "arctic_snow", "desert_heat", "ancient_ruins", "volcano_lava"):
         ground_y = 1460
-        parts = [_svg_sky_backdrop(mood, rng, ground_y)]
+        parts = [_svg_sky_backdrop(mood, rng, ground_y, theme=theme)]
         if theme == "forest_jungle":
             # 4 Layouts: Dense canopy (A), Swamp/stream (B), Vine clearing (C), Misty twilight jungle (D)
             bg_c = "#064e3b" if is_dark or layout == "D" else "#14532d"
@@ -2447,7 +2665,7 @@ def _build_scene_svg_core(scene: Optional[dict], theme: str) -> str:
 
     if theme == "rooftop_skyline":
         ground_y = 1460
-        parts = [_svg_sky_backdrop(mood, rng, ground_y)]
+        parts = [_svg_sky_backdrop(mood, rng, ground_y, theme=theme)]
         is_balcony = layout == "D" or (scene and "balcony" in str(scene.get("narration") or "").lower())
         for bx in range(0, 1080, 130):
             bh = rng.randint(460, 920)
@@ -2908,7 +3126,7 @@ def _build_scene_svg_core(scene: Optional[dict], theme: str) -> str:
             '''
         elif theme == "swimming_pool":
             props = f'''
-              {_svg_sky_backdrop(mood, rng, 1060)}
+              {_svg_sky_backdrop(mood, rng, 1060, theme=theme)}
               <rect x="0" y="1060" width="1080" height="400" fill="#e2e8f0" stroke="{INK}" stroke-width="5"/>
               <rect x="85" y="760" width="190" height="300" rx="10" fill="#334155" stroke="{INK}" stroke-width="5"/>
               <rect x="850" y="980" width="24" height="360" fill="#94a3b8" stroke="{INK}" stroke-width="4"/>

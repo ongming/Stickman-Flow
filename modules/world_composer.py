@@ -408,7 +408,11 @@ def compile_world_recipe_to_svg(
             ry = 180 + k * 210
             parts.append(f'<ellipse cx="540" cy="{ry}" rx="520" ry="135" fill="none" stroke="{w_cols[2]}" stroke-width="28" stroke-opacity="0.55"/>')
     else:
-        parts.append(_svg_sky_v2(eff_mood, rng, hy if shell != "aerial_sky" else 1920))
+        # Fidelity Round 4: pass the scene theme so the sky painter
+        # gates sun/moon discs for no-open-sky themes (underwater /
+        # enclosed) on the recipe path too.
+        parts.append(_svg_sky_v2(eff_mood, rng, hy if shell != "aerial_sky" else 1920,
+                                 theme=str((scene or {}).get("world_theme") or "")))
         parts.append(_svg_horizon(str(rc.get("horizon") or "none"), hy, is_dark, rng))
 
     # 2. Floor / Deck / Ground Plane (calibrated to dynamic camera horizon hy!)
