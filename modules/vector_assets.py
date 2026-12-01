@@ -89,6 +89,20 @@ def is_asset_allowed_for_theme(asset_id: str, theme: str, scene: Optional[dict] 
             "prehistoric", "dinosaur", "t-rex", "trex", "pterodactyl", "jurassic", "tiền sử", "khủng long", "bạo chúa",
             "pirate", "ghost ship", "parchment", "treasure", "captain", "medieval", "knight", "sword", "ancient",
             "hải tặc", "tàu ma", "thuyền trưởng", "kho báu", "cổ đại", "chiến binh",
+            # Fidelity Round 3: general era/fantasy cues — a modern
+            # airplane is anachronistic in a floating-island, fantasy,
+            # mythic or ancient world even when no medieval/prehistoric
+            # keyword is present (e.g. sky-islands episodes, whose theme
+            # sky_clouds otherwise defaults to airplane_far). Deliberately
+            # general EN+VI phrases, never a topic name/id. Modern-city
+            # and farm/school/hospital scenes carry none of these cues,
+            # so the airplane stays allowed there.
+            "floating island", "floating islands", "sky island", "sky islands",
+            "cloud castle", "sky whale", "airship", "blimp", "zeppelin",
+            "khinh khí cầu", "đảo bay", "lâu đài mây", "cá voi trời",
+            "dragon", "rồng", "wizard", "phù thủy", "fantasy", "mythical",
+            "thần thoại", "stone age", "thời đồ đá", "viking", "samurai",
+            "gladiator", "đấu sĩ", "pharaoh", "sorcerer", "pháp sư",
         )):
             if aid in ("airplane_far", "helicopter_far", "drone_hover", "metro_train", "car_yellow", "car_teal", "car_sport", "bus_city", "delivery_scooter", "ambulance_flash"):
                 return False

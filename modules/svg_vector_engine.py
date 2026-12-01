@@ -767,6 +767,12 @@ _HERO_ALIAS_ASSETS = {
     "bone_hand_lock": {"padlock_security"},
     "sand_dust": {"gold_coins"},
     "treasure_chest": {"treasure_chest"},
+    # Fidelity Round 3: when the nest/egg hero carries the dinosaur
+    # subject, the big T-Rex sprite is the same subject at a competing
+    # scale and swallows the hero — suppress it (subject-level dedup,
+    # same mechanism as the Phase 8 ship/chest rules).
+    "dino_nest": {"trex_dinosaur"},
+    "dino_egg": {"trex_dinosaur"},
 }
 
 _HERO_ALIAS_QUERY_WORDS = {
@@ -793,8 +799,8 @@ _HERO_ALIAS_QUERY_WORDS = {
     "airship": ("airship", "balloon", "khinh khí cầu", "blimp", "zeppelin"),
     "clockwork_robot": ("robot", "người máy"),
     "pearl": ("pearl", "ngọc trai"),
-    "dino_egg": ("egg", "trứng"),
-    "dino_nest": ("nest", "tổ"),
+    "dino_egg": ("egg", "trứng", "dinosaur", "dino", "trex"),
+    "dino_nest": ("nest", "tổ", "dinosaur", "dino", "trex"),
     "sunken_dome": ("dome", "vòm", "sunken city"),
     "floating_island": ("floating island", "đảo bay"),
     "wind_jewel": ("wind jewel", "ngọc gió", "jewel"),
@@ -948,8 +954,30 @@ def _resolve_overlay_fx(scene: dict, intent: dict) -> list[str]:
     return tokens
 
 
-def _fx_fragment(token: str, rng: random.Random) -> str:
-    """Return a full-frame (1080x1920) fx fragment with a data-fx marker."""
+def _fx_fragment(token: str, rng: random.Random, theme: Optional[str] = None) -> str:
+    """Return a full-frame (1080x1920) fx fragment with a data-fx marker.
+
+    ``theme`` only affects the collapse strip: the bottom band is
+    theme-family ground, not water, unless the theme is a water/coastal
+    one. With ``theme=None`` (bare calls, e.g. the test_phase8 pin) the
+    legacy water strip is kept.
+    """
+    if token == "collapse":
+        # Fidelity Round 3: the #0369a1 water band read as a sea at the
+        # foot of collapsing cliffs/cities in dry themes (volcano, sky,
+        # steampunk). Palette by theme family — water only for
+        # water/coastal themes.
+        _th = str(theme or "").strip().lower()
+        if _th in ("underwater_ocean", "nature_park", "swimming_pool", "flooded_room", "bathroom_bathtub") or not _th:
+            strip, wave1, wave2 = "#0369a1", "#e0f2fe", "#bae6fd"
+        elif _th == "volcano_lava":
+            strip, wave1, wave2 = "#7c2d12", "#fdba74", "#e7e5e4"
+        elif _th == "sky_clouds":
+            strip, wave1, wave2 = "#94a3b8", "#e2e8f0", "#cbd5e1"
+        elif _th in ("desert_heat", "ancient_ruins"):
+            strip, wave1, wave2 = "#a16207", "#fde68a", "#fcd34d"
+        else:
+            strip, wave1, wave2 = "#57534e", "#d6d3d1", "#a8a29e"
     if token == "black_smoke":
         embers = "".join(
             f'<circle cx="{rng.randint(180, 900)}" cy="{rng.randint(880, 1420)}" r="{rng.randint(6, 14)}" fill="#f97316" fill-opacity="0.85"/>'
@@ -975,8 +1003,9 @@ def _fx_fragment(token: str, rng: random.Random) -> str:
         )
         # Fidelity Round 2: the old fragment read as a thin zigzag +
         # water. Bigger falling boulders, thicker cracks, dust puffs so
-        # the break-up is unmistakable. The #0369a1 strip + wave lines
-        # stay (pinned by test_phase8 S09 collapse check).
+        # the break-up is unmistakable. Round 3: the bottom strip colour
+        # is theme-family ground (water blue only for water/coastal
+        # themes) — see the palette at the top of this branch.
         big_rocks = "".join(
             f'<polygon points="{cx},{cy} {cx + 110},{cy - 70} {cx + 200},{cy + 40} {cx + 80},{cy + 130}" fill="#334155" stroke="{INK}" stroke-width="7" stroke-linejoin="round"/>'
             f'<polygon points="{cx + 30},{cy + 20} {cx + 90},{cy - 10} {cx + 130},{cy + 40} {cx + 60},{cy + 80}" fill="#64748b" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
@@ -992,9 +1021,9 @@ def _fx_fragment(token: str, rng: random.Random) -> str:
             '<ellipse cx="520" cy="1060" rx="150" ry="70" fill="#94a3b8" fill-opacity="0.4"/>'
             + big_rocks
             + rocks
-            + '<rect x="0" y="1620" width="1080" height="300" fill="#0369a1" fill-opacity="0.78"/>'
-            '<path d="M0,1620 Q135,1580 270,1620 T540,1620 T810,1620 T1080,1620" fill="none" stroke="#e0f2fe" stroke-width="8" stroke-linecap="round"/>'
-            '<path d="M0,1740 Q180,1700 360,1740 T720,1740 T1080,1740" fill="none" stroke="#bae6fd" stroke-width="6" stroke-opacity="0.7"/>'
+            + '<rect x="0" y="1620" width="1080" height="300" fill="' + strip + '" fill-opacity="0.78"/>'
+            '<path d="M0,1620 Q135,1580 270,1620 T540,1620 T810,1620 T1080,1620" fill="none" stroke="' + wave1 + '" stroke-width="8" stroke-linecap="round"/>'
+            '<path d="M0,1740 Q180,1700 360,1740 T720,1740 T1080,1740" fill="none" stroke="' + wave2 + '" stroke-width="6" stroke-opacity="0.7"/>'
         )
         return f'<g data-fx="collapse">{inner}</g>'
     if token == "burn_ash":
@@ -1040,6 +1069,41 @@ def _fx_fragment(token: str, rng: random.Random) -> str:
 
 def _hero_group(name: str, width: int, inner: str) -> str:
     return f'<g data-hero="{name}" data-hero-w="{width}">{inner}</g>'
+
+
+# Heroes whose drawing sits on the ground at the actor's feet and is
+# narrower than the actor's silhouette (a nest / a single egg). When such
+# a hero shares the actor's centre it is painted over by the actor, so
+# the hero must be separated from the actor at composition time. Large
+# heroes (whale, golem, airship, ...) intentionally loom BEHIND the actor
+# and are not separated. Closeup/macro/top_down/low_angle framings centre
+# the hero by design (the actor is hidden or shrunk there) and are
+# excluded. This is a composition rule over hero kind + framing + actor
+# anchor — never over a topic name.
+_GROUND_PROP_HEROES = frozenset({"dino_nest", "dino_egg"})
+
+
+def _separate_ground_hero(hero_prop: str, hero_cx: float, framing: str,
+                          anchor: Optional[tuple[float, float]]) -> float:
+    """Shift a ground-prop hero away from the actor so it stays readable.
+
+    Thirds/medium/wide: push the hero 320px to the side opposite the
+    actor (the actor points across at it). OTS: the actor is a large
+    foreground mass on the left/centre of the crop, so the hero goes to
+    the open right side (x=720). Clamped to [300, 780] so the hero body
+    stays in frame.
+    """
+    if hero_prop not in _GROUND_PROP_HEROES:
+        return hero_cx
+    if framing in ("closeup", "macro", "top_down", "low_angle"):
+        return hero_cx
+    if framing == "ots":
+        return 720.0
+    if anchor is None:
+        return hero_cx
+    if anchor[0] >= 540.0:
+        return max(300.0, min(780.0, hero_cx - 320.0))
+    return max(300.0, min(780.0, hero_cx + 320.0))
 
 
 def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.Random, anchor: Optional[tuple[float, float]] = None) -> tuple[str, int]:
@@ -1741,6 +1805,9 @@ def _build_recipe_hero_overlay(scene: dict, base_svg: str, mood: str, rng: rando
         anchor = (float(scene.get("stickman_x", 0.5)) * 1080.0, float(scene.get("stickman_y", 0.67)) * 1920.0)
     except (TypeError, ValueError):
         anchor = None
+    # Fidelity Round 3: ground-prop heroes (nest/egg) must not sit under
+    # the actor — separate them before the hero fragment is built.
+    hero_cx = _separate_ground_hero(hero_prop, hero_cx, framing, anchor)
 
     parts: list[str] = []
     if "flash" in fx:
@@ -1771,7 +1838,7 @@ def _build_recipe_hero_overlay(scene: dict, base_svg: str, mood: str, rng: rando
         )
     for tok in ("black_smoke", "collapse", "burn_ash"):
         if tok in overlay_fx:
-            parts.append(_fx_fragment(tok, rng))
+            parts.append(_fx_fragment(tok, rng, theme=str(scene.get("world_theme") or "")))
 
     idx = base_svg.rfind("</svg>")
     return base_svg[:idx] + "\n".join(parts) + "\n</svg>" + base_svg[idx + len("</svg>"):]
@@ -1858,6 +1925,8 @@ def _build_shot_intent_svg(scene: dict, theme: str, mood: str, rng: random.Rando
         anchor = (float(scene.get("stickman_x", 0.5)) * 1080.0, float(scene.get("stickman_y", 0.67)) * 1920.0)
     except (TypeError, ValueError):
         anchor = None
+    # Fidelity Round 3: same ground-prop separation as the recipe overlay.
+    hero_cx = _separate_ground_hero(hero_prop, hero_cx, framing, anchor)
     if framing == "silhouette":
         # Fidelity Round 2: the silhouette veil + rim halo are a
         # BACKDROP for the hero, not a wash over it. Drawing them
@@ -1877,7 +1946,7 @@ def _build_shot_intent_svg(scene: dict, theme: str, mood: str, rng: random.Rando
         )
     for tok in ("black_smoke", "collapse", "burn_ash"):
         if tok in overlay_fx:
-            parts.append(_fx_fragment(tok, rng))
+            parts.append(_fx_fragment(tok, rng, theme=theme))
 
     tk_defs_inner = _texture_kit_defs_inner(scene)
     defs_inner = sky_defs + tk_defs_inner

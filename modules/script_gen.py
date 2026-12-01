@@ -1924,8 +1924,13 @@ def infer_story_staging(scene: dict, topic: str = "", premise: Optional[str] = N
         if auto_wr:
             scene["world_recipe"] = auto_wr
 
-    scene.pop("_topic", None)
     scene["animated_assets"] = infer_animated_assets(scene)
+    # Fidelity Round 3: _topic must stay present WHILE inferring assets —
+    # the era gate in is_asset_allowed_for_theme reads it (a floating-
+    # island episode's S08/S09 narrations never mention islands
+    # themselves, so without the topic the modern airplane leaked back
+    # in). Pop it only after inference, so nothing is stored.
+    scene.pop("_topic", None)
     if is_s1 and scene["world_theme"] == "bedroom_night" and has_kw(narr, ("teleport", "space", "dịch chuyển")):
         from modules.vector_assets import _make_item
         scene["animated_assets"] = [_make_item("portal_vortex", x=0.78, y=0.38, zone="free", speed=1.2)]

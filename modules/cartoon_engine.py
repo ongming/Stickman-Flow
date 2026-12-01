@@ -1534,16 +1534,27 @@ def _apply_25d_rim_and_fg(
     # 2. Subtle 2.5D Environment Rim / Ambient Bounce & Foreground Depth Border
     if prof:
         rr, rg, rb = prof["rim"]
-        al = int(prof["rim_alpha"] * 120)
+        # Fidelity Round 3: the full ellipse still read as a big floating
+        # oval around the actor (worst on volcano_lava, where the saturated
+        # orange ring sits on a dark backdrop). Halve the opacity and thin
+        # the stroke, and keep only the lower arc: the ring is drawn on its
+        # own overlay whose top (above the upper chest, ay-30u — well below
+        # the chin at ay-128u) is erased, so the surviving rim is a "U"
+        # hugging the body instead of a closed oval. The rim effect itself
+        # survives (side + bottom arcs, pinned by row scans in
+        # test_fidelity2 §12). A separate overlay keeps the erase from
+        # clipping the X-ray ellipses drawn above on `ov`.
+        al = int(prof["rim_alpha"] * 60)
         if actor_mode != "hidden" and not is_horiz_anim:
             r_halo = 155 * s * s_scale
-            # Fidelity Round 2: the old ellipse top (ay-220u) sat ABOVE
-            # the head top (ay-246u is the head top, head centre
-            # ay-187u, chin ay-128u), so its top arc crossed every
-            # forehead. The ring is now body-only: its top (ay-100u)
-            # stays below the chin with margin for head bob, so no arc
-            # can intersect the head at any scale or pose offset.
-            od.ellipse([ax - r_halo, ay - 100 * s * s_scale, ax + r_halo, ay + 120 * s * s_scale], outline=(rr, rg, rb, al), width=max(4, int(14 * s)))
+            rim_ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+            rd = ImageDraw.Draw(rim_ov)
+            rd.ellipse([ax - r_halo, ay - 100 * s * s_scale, ax + r_halo, ay + 120 * s * s_scale], outline=(rr, rg, rb, al), width=max(3, int(7 * s)))
+            cut_y = int(ay - 30 * s * s_scale)
+            if cut_y > 0:
+                rim_ov.paste((0, 0, 0, 0), (0, 0, W, cut_y))
+            ov = Image.alpha_composite(ov, rim_ov)
+            od = ImageDraw.Draw(ov)
         fr, fg_c, fb = prof.get("fg_ring") or (12, 16, 30)
         bw = int(34 * s)
         od.rectangle([0, 0, W, bw], fill=(fr, fg_c, fb, 78))
