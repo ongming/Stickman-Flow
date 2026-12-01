@@ -167,7 +167,7 @@ VECTOR_ASSET_CATALOG = {
     "fire_flame":         {"label": "Ngọn lửa bập bùng",       "cat": "disaster", "motion": "flicker",   "layer": "front",  "y_band": "floor", "w_px": 130, "h_px": 175, "vw": 200, "vh": 256, "zone": "floor"},
     "lava_sparks":        {"label": "Tia lửa dung nham",       "cat": "disaster", "motion": "rise_fade", "layer": "front",  "y_band": "floor", "w_px": 240, "h_px": 220, "vw": 256, "vh": 240, "zone": "floor"},
     "flood_waves":        {"label": "Sóng nước dâng",          "cat": "disaster", "motion": "sway",      "layer": "front",  "y_band": "floor", "w_px": 560, "h_px": 150, "vw": 420, "vh": 120, "zone": "floor"},
-    "portal_vortex":      {"label": "Cổng không gian xoáy",    "cat": "disaster", "motion": "spin_loop", "layer": "behind", "y_band": "mid",   "w_px": 240, "h_px": 240, "vw": 256, "vh": 256, "zone": "free"},
+    "portal_vortex":      {"label": "Cổng không gian xoáy",    "cat": "disaster", "motion": "spin_loop", "layer": "behind", "y_band": "mid",   "w_px": 340, "h_px": 340, "vw": 256, "vh": 256, "zone": "free"},
     "cracked_earth":      {"label": "Mảnh đất nứt bay",        "cat": "disaster", "motion": "float_bob", "layer": "front",  "y_band": "floor", "w_px": 190, "h_px": 110, "vw": 260, "vh": 150, "zone": "floor"},
 
     # 3. Home, Food & Daily Life (10)
@@ -269,7 +269,7 @@ VECTOR_ASSET_CATALOG = {
 
     # 12. Physics, Space & Hook Transitions (8)
     "blazing_sun":        {"label": "Mặt trời rực lửa",        "cat": "physics_hook", "motion": "pulse_glow", "layer": "behind", "y_band": "sky",   "w_px": 240, "h_px": 240, "vw": 256, "vh": 256, "zone": "sky"},
-    "black_hole":         {"label": "Hố đen vũ trụ xoáy",      "cat": "physics_hook", "motion": "spin_loop",  "layer": "behind", "y_band": "sky",   "w_px": 240, "h_px": 240, "vw": 256, "vh": 256, "zone": "sky"},
+    "black_hole":         {"label": "Hố đen vũ trụ xoáy",      "cat": "physics_hook", "motion": "spin_loop",  "layer": "behind", "y_band": "sky",   "w_px": 360, "h_px": 360, "vw": 256, "vh": 256, "zone": "sky"},
     "satellite_dish":     {"label": "Vệ tinh quỹ đạo",         "cat": "physics_hook", "motion": "drift_ltr",  "layer": "behind", "y_band": "sky",   "w_px": 165, "h_px": 110, "vw": 280, "vh": 190, "zone": "sky"},
     "stardust_cloud":     {"label": "Đám mây bụi sao tan biến","cat": "physics_hook", "motion": "rise_fade",  "layer": "front",  "y_band": "mid",   "w_px": 240, "h_px": 200, "vw": 280, "vh": 240, "zone": "free"},
     "pressure_gauge":     {"label": "Đồng hồ áp suất",         "cat": "physics_hook", "motion": "pulse_glow", "layer": "front",  "y_band": "sky",   "w_px": 115, "h_px": 115, "vw": 256, "vh": 256, "zone": "free"},
@@ -492,9 +492,15 @@ def build_asset_svg(asset_id: str, color_variant: Optional[str] = None, flip_x: 
           <path d="M0,74 Q52,44 104,74 T208,74 T312,74 T420,74 L420,120 L0,120 Z" fill="#38bdf8" fill-opacity="0.72"/>
         ''',
         "portal_vortex": f'''
-          <circle cx="128" cy="128" r="104" fill="#581c87" fill-opacity="0.35" stroke="#c084fc" stroke-width="8" stroke-dasharray="28 14"/>
-          <circle cx="128" cy="128" r="72" fill="#7e22ce" fill-opacity="0.55" stroke="#38bdf8" stroke-width="7" stroke-dasharray="18 12"/>
-          <circle cx="128" cy="128" r="38" fill="#e0f2fe" stroke="{INK}" stroke-width="4"/>
+          <circle cx="128" cy="128" r="118" fill="#7e22ce" fill-opacity="0.30"/>
+          <circle cx="128" cy="128" r="104" fill="#581c87" fill-opacity="0.85" stroke="#e879f9" stroke-width="9" stroke-dasharray="30 12"/>
+          <path d="M128,24 A104,104 0 0,1 232,128" fill="none" stroke="#38bdf8" stroke-width="12" stroke-linecap="round"/>
+          <path d="M128,232 A104,104 0 0,1 24,128" fill="none" stroke="#34d399" stroke-width="12" stroke-linecap="round"/>
+          <circle cx="128" cy="128" r="72" fill="#7e22ce" stroke="#c084fc" stroke-width="7" stroke-dasharray="18 10"/>
+          <path d="M128,56 A72,72 0 0,1 200,128" fill="none" stroke="#e0f2fe" stroke-width="9" stroke-linecap="round"/>
+          <path d="M128,200 A72,72 0 0,1 56,128" fill="none" stroke="#a7f3d0" stroke-width="9" stroke-linecap="round"/>
+          <circle cx="128" cy="128" r="40" fill="#1e1b4b" stroke="#f0abfc" stroke-width="6"/>
+          <circle cx="128" cy="128" r="20" fill="#e0f2fe"/>
         ''',
         "cracked_earth": f'''
           <polygon points="30,112 72,38 164,28 230,74 202,130 88,136" fill="#78513c" stroke="{INK}" stroke-width="5.5" stroke-linejoin="round"/>
@@ -930,8 +936,14 @@ def build_asset_svg(asset_id: str, color_variant: Optional[str] = None, flip_x: 
           <circle cx="104" cy="104" r="26" fill="#fef9c3" fill-opacity="0.7"/>
         ''',
         "black_hole": f'''
-          <ellipse cx="128" cy="128" rx="112" ry="44" transform="rotate(-18 128 128)" fill="none" stroke="#f97316" stroke-width="14"/>
-          <circle cx="128" cy="128" r="56" fill="#020617" stroke="#fbbf24" stroke-width="6"/>
+          <circle cx="128" cy="128" r="122" fill="#7c3aed" fill-opacity="0.28"/>
+          <ellipse cx="128" cy="128" rx="118" ry="46" transform="rotate(-18 128 128)" fill="none" stroke="#a78bfa" stroke-width="10" stroke-dasharray="26 14" stroke-opacity="0.85"/>
+          <ellipse cx="128" cy="128" rx="106" ry="40" transform="rotate(-18 128 128)" fill="none" stroke="#fbbf24" stroke-width="15"/>
+          <ellipse cx="128" cy="128" rx="106" ry="40" transform="rotate(-18 128 128)" fill="none" stroke="#f97316" stroke-width="7"/>
+          <path d="M20,86 Q64,52 128,44" fill="none" stroke="#e0f2fe" stroke-width="7" stroke-linecap="round"/>
+          <path d="M236,170 Q192,204 128,212" fill="none" stroke="#e0f2fe" stroke-width="7" stroke-linecap="round"/>
+          <circle cx="128" cy="128" r="66" fill="#020617" stroke="#fef9c3" stroke-width="5"/>
+          <circle cx="128" cy="128" r="58" fill="#000000"/>
         ''',
         "satellite_dish": f'''
           <rect x="108" y="64" width="64" height="62" rx="8" fill="#cbd5e1" stroke="{INK}" stroke-width="5"/>
@@ -1652,7 +1664,10 @@ def infer_animated_assets(scene: dict) -> list[dict]:
         add("credit_card", x=0.22, y=0.28)
     if has_kw(text, ("bank", "savings", "piggy", "tiết kiệm")):
         add("piggy_bank", x=0.78, y=0.65, zone="table")
-    if has_kw(text, ("gold", "vault", "bullion", "thỏi vàng", "két sắt")):
+    # Fidelity: bare "gold" is a colour adjective ("gold glow", "gold light")
+    # and "vault" alone is a place — neither is a pile of gold bars. Only
+    # explicit gold-object phrases summon the bars.
+    if has_kw(text, ("gold bars", "gold bullion", "bullion", "gold coins", "thỏi vàng", "gold treasure", "pile of gold", "gold ingot")):
         add("gold_bars", x=0.78, y=0.65, zone="table")
     if has_kw(text, ("judge", "court", "law", "trial", "tòa án", "thẩm phán")):
         add("judge_gavel", x=0.78, y=0.30)
@@ -1712,13 +1727,24 @@ def infer_animated_assets(scene: dict) -> list[dict]:
         add("shipping_box", x=0.80, y=0.72, zone="floor")
     if has_kw(text, ("solar", "renewable", "clean energy", "năng lượng mặt trời")) and is_outdoor:
         add("solar_panel", x=0.78, y=0.72, zone="floor")
-    if has_kw(text, ("magnet", "attract", "gravity", "nam châm", "lực hút")):
+    # QA Round 3: bare "gravity" (incl. "mất trọng lực", "gravity glow"
+    # in space bg descriptions) must NOT summon a magnet. Only real
+    # magnet context fires: magnet / magnetic / attract / nam châm /
+    # lực hút / hút sắt / hút kim loại.
+    if has_kw(text, ("magnet", "magnetic", "attract", "nam châm", "lực hút", "hút sắt", "hút kim loại", "lodestone")):
         add("magnet_pull", x=0.22, y=0.30)
+    # QA Round 3: an hourglass only when the scene actually names one.
+    # (It used to ride the ancient_ruins theme defaults into every
+    # castle shot.) Positive case kept: "đồng hồ cát" / hourglass.
+    if has_kw(text, ("hourglass", "đồng hồ cát", "sand timer", "cát chảy", "hourglass sand")):
+        add("hourglass_sand", x=0.82, y=0.66, zone="table", speed=0.7)
     if has_kw(text, ("bomb", "deadline", "disaster", "bom", "thảm họa")):
         add("comic_bomb", x=0.80, y=0.72, zone="floor")
     if has_kw(text, ("heartbreak", "breakup", "rejected", "tan vỡ", "chia tay")):
         add("broken_heart", x=0.80, y=0.24)
-    if has_kw(text, ("like", "subscribe", "social", "trend", "lượt thích")):
+    # Fidelity: bare "like" is a simile ("falling like rain") — it must not
+    # summon a Like icon. Only explicit like/subscribe calls do.
+    if has_kw(text, ("subscribe", "lượt thích", "like and subscribe", "nhấn like", "like button")):
         add("thumbs_up", x=0.82, y=0.24)
     if has_kw(text, ("ghost ship", "pirate ship", "ship drifts", "ship sails", "battered ship", "ruined ship", "tàu ma", "con tàu")) and not has_kw(text, ("at the bow", "on deck", "on the deck", "boong tàu", "mũi tàu")):
         add("ghost_ship_sea", x=0.52, y=0.60, zone="floor")
@@ -1876,7 +1902,6 @@ def infer_animated_assets(scene: dict) -> list[dict]:
         ],
         "ancient_ruins": [
             ("sun_rays", {"x": 0.78, "y": 0.15, "zone": "sky", "speed": 0.35}),
-            ("hourglass_sand", {"x": 0.82, "y": 0.66, "zone": "table", "speed": 0.7}),
         ],
         "gym_fitness": [
             ("clock_hands", {"x": 0.84, "y": 0.16, "zone": "wall", "speed": 0.9}),

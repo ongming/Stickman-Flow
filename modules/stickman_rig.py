@@ -405,8 +405,13 @@ def compute_pose(anim: str, t: float) -> dict:
         dy = -6 * abs(math.sin(t * 3.0))
         head_tilt = -0.08 + 0.05 * math.sin(t * 3.0)
         l_sh, l_el = 2.15, 2.55
-        r_sh = -0.85 + 0.08 * math.sin(t * 5.0)
-        r_el = -1.52 + 0.08 * math.sin(t * 5.0)
+        # QA Round 3: point, don't wave. The old pose raised the forearm
+        # straight up beside the head (r_el ~ -87 deg), which read as a
+        # greeting wave. The pointing arm is now nearly straight and
+        # near-horizontal, hand well clear of the head, aimed sideways
+        # at the target. Mirrored in static/stickman_preview.js.
+        r_sh = -0.35 + 0.05 * math.sin(t * 5.0)
+        r_el = -0.18 + 0.05 * math.sin(t * 5.0)
         string_swing = 0.12 * math.sin(t * 4.0)
 
     elif anim == "hungry_clutch":
@@ -1778,6 +1783,19 @@ def draw_stickman_on_image(
     # 5. Front arm (right, seamless forearm + hand) + optional food/hand prop
     _draw_limb_chain(d, [r_elb_p, r_hand_p], limb_w, limb_col_front, OUTLINE, ol_extra, end_radius=hr)
     _draw_capsule(d, r_sh_p, r_elb_p, sleeve_w, hoodie_main, OUTLINE, ol_extra)
+    if anim == "idea_point" and not is_sil and not is_back:
+        # QA Round 3: an extended index finger along the forearm axis,
+        # so the pointing gesture reads as pointing, not a waving fist.
+        # Screen-space direction (elbow -> hand) already carries every
+        # facing/rotation transform, so the finger always aims where
+        # the arm aims. Not mirrored in the JS preview (see note).
+        _fx0, _fy0 = r_elb_p
+        _fx1, _fy1 = r_hand_p
+        _flen = math.hypot(_fx1 - _fx0, _fy1 - _fy0)
+        if _flen > 1.0:
+            _ux, _uy = (_fx1 - _fx0) / _flen, (_fy1 - _fy0) / _flen
+            _tip = (_fx1 + _ux * 26 * s, _fy1 + _uy * 26 * s)
+            _draw_capsule(d, r_hand_p, _tip, max(3, int(round(9 * s))), limb_col_front, OUTLINE, max(2, int(round(4 * s))))
 
     if pose["fx"] == "eat_prop":
         px, py = r_hand_p[0] - 8 * s, r_hand_p[1] - 18 * s
@@ -1846,7 +1864,19 @@ def draw_stickman_on_image(
         lit_r = head_r * 0.89
         d.ellipse([hx - lit_r + 5 * s, hy - lit_r - 5 * s, hx + lit_r + 5 * s, hy + lit_r - 5 * s], fill=head_lit)
         if not is_sil:
-            d.ellipse([hx + 16 * s, hy - 42 * s, hx + 36 * s, hy - 26 * s], fill=(255, 255, 255, 195))
+            # QA Round 3: the head shine must be composited, not drawn
+            # directly. ImageDraw replaces pixels, so the old direct draw
+            # of this semi-transparent (alpha 195) ellipse punched a
+            # see-through hole in the opaque head — background text
+            # (e.g. the server room "AI CORE // SYS" panel) showed
+            # through the forehead as ghost letters. Same pattern as
+            # the Round 2 phone_glow fix: separate overlay, then
+            # alpha_composite, so the shine washes over the head and
+            # the head stays opaque.
+            _hl_ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+            _hl_d = ImageDraw.Draw(_hl_ov)
+            _hl_d.ellipse([hx + 16 * s, hy - 42 * s, hx + 36 * s, hy - 26 * s], fill=(255, 255, 255, 195))
+            overlay.alpha_composite(_hl_ov)
         d.ellipse([hx - head_r, hy - head_r, hx + head_r, hy + head_r], outline=(125, 211, 252, 220) if is_sil else OUTLINE, width=head_lw)
 
     em = pose["eye_mode"]

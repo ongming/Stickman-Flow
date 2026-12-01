@@ -182,6 +182,31 @@ _ANATOMY_WORLD_TRIGGERS = (
     ("cellular_micro", "dive_skin_micro", ("bacteria", "virus", "microscop", "cell", "pore", "germ", "dna", "vi khuẩn", "tế bào", "vi mô", "lỗ chân lông")),
 )
 
+# Fidelity: hovering islands / floating objects ("hòn đảo bay lơ lửng",
+# "floating islands") are not the actor panicking in zero gravity.
+_OBJECT_HOVER_RE = re.compile(
+    r"floating (islands?|rocks?|debris|stones?)"
+    r"|(đảo|island|hòn đảo|tảng đá|mảnh đá|vật thể|khinh khí cầu|balloon).{0,30}(lơ lửng|floating)"
+)
+_DEBRIS_FLIGHT_RE = re.compile(
+    r"flying (rocks?|dust|debris|sparks?|branches|leaves|stones?|embers?|islands?)"
+    r"|(mảnh|đất đá|tảng đá|cành lá|hòn đá|viên đá).{0,25}bay"
+    r"|bay (tứ tung|ngược|lả tả)"
+    r"|(đảo|island|hòn đảo|tảng đá|mảnh đá|khối đá).{0,30}bay (lên|vút|qua|lượn|cao)"
+)
+
+
+def _is_actor_flight(text_low: str) -> bool:
+    """True when the text says the actor/character flies (not debris/islands)."""
+    from modules.foreground_rig import has_kw
+
+    low = str(text_low or "").lower()
+    if _DEBRIS_FLIGHT_RE.search(low):
+        return False
+    return has_kw(low, ("fly up", "soar", "levitate", "superman fly", "bay vút",
+                        "bay lên trời", "đang bay", "bay lên", "bay qua",
+                        "bay lượn", "cất cánh", "flying", "take off"))
+
 
 _ACTION_CHOREOGRAPHY_RULES = (
     # Specific multi-word poses & choreography BEFORE generic single-word triggers
@@ -256,6 +281,14 @@ def resolve_action_from_description(
 
     def _first_match(text_low: str) -> Optional[str]:
         for anim_key, kws in _ACTION_CHOREOGRAPHY_RULES:
+            # Fidelity: debris/object flight ("flying rocks", "đất đá bay
+            # tứ tung", "hòn đảo bay lên trời") must not become fly_sky for
+            # the actor; later rules (e.g. shield_duck) then win the shot.
+            # Likewise, hovering objects must not become float_panic.
+            if anim_key == "fly_sky" and not _is_actor_flight(text_low):
+                continue
+            if anim_key == "float_panic" and _OBJECT_HOVER_RE.search(text_low):
+                continue
             if has_kw(text_low, kws):
                 return anim_key
         return None
@@ -304,7 +337,7 @@ def resolve_action_from_description(
         out["stickman_end_y"] = 0.74
         out.setdefault("stickman_x", 0.48 if index % 2 == 0 else 0.52)
         out.setdefault("stickman_end_x", 0.52 if index % 2 == 0 else 0.48)
-    elif matched_anim in _LOCOMOTION_UP_ANIMS or has_kw(low, ("bay lên", "leo lên", "rising up", "ascending")):
+    elif matched_anim in _LOCOMOTION_UP_ANIMS or _is_actor_flight(low) or has_kw(low, ("leo lên", "rising up", "ascending")):
         out["stickman_y"] = 0.74
         out["stickman_end_y"] = 0.32
     elif matched_anim in ("jump_leap", "backflip_spin") and "stickman_x" not in out:
@@ -384,7 +417,9 @@ def parse_director_cues_from_script(scene: dict, index: int = 0) -> dict:
     # Coastal: lock ONLY on explicit shore/island/cliff phrases (a vague "sea"
     # or "sand" mention must not lock), and never for underwater scenes —
     # diving stays underwater even when the narration mentions the shore.
-    elif has_kw(low, ("bờ biển", "bãi biển", "bãi cát", "hòn đảo", "vách đá", "vịnh biển", "bờ cát", "island shore", "sandy beach", "tropical beach", "sea cliff", "rocky cliff", "ocean cliff", "on the beach", "by the shore", "seaside cliff")) and not has_kw(low, ("dưới nước", "underwater", "đáy biển", "lặn", "submerged", "under the water", "beneath the water", "below the surface", "dive under", "diving under", "lặn xuống", "dưới mặt nước", "chìm dưới nước")):
+    # Fidelity: bare "vách đá" (cliff) / "hòn đảo" (island) must not lock a
+    # beach — volcanic cliffs and floating islands are not shores.
+    elif has_kw(low, ("bờ biển", "bãi biển", "bãi cát", "vịnh biển", "bờ cát", "island shore", "sandy beach", "tropical beach", "sea cliff", "rocky cliff", "ocean cliff", "on the beach", "by the shore", "seaside cliff")) and not has_kw(low, ("dưới nước", "underwater", "đáy biển", "lặn", "submerged", "under the water", "beneath the water", "below the surface", "dive under", "diving under", "lặn xuống", "dưới mặt nước", "chìm dưới nước")):
         scene["world_theme"] = "nature_park"
         scene["_locked_theme"] = True
 
@@ -556,6 +591,10 @@ def auto_direct_cameras(scenes: list[dict]) -> list[dict]:
             matched_organ, matched_dive = cur_th, theme_dive_map[cur_th]
         elif not sc.get("_locked_theme") and sc.get("shot_type") not in ("over_the_shoulder", "silhouette_backlit"):
             for org_theme, dive_tr, kws in _ANATOMY_WORLD_TRIGGERS:
+                # Fidelity: "lava veins" are geology, not blood vessels —
+                # never dive into the bloodstream on a lava-vein cue alone.
+                if org_theme == "bloodstream" and has_kw(full_txt, ("lava vein", "lava veins", "glowing veins")) and not has_kw(full_txt, ("blood", "mạch máu", "hồng cầu")):
+                    continue
                 if has_kw(full_txt, kws):
                     matched_organ, matched_dive = org_theme, dive_tr
                     break
@@ -593,7 +632,7 @@ def auto_direct_cameras(scenes: list[dict]) -> list[dict]:
         # In-scene A->B movement when action or narration describes locomotion
         act_desc = str(sc.get("action_description") or sc.get("visual_action") or "")
         loco_anims = ("run_fast", "walk_casual", "walk_stagger", "walk_sneak", "jump_leap", "backflip_spin", "fly_sky", "swim_tread", "crawl_ground", "climb_ladder", "fall_tumble")
-        if anim in loco_anims or has_kw(f"{act_desc} {narr}", ("walk", "footstep", "step out", "soar", "fly", "running", "sprint", "chase", "cross", "leap", "sneak", "crawl", "climb", "stagger", "đi bộ", "bước", "lảo đảo", "chạy", "bay", "lao", "nhảy", "rón rén", "leo", "bò")):
+        if anim in loco_anims or has_kw(f"{act_desc} {narr}", ("walk", "footstep", "step out", "running", "sprint", "chase", "cross", "leap", "sneak", "crawl", "climb", "stagger", "đi bộ", "bước", "lảo đảo", "chạy", "lao", "nhảy", "rón rén", "leo", "bò")) or _is_actor_flight(f"{act_desc} {narr}"):
             if not sc.get("_locked_shot"):
                 sc["shot_type"] = "tracking"
             if sc.get("stickman_end_x") is None or abs(float(sc.get("stickman_end_x", 0.5)) - float(sc.get("stickman_x", 0.5))) < 0.02:
@@ -609,7 +648,7 @@ def auto_direct_cameras(scenes: list[dict]) -> list[dict]:
                     sc["facing"] = "side_right"
                 elif sx1 < sx0 - 0.04:
                     sc["facing"] = "side_left"
-            if anim in ("fly_sky", "climb_ladder") or has_kw(f"{act_desc} {narr}", ("soar", "fly", "altitude", "bay", "leo lên")):
+            if anim in ("fly_sky", "climb_ladder") or _is_actor_flight(f"{act_desc} {narr}") or has_kw(f"{act_desc} {narr}", ("altitude", "leo lên")):
                 sc["stickman_y"] = 0.70
                 sc["stickman_end_y"] = 0.34
             elif anim in ("freefall", "fall_tumble"):
@@ -839,6 +878,21 @@ def parse_shot_intent(block_text: str, shot_type: Optional[str] = None) -> dict:
     _creature_eyes = any(k in text for k in ("quái", "monster", "sinh vật", "robot", "rồng",
                                             "dragon", "bóng đen", "dưới lớp băng", "under the ice",
                                             "thực thể", "hologram", "ghost", "demon", "ác quỷ"))
+    # QA Round 3: a looming fire dragon / glowing time crystal is the
+    # subject even when the cue also names a generic monster/entity.
+    # Bare "rồng" in "ánh lửa rồng" (dragon fire reflected in a human's
+    # eyes) must NOT win: the dragon keywords require the dragon itself
+    # to loom/fly/breathe. "dragonfly" is excluded from bare "dragon".
+    _dragon = any(k in text for k in ("rồng lửa", "con rồng", "fire dragon",
+                                     "fire-breathing dragon", "giant dragon",
+                                     "rồng bay", "dragon soaring")) or (
+        "dragon" in text and "dragonfly" not in text and any(
+            k in text for k in ("khổng lồ", "giant", "looming", "towering",
+                                "phun lửa", "breathes fire", "breathing fire", "sừng sững")))
+    _crystal = any(k in text for k in ("tinh thể thời gian", "time crystal",
+                                       "tinh thể", "glowing crystal"))
+    # Fidelity: bare "pha lê" (a crystal dome / crystal architecture) is not
+    # a time-crystal object and must not summon the time_crystal hero.
     _breath_only = (
         any(k in text for k in ("hơi thở", "breath", "phả ra", "thở ra", "frosty breath"))
         and not any(k in text for k in ("lửa", "cháy", "núi lửa", "bốc khói", "ống khói",
@@ -860,7 +914,7 @@ def parse_shot_intent(block_text: str, shot_type: Optional[str] = None) -> dict:
         # Walking / travelling on foot: the actor's movement is the subject.
         # No hero prop — a nearby chest must not win the shot.
         subject, hero_prop = "walking", None
-    elif any(k in text for k in ("thực thể", "formless", "entity", "vươn lên từ kho", "vươn lên từ đống", "looming entity", "shadow entity", "thực thể ma")):
+    elif any(k in text for k in ("thực thể", "formless", "entity", "vươn lên từ kho", "vươn lên từ đống", "looming entity", "shadow entity", "thực thể ma")) and not _dragon and not _crystal:
         # A formless / looming entity rising from the treasure: the entity
         # is the subject; "kho báu" in the same cue must not win as chest.
         subject, hero_prop = "entity", "monster_silhouettes"
@@ -902,6 +956,13 @@ def parse_shot_intent(block_text: str, shot_type: Optional[str] = None) -> dict:
         # NOTE: bare "kiếm" is deliberately NOT a keyword — "tìm kiếm"
         # (search) would false-match it.
         subject, hero_prop = "sword", "fire_sword"
+    elif _dragon:
+        # QA Round 3: the fire dragon is its own hero (fire_dragon),
+        # never the generic black monster silhouette.
+        subject, hero_prop = "dragon", "fire_dragon"
+    elif _crystal:
+        # QA Round 3: a glowing time crystal is its own hero.
+        subject, hero_prop = "crystal", "time_crystal"
     elif any(k in text for k in ("quái vật", "bầy quái", "quái thú", "monster", "monsters", "hàm răng nanh", "răng nanh", "fangs", "glowing crimson jaws")):
         # Phase 7: monsters BEFORE chest/stone, AFTER eyes — S08 also
         # mentions a mound of gold ("đống vàng" would win as chest).
@@ -934,7 +995,7 @@ def parse_shot_intent(block_text: str, shot_type: Optional[str] = None) -> dict:
             subject, hero_prop = "eyes", None
 
     # Framing: parsed shot_type wins; keywords only refine macro/top-down/low.
-    small_prop = hero_prop in ("torn_map", "bone_hand_lock", "spike_trap", "curse_tablet", "glowing_eyes")
+    small_prop = hero_prop in ("torn_map", "bone_hand_lock", "spike_trap", "curse_tablet", "glowing_eyes", "time_crystal")
     if shot in ("bird_eye_down", "high_angle") or any(k in text for k in ("từ trên cao", "nhìn xuống", "bird", "overhead", "top-down", "top down", "aerial", "tít trên cao")):
         framing = "top_down"
     elif shot in ("worm_eye_up", "low_angle") or any(k in text for k in ("sát đất", "ngước lên", "low angle", "low-angle", "worm")):
@@ -1486,7 +1547,7 @@ def _infer_best_theme(raw_theme: str, bg_desc: str, narration: str, title: str =
         # like "abandoned", "castle", "corridor", "antique" used to hijack pirate
         # / adventure scenes into haunted_mansion.
         ("haunted_mansion", ("mansion", "haunted", "floorboards", "creaking", "vanity mirror", "spectral", "ghost", "whispers", "bricked over", "attic", "rotting floorboards", "biệt thự", "nhà hoang", "ma ám", "ván sàn", "hành lang tối")),
-        ("human_body_inside", ("bloodstream", "red blood", "artery", "veins", "inside your body", "digestive", "organs", "mạch máu", "bên trong cơ thể")),
+        ("human_body_inside", ("bloodstream", "red blood", "artery", "blood veins", "inside your body", "digestive", "organs", "mạch máu", "bên trong cơ thể")),
         ("forest_jungle", ("jungle", "rainforest", "wilderness", "vines", "swamp", "prehistoric", "dinosaur", "t-rex", "pterodactyl", "fern", "rock crevice", "rừng rậm", "hoang dã", "tiền sử", "khủng long", "dương xỉ", "hốc đá", "hốc cây")),
         ("bank_vault", ("bank vault", "gold bullion", "federal reserve", "inflation", "money printer", "két sắt", "ngân hàng", "lạm phát")),
         ("courtroom_trial", ("courtroom", "judge", "verdict", "lawsuit", "jury", "trial", "tòa án", "thẩm phán", "xét xử")),
@@ -1520,7 +1581,10 @@ def _infer_best_theme(raw_theme: str, bg_desc: str, narration: str, title: str =
         # nature_park/city_street so a shore scene is not swallowed by a generic
         # "forest"/"street" keyword. Maps to nature_park (closest preset); the
         # offline world recipe draws the actual sand/sea/cliff geometry.
-        ("nature_park", ("shoreline", "island shore", "sea shore", "sandy beach", "tropical beach", "beach", "seaside cliff", "rocky cliff", "sea cliff", "ocean cliff", "cove", "bờ biển", "bãi biển", "bãi cát", "hòn đảo", "vách đá", "vịnh biển")),
+        # Fidelity: bare "vách đá" (cliff) / "hòn đảo" (island) alone must NOT
+        # force a beach — a volcanic cliff or a floating island is not a
+        # shore. Only explicit shore phrases lock the coast here.
+        ("nature_park", ("shoreline", "island shore", "sea shore", "sandy beach", "tropical beach", "beach", "seaside cliff", "rocky cliff", "sea cliff", "ocean cliff", "cove", "bờ biển", "bãi biển", "bãi cát", "vịnh biển")),
         ("volcano_lava", ("volcano", "lava", "magma", "eruption", "núi lửa", "dung nham")),
         ("arctic_snow", ("arctic", "glacier", "iceberg", "blizzard", "antarctica", "bắc cực", "nam cực", "bão tuyết", "frozen", "ice tower", "ice city", "aurora", "thành phố băng", "băng giá")),
         ("ancient_ruins", ("pyramid", "pharaoh", "egypt", "sphinx", "ancient temple", "kim tự tháp", "ai cập", "đền cổ")),
@@ -1529,7 +1593,10 @@ def _infer_best_theme(raw_theme: str, bg_desc: str, narration: str, title: str =
         # no castle theme preset; ancient_ruins (stone temple) is the
         # closest existing preset, and the offline castle recipe still
         # draws the actual castle when it matches.
-        ("ancient_ruins", ("castle", "medieval", "throne", "knight", "dragon", "lâu đài", "hiệp sĩ", "rồng", "cung điện", "pháo đài", "drawbridge", "cầu kéo")),
+        # Fidelity: bare "dragon"/"rồng" (a cloud dragon, a sky dragon)
+        # is NOT medieval — it only counts with castle context, which the
+        # castle/medieval/throne/knight keywords below already provide.
+        ("ancient_ruins", ("castle", "medieval", "throne", "knight", "lâu đài", "hiệp sĩ", "cung điện", "pháo đài", "drawbridge", "cầu kéo")),
         ("gym_fitness", ("gym", "workout", "treadmill", "dumbbell", "barbell", "phòng tập", "tập gym", "nâng tạ")),
         ("subway_train", ("subway", "metro train", "train station", "tàu điện", "nhà ga")),
         ("rooftop_skyline", ("rooftop", "skyscraper roof", "sân thượng")),
@@ -1702,12 +1769,21 @@ def infer_story_staging(scene: dict, topic: str = "", premise: Optional[str] = N
     elif choreo.get("stickman_anim") in ("freefall", "fall_tumble", "backflip_spin", "jump_leap", "walk_casual", "walk_sneak", "crawl_ground", "climb_ladder", "hero_landing", "kneel_plead", "sit_think", "kick_attack", "punch_combo", "dodge_lean", "pose_arms_crossed", "pose_victory_v"):
         scene["stickman_anim"] = choreo["stickman_anim"]
 
+    # Fidelity: bare "rơi" must not force freefall — rocks/debris falling
+    # (or falling UPWARD, "rơi ngược lên trời") are not the actor falling.
+    # Only downward/actor falling cues count here.
+    _debris_fall = bool(re.search(
+        r"(tảng đá|đá|mảnh|cành lá|đất đá|rocks?|stones?|debris).{0,20}(rơi|fall)"
+        r"|rơi (ngược|lên|tứ tung)|falling (up|upward|upwards)",
+        narr.lower()))
+    _fall_down = has_kw(narr, ("fall", "fell", "falling", "winds", "atmosphere",
+                               "rơi tự do", "rơi xuống", "lao xuống", "đang rơi"))
     if has_kw(narr, ("plunge", "freefall", "terminal velocity", "plummet", "hurtling", "downward", "downwards", "rushing wind", "air resistance", "rơi tự do", "lao xuống")) and not has_kw(narr, ("stand up", "landed", "đứng dậy")):
         if scene.get("stickman_anim") != "fall_tumble":
             scene["stickman_anim"] = "freefall"
         scene["stickman_y"] = 0.28
         scene["stickman_end_y"] = 0.76
-    elif scene.get("world_theme") == "sky_clouds" and (is_fall_ep or has_kw(narr, ("fall", "fell", "falling", "winds", "atmosphere", "rơi"))) and scene.get("stickman_anim") not in ("none", "fly_sky", "trip_fall", "fall_tumble"):
+    elif scene.get("world_theme") == "sky_clouds" and (is_fall_ep or _fall_down) and not _debris_fall and scene.get("stickman_anim") not in ("none", "fly_sky", "trip_fall", "fall_tumble"):
         scene["stickman_anim"] = "freefall"
         scene["stickman_y"] = 0.28
         scene["stickman_end_y"] = 0.76

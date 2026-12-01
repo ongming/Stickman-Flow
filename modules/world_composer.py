@@ -555,7 +555,10 @@ def infer_offline_world_recipe(scene: dict, topic: str = "") -> Optional[dict]:
     # mentioning "cave" in passing must not become a cave interior, and a beach
     # treasure scene must keep its sand + sea). Deck scenes already matched 1b
     # above; underwater scenes are excluded so diving stays underwater.
-    if has_kw(txt, ("beach", "shore", "shoreline", "island", "seaside", "sea cliff", "rocky cliff", "ocean cliff", "cove", "bờ biển", "bãi biển", "bãi cát", "hòn đảo", "vách đá", "vịnh biển")) and not has_kw(scene_txt, ("underwater", "submerged", "dưới nước", "đáy biển", "on deck", "boong tàu")):
+    # Fidelity: bare "vách đá" (cliff) must NOT force a beach recipe — a
+    # volcanic cliff or a valley cliff is not a shore. Only explicit shore
+    # phrases (or island + shore evidence) may trigger the sand/sea recipe.
+    if has_kw(txt, ("beach", "shore", "shoreline", "island", "seaside", "sea cliff", "rocky cliff", "ocean cliff", "cove", "bờ biển", "bãi biển", "bãi cát", "hòn đảo", "vịnh biển")) and not has_kw(scene_txt, ("underwater", "submerged", "dưới nước", "đáy biển", "on deck", "boong tàu")):
         if has_kw(txt, ("sunset", "dusk", "golden hour", "hoàng hôn")):
             shore_sky = "golden_sunset"
         elif has_kw(txt, ("night", "midnight", "moonlit", "ban đêm", "nửa đêm")):

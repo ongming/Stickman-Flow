@@ -307,8 +307,9 @@
       dy = -6 * Math.abs(Math.sin(t * 3.0));
       headTilt = -0.08 + 0.05 * Math.sin(t * 3.0);
       lSh = 2.15; lEl = 2.55;
-      rSh = -0.85 + 0.08 * Math.sin(t * 5.0);
-      rEl = -1.52 + 0.08 * Math.sin(t * 5.0);
+      // QA Round 3: point, don't wave (mirrors Python compute_pose).
+      rSh = -0.35 + 0.05 * Math.sin(t * 5.0);
+      rEl = -0.18 + 0.05 * Math.sin(t * 5.0);
       stringSwing = 0.12 * Math.sin(t * 4.0);
     } else if (anim === "hungry_clutch") {
       eyeMode = "dizzy";

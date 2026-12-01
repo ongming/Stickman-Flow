@@ -781,6 +781,8 @@ _HERO_ALIAS_QUERY_WORDS = {
     "glowing_eyes": ("eye", "eyes"),
     "captain_face": ("captain", "face"),
     "treasure_chest": ("chest", "treasure", "gold", "coin"),
+    "fire_dragon": ("dragon", "rồng"),
+    "time_crystal": ("crystal", "tinh thể"),
 }
 
 # Subjects whose shot is carried by the actor / the fx overlay: any stray
@@ -1108,7 +1110,7 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
             + f'<path d="M{x - 300 * s:.0f},{y + 260 * s:.0f} L{x + 300 * s:.0f},{y + 260 * s:.0f}" stroke="#fde047" stroke-width="6" stroke-linecap="round"/>'
         )
         return _hero_group("treasure_chest", int(660 * s), inner), int(660 * s)
-    if hero_prop in ("skull_island", "island_wide"):
+    if hero_prop == "skull_island":
         x, y = cx, cy
         name = hero_prop
         inner = (
@@ -1130,6 +1132,25 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
             + f'<path d="M{x - 430 * s:.0f},{y + 250 * s:.0f} Q{x - 200 * s:.0f},{y + 205 * s:.0f} {x},{y + 250 * s:.0f} T{x + 430 * s:.0f},{y + 250 * s:.0f}" fill="none" stroke="#e0f2fe" stroke-width="7" stroke-linecap="round"/>'
         )
         return _hero_group(name, int(720 * s), inner), int(720 * s)
+    if hero_prop == "island_wide":
+        # Fidelity: a generic / deserted island is NOT a skull island. The
+        # old shared branch drew the skull rock for both names. island_wide
+        # now draws a plain sand island with a palm tree; skull_island
+        # keeps the skull rock above. Same group width (720) as before.
+        x, y = cx, cy
+        inner = (
+            f'<polygon points="{x - 360 * s:.0f},{y + 120 * s:.0f} {x - 300 * s:.0f},{y - 60 * s:.0f} {x - 120 * s:.0f},{y - 150 * s:.0f} {x + 140 * s:.0f},{y - 140 * s:.0f} {x + 320 * s:.0f},{y - 40 * s:.0f} {x + 360 * s:.0f},{y + 80 * s:.0f} {x + 180 * s:.0f},{y + 240 * s:.0f} {x - 180 * s:.0f},{y + 250 * s:.0f}" fill="#e7c07a" stroke="{INK}" stroke-width="7"/>'
+            f'<ellipse cx="{x - 120 * s:.0f}" cy="{y - 60 * s:.0f}" rx="{150 * s:.0f}" ry="{70 * s:.0f}" fill="#f0d49a" stroke="{INK}" stroke-width="5"/>'
+            f'<path d="M{x + 180 * s:.0f},{y - 120 * s:.0f} Q{x + 170 * s:.0f},{y - 300 * s:.0f} {x + 200 * s:.0f},{y - 400 * s:.0f}" fill="none" stroke="#78350f" stroke-width="13" stroke-linecap="round"/>'
+            + "".join(
+                f'<path d="M{x + 200 * s:.0f},{y - 400 * s:.0f} Q{x + 200 + dx * s:.0f},{y - 470 * s:.0f} {x + 200 + dx2 * s:.0f},{y - 430 * s:.0f}" fill="none" stroke="#16a34a" stroke-width="10" stroke-linecap="round"/>'
+                for dx, dx2 in ((-110, -170), (100, 170), (0, -20))
+            )
+            + f'<ellipse cx="{x - 250 * s:.0f}" cy="{y + 150 * s:.0f}" rx="{90 * s:.0f}" ry="{70 * s:.0f}" fill="#9ca3af" stroke="{INK}" stroke-width="5"/>'
+            + f'<ellipse cx="{x}" cy="{y + 265 * s:.0f}" rx="{380 * s:.0f}" ry="{38 * s:.0f}" fill="#e7c07a" fill-opacity="0.55"/>'
+            + f'<path d="M{x - 430 * s:.0f},{y + 250 * s:.0f} Q{x - 200 * s:.0f},{y + 205 * s:.0f} {x},{y + 250 * s:.0f} T{x + 430 * s:.0f},{y + 250 * s:.0f}" fill="none" stroke="#e0f2fe" stroke-width="7" stroke-linecap="round"/>'
+        )
+        return _hero_group("island_wide", int(720 * s), inner), int(720 * s)
     if hero_prop == "spike_trap":
         x, y = cx, cy
         spikes = ""
@@ -1288,6 +1309,79 @@ def _hero_fragment(hero_prop: str, cx: float, cy: float, s: float, rng: random.R
             + f'<polygon points="{x + 380 * s:.0f},{y + 300 * s:.0f} {x + 410 * s:.0f},{y + 230 * s:.0f} {x + 440 * s:.0f},{y + 300 * s:.0f}" fill="#e2e8f0" stroke="{INK}" stroke-width="4"/>'
         )
         return _hero_group("monster_silhouettes", int(880 * s), inner), int(880 * s)
+    if hero_prop == "fire_dragon":
+        # QA Round 3: a real dragon, not the generic black monster
+        # silhouette. Green scaled body, red bat wings, horned head
+        # with fangs, and orange fire breath — each part a different
+        # colour so the dragon cannot be mistaken for a monster blob.
+        x, y = cx, cy
+        wings = (
+            f'<polygon points="{x - 40 * s:.0f},{y - 120 * s:.0f} {x - 330 * s:.0f},{y - 420 * s:.0f} {x - 260 * s:.0f},{y - 180 * s:.0f} {x - 430 * s:.0f},{y - 300 * s:.0f} {x - 300 * s:.0f},{y - 60 * s:.0f}" fill="#dc2626" stroke="{INK}" stroke-width="6" stroke-linejoin="round"/>'
+            f'<polygon points="{x + 40 * s:.0f},{y - 120 * s:.0f} {x + 330 * s:.0f},{y - 420 * s:.0f} {x + 260 * s:.0f},{y - 180 * s:.0f} {x + 430 * s:.0f},{y - 300 * s:.0f} {x + 300 * s:.0f},{y - 60 * s:.0f}" fill="#dc2626" stroke="{INK}" stroke-width="6" stroke-linejoin="round"/>'
+            f'<polyline points="{x - 40 * s:.0f},{y - 120 * s:.0f} {x - 260 * s:.0f},{y - 180 * s:.0f}" fill="none" stroke="{INK}" stroke-width="5"/>'
+            f'<polyline points="{x + 40 * s:.0f},{y - 120 * s:.0f} {x + 260 * s:.0f},{y - 180 * s:.0f}" fill="none" stroke="{INK}" stroke-width="5"/>'
+        )
+        tail = (
+            f'<path d="M{x - 90 * s:.0f},{y + 240 * s:.0f} Q{x - 260 * s:.0f},{y + 300 * s:.0f} {x - 330 * s:.0f},{y + 180 * s:.0f}" fill="none" stroke="#166534" stroke-width="{34 * s:.0f}" stroke-linecap="round"/>'
+            f'<polygon points="{x - 330 * s:.0f},{y + 180 * s:.0f} {x - 390 * s:.0f},{y + 140 * s:.0f} {x - 360 * s:.0f},{y + 210 * s:.0f}" fill="#dc2626" stroke="{INK}" stroke-width="5"/>'
+        )
+        fire = (
+            f'<path d="M{x + 165 * s:.0f},{y - 190 * s:.0f} L{x + 430 * s:.0f},{y - 260 * s:.0f} L{x + 430 * s:.0f},{y - 120 * s:.0f} Z" fill="#f97316" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+            f'<path d="M{x + 165 * s:.0f},{y - 185 * s:.0f} L{x + 370 * s:.0f},{y - 225 * s:.0f} L{x + 370 * s:.0f},{y - 155 * s:.0f} Z" fill="#fbbf24"/>'
+            f'<path d="M{x + 165 * s:.0f},{y - 180 * s:.0f} L{x + 290 * s:.0f},{y - 200 * s:.0f} L{x + 290 * s:.0f},{y - 160 * s:.0f} Z" fill="#fef08a"/>'
+        )
+        inner = (
+            f'<ellipse cx="{x}" cy="{y + 320 * s:.0f}" rx="{430 * s:.0f}" ry="{52 * s:.0f}" fill="#05070e" fill-opacity="0.55"/>'
+            + wings + tail
+            + f'<path d="M{x - 110 * s:.0f},{y + 300 * s:.0f} L{x - 90 * s:.0f},{y - 40 * s:.0f} Q{x},{y - 140 * s:.0f} {x + 90 * s:.0f},{y - 40 * s:.0f} L{x + 110 * s:.0f},{y + 300 * s:.0f} Z" fill="#166534" stroke="{INK}" stroke-width="7" stroke-linejoin="round"/>'
+            f'<path d="M{x - 55 * s:.0f},{y + 280 * s:.0f} L{x - 45 * s:.0f},{y - 20 * s:.0f} Q{x},{y - 80 * s:.0f} {x + 45 * s:.0f},{y - 20 * s:.0f} L{x + 55 * s:.0f},{y + 280 * s:.0f} Z" fill="#fde68a" stroke="{INK}" stroke-width="4"/>'
+            + "".join(
+                f'<path d="M{x - 70 * s:.0f},{yy:.0f} Q{x},{yy - 16 * s:.0f} {x + 70 * s:.0f},{yy:.0f}" fill="none" stroke="#14532d" stroke-width="5"/>'
+                for yy in (y - 20 * s, y + 60 * s, y + 140 * s, y + 220 * s)
+            )
+            + f'<polygon points="{x - 30 * s:.0f},{y - 120 * s:.0f} {x - 110 * s:.0f},{y - 210 * s:.0f} {x - 20 * s:.0f},{y - 160 * s:.0f}" fill="#166534" stroke="{INK}" stroke-width="6" stroke-linejoin="round"/>'
+            f'<polygon points="{x + 30 * s:.0f},{y - 120 * s:.0f} {x + 110 * s:.0f},{y - 210 * s:.0f} {x + 20 * s:.0f},{y - 160 * s:.0f}" fill="#166534" stroke="{INK}" stroke-width="6" stroke-linejoin="round"/>'
+            f'<polygon points="{x - 55 * s:.0f},{y - 150 * s:.0f} {x + 55 * s:.0f},{y - 150 * s:.0f} {x + 75 * s:.0f},{y - 250 * s:.0f} {x - 45 * s:.0f},{y - 250 * s:.0f}" fill="#166534" stroke="{INK}" stroke-width="6" stroke-linejoin="round"/>'
+            f'<path d="M{x - 60 * s:.0f},{y - 190 * s:.0f} Q{x},{y - 260 * s:.0f} {x + 165 * s:.0f},{y - 200 * s:.0f} L{x + 165 * s:.0f},{y - 130 * s:.0f} Q{x},{y - 170 * s:.0f} {x - 60 * s:.0f},{y - 130 * s:.0f} Z" fill="#166534" stroke="{INK}" stroke-width="6" stroke-linejoin="round"/>'
+            f'<polygon points="{x + 60 * s:.0f},{y - 235 * s:.0f} {x + 90 * s:.0f},{y - 300 * s:.0f} {x + 105 * s:.0f},{y - 230 * s:.0f}" fill="#fde68a" stroke="{INK}" stroke-width="4"/>'
+            f'<polygon points="{x - 60 * s:.0f},{y - 235 * s:.0f} {x - 90 * s:.0f},{y - 300 * s:.0f} {x - 105 * s:.0f},{y - 230 * s:.0f}" fill="#fde68a" stroke="{INK}" stroke-width="4"/>'
+            f'<ellipse cx="{x + 45 * s:.0f}" cy="{y - 190 * s:.0f}" rx="{22 * s:.0f}" ry="{16 * s:.0f}" fill="#fbbf24" stroke="{INK}" stroke-width="4"/>'
+            f'<circle cx="{x + 45 * s:.0f}" cy="{y - 190 * s:.0f}" r="{9 * s:.0f}" fill="#05070e"/>'
+            f'<polygon points="{x + 140 * s:.0f},{y - 155 * s:.0f} {x + 168 * s:.0f},{y - 150 * s:.0f} {x + 145 * s:.0f},{y - 128 * s:.0f}" fill="#f8fafc" stroke="{INK}" stroke-width="3"/>'
+            f'<polygon points="{x + 140 * s:.0f},{y - 138 * s:.0f} {x + 163 * s:.0f},{y - 132 * s:.0f} {x + 145 * s:.0f},{y - 112 * s:.0f}" fill="#f8fafc" stroke="{INK}" stroke-width="3"/>'
+            + fire
+            + f'<polygon points="{x - 110 * s:.0f},{y + 300 * s:.0f} {x - 140 * s:.0f},{y + 380 * s:.0f} {x - 90 * s:.0f},{y + 380 * s:.0f} {x - 60 * s:.0f},{y + 300 * s:.0f}" fill="#166534" stroke="{INK}" stroke-width="6"/>'
+            f'<polygon points="{x + 110 * s:.0f},{y + 300 * s:.0f} {x + 140 * s:.0f},{y + 380 * s:.0f} {x + 90 * s:.0f},{y + 380 * s:.0f} {x + 60 * s:.0f},{y + 300 * s:.0f}" fill="#166534" stroke="{INK}" stroke-width="6"/>'
+            f'<polyline points="{x - 130 * s:.0f},{y + 380 * s:.0f} {x - 110 * s:.0f},{y + 400 * s:.0f} {x - 90 * s:.0f},{y + 380 * s:.0f}" fill="none" stroke="#fde68a" stroke-width="6" stroke-linecap="round"/>'
+            f'<polyline points="{x + 130 * s:.0f},{y + 380 * s:.0f} {x + 110 * s:.0f},{y + 400 * s:.0f} {x + 90 * s:.0f},{y + 380 * s:.0f}" fill="none" stroke="#fde68a" stroke-width="6" stroke-linecap="round"/>'
+        )
+        return _hero_group("fire_dragon", int(900 * s), inner), int(900 * s)
+    if hero_prop == "time_crystal":
+        # QA Round 3: a faceted glowing time crystal on a stone
+        # pedestal, ringed by a clock-tick halo so it reads as TIME,
+        # not a generic gem. Emerald facets + bright core + sparkles.
+        x, y = cx, cy
+        ticks = "".join(
+            f'<line x1="{x + 300 * s * math.cos(a):.0f}" y1="{y - 40 * s + 300 * s * math.sin(a):.0f}" x2="{x + 340 * s * math.cos(a):.0f}" y2="{y - 40 * s + 340 * s * math.sin(a):.0f}" stroke="#a7f3d0" stroke-width="{7 * s:.0f}" stroke-linecap="round"/>'
+            for a in (0, math.pi / 2, math.pi, 3 * math.pi / 2)
+        )
+        inner = (
+            f'<ellipse cx="{x}" cy="{y + 300 * s:.0f}" rx="{360 * s:.0f}" ry="{48 * s:.0f}" fill="#05070e" fill-opacity="0.45"/>'
+            f'<circle cx="{x}" cy="{y - 40 * s:.0f}" r="{300 * s:.0f}" fill="#34d399" fill-opacity="0.18"/>'
+            + ticks
+            + f'<polygon points="{x - 240 * s:.0f},{y + 300 * s:.0f} {x + 240 * s:.0f},{y + 300 * s:.0f} {x + 180 * s:.0f},{y + 180 * s:.0f} {x - 180 * s:.0f},{y + 180 * s:.0f}" fill="#475569" stroke="{INK}" stroke-width="7"/>'
+            f'<polygon points="{x - 200 * s:.0f},{y + 180 * s:.0f} {x + 200 * s:.0f},{y + 180 * s:.0f} {x + 150 * s:.0f},{y + 90 * s:.0f} {x - 150 * s:.0f},{y + 90 * s:.0f}" fill="#64748b" stroke="{INK}" stroke-width="6"/>'
+            f'<polygon points="{x},{y - 420 * s:.0f} {x + 150 * s:.0f},{y - 140 * s:.0f} {x + 90 * s:.0f},{y + 90 * s:.0f} {x - 90 * s:.0f},{y + 90 * s:.0f} {x - 150 * s:.0f},{y - 140 * s:.0f}" fill="#34d399" stroke="{INK}" stroke-width="7" stroke-linejoin="round"/>'
+            f'<polygon points="{x},{y - 420 * s:.0f} {x + 60 * s:.0f},{y - 140 * s:.0f} {x},{y + 90 * s:.0f} {x - 60 * s:.0f},{y - 140 * s:.0f}" fill="#6ee7b7" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+            f'<polygon points="{x},{y - 420 * s:.0f} {x + 150 * s:.0f},{y - 140 * s:.0f} {x + 90 * s:.0f},{y + 90 * s:.0f} {x},{y - 140 * s:.0f}" fill="#059669" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+            f'<ellipse cx="{x}" cy="{y - 140 * s:.0f}" rx="{52 * s:.0f}" ry="{70 * s:.0f}" fill="#ecfdf5" fill-opacity="0.9"/>'
+            f'<circle cx="{x}" cy="{y - 140 * s:.0f}" r="{30 * s:.0f}" fill="#ffffff"/>'
+            + "".join(
+                f'<polygon points="{px},{py - 26 * s:.0f} {px + 8 * s:.0f},{py - 8 * s:.0f} {px + 26 * s:.0f},{py:.0f} {px + 8 * s:.0f},{py + 8 * s:.0f} {px},{py + 26 * s:.0f} {px - 8 * s:.0f},{py + 8 * s:.0f} {px - 26 * s:.0f},{py:.0f} {px - 8 * s:.0f},{py - 8 * s:.0f}" fill="#a7f3d0"/>'
+                for px, py in ((x - 210 * s, y - 220 * s), (x + 210 * s, y - 260 * s), (x + 180 * s, y + 20 * s))
+            )
+        )
+        return _hero_group("time_crystal", int(680 * s), inner), int(680 * s)
     # Fallback: generic wide hero (cliff + sun) for unknown hero_prop values.
     x, y = cx, cy
     inner = (
