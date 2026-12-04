@@ -509,28 +509,28 @@ def _structure(body: str, trim: str, top: str, accent: str) -> str:
             f'<circle cx="100" cy="24" r="14" fill="#e2e8f0" fill-opacity="0.85" stroke="{INK}" stroke-width="3"/>'
             f'<circle cx="118" cy="12" r="9" fill="#e2e8f0" fill-opacity="0.7" stroke="{INK}" stroke-width="3"/>'
         )
-    shaft = (f'<polygon points="76,62 124,62 134,180 66,180" fill="{body}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
-             f'<line x1="72" y1="98" x2="128" y2="98" stroke="{INK}" stroke-width="3"/>'
-             f'<line x1="70" y1="134" x2="130" y2="134" stroke="{INK}" stroke-width="3"/>'
-             f'<rect x="90" y="106" width="20" height="26" rx="10" fill="{INK}"/>'
-             f'<path d="M88,180 L88,156 Q100,146 112,156 L112,180 Z" fill="{accent}" stroke="{INK}" stroke-width="4"/>')
+    shaft = (f'<polygon points="68,62 132,62 140,180 60,180" fill="{body}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+             f'<line x1="64" y1="98" x2="136" y2="98" stroke="{INK}" stroke-width="3"/>'
+             f'<line x1="62" y1="134" x2="138" y2="134" stroke="{INK}" stroke-width="3"/>'
+             f'<rect x="88" y="106" width="24" height="26" rx="10" fill="{INK}"/>'
+             f'<path d="M86,180 L86,156 Q100,146 114,156 L114,180 Z" fill="{accent}" stroke="{INK}" stroke-width="4"/>')
     if top == "spire":
-        crown = (f'<polygon points="62,64 138,64 100,12" fill="{trim}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+        crown = (f'<polygon points="54,64 146,64 100,12" fill="{trim}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
                  f'<line x1="100" y1="12" x2="100" y2="2" stroke="{INK}" stroke-width="3"/>')
     elif top == "clock":
-        crown = (f'<rect x="64" y="26" width="72" height="40" fill="{trim}" stroke="{INK}" stroke-width="5"/>'
-                 f'<polygon points="58,28 142,28 100,6" fill="{trim}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
-                 f'<circle cx="100" cy="46" r="15" fill="#fef3c7" stroke="{INK}" stroke-width="3"/>'
-                 f'<line x1="100" y1="46" x2="100" y2="36" stroke="{INK}" stroke-width="3" stroke-linecap="round"/>'
-                 f'<line x1="100" y1="46" x2="108" y2="49" stroke="{INK}" stroke-width="3" stroke-linecap="round"/>')
+        crown = (f'<rect x="56" y="26" width="88" height="40" fill="{trim}" stroke="{INK}" stroke-width="5"/>'
+                 f'<polygon points="50,28 150,28 100,6" fill="{trim}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+                 f'<circle cx="100" cy="46" r="17" fill="#fef3c7" stroke="{INK}" stroke-width="3"/>'
+                 f'<line x1="100" y1="46" x2="100" y2="34" stroke="{INK}" stroke-width="3" stroke-linecap="round"/>'
+                 f'<line x1="100" y1="46" x2="109" y2="49" stroke="{INK}" stroke-width="3" stroke-linecap="round"/>')
     elif top == "dome":
-        crown = (f'<path d="M64,62 Q100,6 136,62 Z" fill="{accent}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+        crown = (f'<path d="M56,62 Q100,6 144,62 Z" fill="{accent}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
                  f'<circle cx="100" cy="8" r="5" fill="{accent}" stroke="{INK}" stroke-width="3"/>')
     else:  # flat: crenellated parapet
-        crown = (f'<rect x="64" y="48" width="72" height="16" fill="{trim}" stroke="{INK}" stroke-width="5"/>'
-                 f'<rect x="64" y="34" width="16" height="16" fill="{trim}" stroke="{INK}" stroke-width="4"/>'
+        crown = (f'<rect x="56" y="48" width="88" height="16" fill="{trim}" stroke="{INK}" stroke-width="5"/>'
+                 f'<rect x="56" y="34" width="16" height="16" fill="{trim}" stroke="{INK}" stroke-width="4"/>'
                  f'<rect x="92" y="34" width="16" height="16" fill="{trim}" stroke="{INK}" stroke-width="4"/>'
-                 f'<rect x="120" y="34" width="16" height="16" fill="{trim}" stroke="{INK}" stroke-width="4"/>')
+                 f'<rect x="128" y="34" width="16" height="16" fill="{trim}" stroke="{INK}" stroke-width="4"/>')
     return shaft + crown
 
 
@@ -1118,14 +1118,14 @@ def _plan_symbol(canonical: str) -> str:
     # footprint on a map, and the plan builder drops it with a note
     # instead of drawing a placeholder square.
     if canonical in ("tower", "stone_tower", "cloud_tower"):
-        return (f'<rect x="62" y="62" width="76" height="76" fill="#94a3b8" stroke="{INK}" stroke-width="6"/>'
-                f'<polygon points="100,62 78,40 122,40" fill="#64748b" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
-                f'<circle cx="100" cy="100" r="14" fill="#f1f5f9" stroke="{INK}" stroke-width="3"/>')
+        return (f'<rect x="48" y="48" width="104" height="104" fill="#94a3b8" stroke="{INK}" stroke-width="6"/>'
+                f'<polygon points="100,48 72,26 128,26" fill="#64748b" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+                f'<circle cx="100" cy="100" r="18" fill="#f1f5f9" stroke="{INK}" stroke-width="3"/>')
     if canonical == "clock_tower":
-        return (f'<rect x="62" y="62" width="76" height="76" fill="#94a3b8" stroke="{INK}" stroke-width="6"/>'
-                f'<circle cx="100" cy="100" r="30" fill="#fef3c7" stroke="{INK}" stroke-width="5"/>'
-                f'<line x1="100" y1="100" x2="100" y2="80" stroke="{INK}" stroke-width="4" stroke-linecap="round"/>'
-                f'<line x1="100" y1="100" x2="116" y2="106" stroke="{INK}" stroke-width="4" stroke-linecap="round"/>')
+        return (f'<rect x="48" y="48" width="104" height="104" fill="#94a3b8" stroke="{INK}" stroke-width="6"/>'
+                f'<circle cx="100" cy="100" r="42" fill="#fef3c7" stroke="{INK}" stroke-width="5"/>'
+                f'<line x1="100" y1="100" x2="100" y2="72" stroke="{INK}" stroke-width="4" stroke-linecap="round"/>'
+                f'<line x1="100" y1="100" x2="122" y2="108" stroke="{INK}" stroke-width="4" stroke-linecap="round"/>')
     if canonical == "pillar":
         return (f'<rect x="72" y="72" width="56" height="56" fill="#d6c29f" stroke="{INK}" stroke-width="6"/>'
                 f'<circle cx="100" cy="100" r="14" fill="#c08e44" stroke="{INK}" stroke-width="3"/>')
@@ -1154,8 +1154,8 @@ def _plan_symbol(canonical: str) -> str:
                 f'<circle cx="58" cy="94" r="5" fill="{INK}"/>')
     if canonical == "herd":
         return "".join(
-            f'<ellipse cx="{cx}" cy="{cy}" rx="20" ry="13" fill="#16a34a" stroke="{INK}" stroke-width="4"/>'
-            for cx, cy in ((100, 78), (62, 108), (138, 108), (76, 138), (124, 138)))
+            f'<ellipse cx="{cx}" cy="{cy}" rx="29" ry="18" fill="#16a34a" stroke="{INK}" stroke-width="4"/>'
+            for cx, cy in ((100, 66), (50, 102), (150, 102), (66, 142), (134, 142)))
     if canonical == "flock":
         return "".join(
             f'<path d="M{cx - 14},{cy} Q{cx},{cy - 10} {cx},{cy} Q{cx},{cy - 10} {cx + 14},{cy}" fill="none" stroke="{INK}" stroke-width="4" stroke-linecap="round"/>'
@@ -1207,15 +1207,15 @@ def _plan_symbol(canonical: str) -> str:
         return (f'<polygon points="100,46 140,84 118,154 82,154 60,84" fill="#38bdf8" stroke="{INK}" stroke-width="6" stroke-linejoin="round"/>'
                 f'<polygon points="100,46 140,84 100,102 60,84" fill="#7dd3fc" stroke="{INK}" stroke-width="3"/>')
     if canonical == "lake":
-        return (f'<ellipse cx="100" cy="100" rx="76" ry="46" fill="#d6c29f" stroke="{INK}" stroke-width="6"/>'
-                f'<ellipse cx="100" cy="100" rx="62" ry="36" fill="#38bdf8" stroke="{INK}" stroke-width="5"/>'
-                f'<path d="M58,96 Q100,86 142,96" fill="none" stroke="#e0f2fe" stroke-width="4" stroke-linecap="round"/>'
-                f'<path d="M70,112 Q100,104 130,112" fill="none" stroke="#e0f2fe" stroke-width="4" stroke-linecap="round"/>')
+        return (f'<ellipse cx="100" cy="100" rx="86" ry="54" fill="#d6c29f" stroke="{INK}" stroke-width="6"/>'
+                f'<ellipse cx="100" cy="100" rx="72" ry="44" fill="#38bdf8" stroke="{INK}" stroke-width="5"/>'
+                f'<path d="M48,96 Q100,84 152,96" fill="none" stroke="#e0f2fe" stroke-width="4" stroke-linecap="round"/>'
+                f'<path d="M60,114 Q100,104 140,114" fill="none" stroke="#e0f2fe" stroke-width="4" stroke-linecap="round"/>')
     if canonical == "cliff":
-        return (f'<polygon points="56,40 144,40 156,160 44,160" fill="#78716c" stroke="{INK}" stroke-width="6" stroke-linejoin="round"/>'
-                f'<path d="M50,76 Q100,64 150,76" fill="none" stroke="{INK}" stroke-width="3"/>'
-                f'<path d="M48,116 Q100,104 152,116" fill="none" stroke="{INK}" stroke-width="3"/>'
-                f'<polyline points="100,48 92,84 104,104 94,136" fill="none" stroke="{INK}" stroke-width="3"/>')
+        return (f'<polygon points="36,24 164,24 172,176 28,176" fill="#78716c" stroke="{INK}" stroke-width="6" stroke-linejoin="round"/>'
+                f'<path d="M32,64 Q100,52 168,64" fill="none" stroke="{INK}" stroke-width="3"/>'
+                f'<path d="M30,112 Q100,100 170,112" fill="none" stroke="{INK}" stroke-width="3"/>'
+                f'<polyline points="100,32 92,76 104,100 94,140" fill="none" stroke="{INK}" stroke-width="3"/>')
     # Sky objects (sun / sunset) deliberately have NO footprint glyph:
     # a sun has no footprint on a map, and the plan builder drops it
     # with a note instead of drawing a placeholder square.

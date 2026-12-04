@@ -42,7 +42,10 @@ Design (see the Stream A report for the full note):
     (c) ``shot_intent.framing`` vs ``shot_type`` (P2 wins; flag only).
     (d) hidden actor (``actor_mode`` / ``stickman_anim == "none"`` /
         ``show_actor is False``) vs a script beat that requires the
-        actor standing in the center of the frame.
+        actor standing in the center of the frame — plus the
+        hero-frame tension: framing/hero that would hide the actor
+        (the shared solver predicate) against a script that
+        choreographs the actor, flagged as a review warning.
     (e) ``hero_prop`` vs theme family — only for large environment-bound
         heroes, and only when the script never names the hero (an
         explicitly scripted juxtaposition is intentional).
@@ -54,7 +57,9 @@ Design (see the Stream A report for the full note):
     (g) a stored ``world_recipe``'s enclosure (interior shell / indoor
         architecture) vs the openness of ``bg_description`` — warning
         only, never auto-corrected (the F3 S07 interior-room-over-a-
-        storm-cloud case: the theme was right, the recipe was not).
+        storm-cloud case: the theme was right, the recipe was not);
+        the message names the recipe components that produced the
+        verdict, not just the shell.
 
 * Severity: ``severe`` is ONLY check (a) with strong foreground /
   midground evidence for a different place that has one canonical
@@ -620,6 +625,85 @@ def _is_hidden(scene: dict) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Shared hero-frame hide predicate (R3-C).
+#
+# This module is stdlib-only and imports nothing from ``modules``, so
+# it is the one place both the layout solver
+# (``cartoon_engine.resolve_hero_actor_adjustment``) and the contract
+# check (``_check_hidden_actor`` below) can import the predicate from
+# without an import cycle. The solver MUST call
+# :func:`hero_owns_frame_hides_actor` for its blanket-hide branch and
+# the contract MUST judge solver hiding through the same function:
+# two copies of the framing/hero rule drifted apart before (the
+# contract could not see solver hiding at all).
+#
+# The predicate is the OLD blanket rule with ONE correction: the
+# rule must read the script. ``action_description`` /
+# ``visual_action`` exist to choreograph the stickman, so any
+# non-empty text there is actor-presence evidence, whatever verb the
+# storyboard chose — "Freeze in awe" choreographs the actor freezing
+# even though no _ACTOR_VERB_CUES verb appears in it. Narration only
+# counts through the existing _ACTOR_VERB_CUES whole-word cues
+# (narration mostly describes the world/hero; a bare narration must
+# not veto the hide). ``director_cue`` is camera-plan text, not actor
+# choreography, and is deliberately not evidence here.
+# ---------------------------------------------------------------------------
+
+_HERO_OWNS_FRAME = frozenset({"captain_face", "glowing_eyes", "monster_silhouettes"})
+_HERO_HIDE_FRAMINGS = frozenset({"macro", "closeup", "silhouette"})
+
+
+def _has_actor_action_evidence(scene: dict) -> bool:
+    """True when the script choreographs the actor's presence.
+
+    Non-empty ``action_description`` / ``visual_action`` text is
+    evidence by field semantics (those fields choreograph the
+    stickman); narration counts only through the shared
+    ``_ACTOR_VERB_CUES`` vocabulary — no new keyword list.
+    """
+    if not isinstance(scene, dict):
+        return False
+    for key in ("action_description", "visual_action"):
+        if str(scene.get(key) or "").strip():
+            return True
+    return _has_kw(str(scene.get("narration") or ""), _ACTOR_VERB_CUES)
+
+
+def _hero_frame_gate(scene: dict) -> bool:
+    """True when framing/hero alone would hide the actor (no script read).
+
+    Mirrors the solver's pinned order: the silhouette-entity shrink
+    rule precedes the hide rule, so a silhouette entity shot never
+    satisfies the gate. ``force_actor_visible`` and a missing hero
+    also fail the gate, exactly as in the solver's early returns.
+    """
+    if not isinstance(scene, dict) or scene.get("force_actor_visible"):
+        return False
+    intent = _intent(scene)
+    hero_prop = str(intent.get("hero_prop") or "").strip().lower()
+    if not hero_prop:
+        return False
+    framing = str(intent.get("framing") or "medium").lower()
+    subject = str(intent.get("subject") or "")
+    if framing == "silhouette" and (hero_prop == "monster_silhouettes" or subject == "entity"):
+        return False
+    return framing in _HERO_HIDE_FRAMINGS or hero_prop in _HERO_OWNS_FRAME
+
+
+def hero_owns_frame_hides_actor(scene: dict) -> bool:
+    """The solver's blanket-hide decision for one scene.
+
+    True only when the hero owns the frame AND the script carries no
+    actor-action evidence. Pure: reads the scene, never mutates it.
+    With no action text at all (the intent-only fixtures the Phase 8
+    and JS-parity pins use) this is exactly the old rule; with a
+    choreographed action it is False and the solver falls through to
+    the geometry path, which never blanket-hides.
+    """
+    return _hero_frame_gate(scene) and not _has_actor_action_evidence(scene)
+
+
+# ---------------------------------------------------------------------------
 # Individual checks. Each returns a list of conflict dicts.
 # ---------------------------------------------------------------------------
 
@@ -781,12 +865,21 @@ def _check_recipe_bg(scene: dict) -> list[dict]:
         return []
     shell = str(recipe.get("shell") or "").strip().lower()
     arch = [str(m).strip().lower() for m in (recipe.get("arch_modules") or [])]
+    # enclosed_components: the recipe components that actually produced
+    # the verdict, in the order they are counted below. The message
+    # MUST name these (not just the shell): an open shell flipped to
+    # "enclosed" by its floor/arch components is not a shell problem,
+    # and telling the reader to fix the shell sends them to the one
+    # field that was already right.
+    enclosed_components: list[str] = []
     if shell in _RECIPE_ENCLOSED_SHELLS:
         recipe_side = "enclosed"
+        enclosed_components.append(f"shell={shell}")
     elif shell in _RECIPE_OPEN_SHELLS:
         recipe_side = "open"
     elif sum(1 for m in arch if m in _RECIPE_INDOOR_ARCH) >= 2:
         recipe_side = "enclosed"
+        enclosed_components = [f"arch={m}" for m in arch if m in _RECIPE_INDOOR_ARCH]
     else:
         return []
     if recipe_side == "open":
@@ -801,16 +894,20 @@ def _check_recipe_bg(scene: dict) -> list[dict]:
         # enclosed components, and two or more of them make the
         # recipe enclosed whatever the shell says. One enclosed
         # component alone (a lone column in a plaza) stays legal.
-        enclosed_components = 0
+        _counted: list[str] = []
         _enclosed_floors = frozenset({
             "stone_brick", "stone", "marble", "wood_planks",
             "wood", "tile", "carpet",
         })
-        if str(recipe.get("floor_mat") or "").strip().lower() in _enclosed_floors:
-            enclosed_components += 1
-        if str(recipe.get("wall_mat") or "").strip().lower() not in ("", "none"):
-            enclosed_components += 1
-        enclosed_components += sum(1 for m in arch if m in _RECIPE_INDOOR_ARCH)
+        _floor = str(recipe.get("floor_mat") or "").strip().lower()
+        if _floor in _enclosed_floors:
+            _counted.append(f"floor_mat={_floor}")
+        _wall = str(recipe.get("wall_mat") or "").strip().lower()
+        if _wall not in ("", "none"):
+            _counted.append(f"wall_mat={_wall}")
+        for m in arch:
+            if m in _RECIPE_INDOOR_ARCH:
+                _counted.append(f"arch={m}")
         focal = recipe.get("focal_props") or []
         if isinstance(focal, list):
             for fp in focal:
@@ -818,10 +915,11 @@ def _check_recipe_bg(scene: dict) -> list[dict]:
                     continue
                 slot = str(fp.get("slot") or "").lower()
                 if "wall" in slot or "ceiling" in slot:
-                    enclosed_components += 1
+                    _counted.append(f"focal_slot={slot}")
                     break
-        if enclosed_components >= 2:
+        if len(_counted) >= 2:
             recipe_side = "enclosed"
+            enclosed_components = _counted
     bg = str(scene.get("bg_description") or scene.get("background") or "")
     segments = _split_bg_segments(bg)
     place_text = segments["fgmg"] + " " + segments["background"]
@@ -841,7 +939,8 @@ def _check_recipe_bg(scene: dict) -> list[dict]:
         "message": (
             f"recipe_bg: world_recipe shell={shell or 'none'} draws an {recipe_side} "
             f"place but bg_description describes an {bg_side} place "
-            f"(arch_modules={','.join(arch) or 'none'})"
+            f"(enclosed_components={','.join(enclosed_components) or 'none'}; "
+            f"arch_modules={','.join(arch) or 'none'})"
         ),
     }]
 
@@ -968,6 +1067,36 @@ def _check_hidden_actor(scene: dict) -> list[dict]:
                     "the actor is visible in this shot"
                 ),
             })
+    # Solver hiding, through the SHARED predicate: the framing/hero
+    # gate would hide the actor, but the script choreographs the
+    # actor's presence. Post-fix the solver itself does NOT hide such
+    # a scene (the shared predicate vetoes on action evidence and the
+    # geometry path keeps the actor, possibly shrunk/displaced beside
+    # a frame-owning hero) — so this is a tension warning for review,
+    # not a claim that the actor is absent: hero and actor are both
+    # choreographed into one frame and their balance needs a human
+    # look. It fires only when the actor is not hidden by an explicit
+    # mechanism above; that branch owns explicitly-hidden shots.
+    if not _is_hidden(scene) and _hero_frame_gate(scene) and _has_actor_action_evidence(scene):
+        intent_gate = _intent(scene)
+        framing = str(intent_gate.get("framing") or "").lower()
+        hero_prop = str(intent_gate.get("hero_prop") or "")
+        if str(scene.get("action_description") or "").strip():
+            evidence_field = "action_description"
+        elif str(scene.get("visual_action") or "").strip():
+            evidence_field = "visual_action"
+        else:
+            evidence_field = "narration"
+        conflicts.append({
+            "code": "hero_actor_tension",
+            "severity": "warning",
+            "message": (
+                f"hero_actor_tension: hero owns the frame (framing={framing}, "
+                f"hero_prop={hero_prop}) but the script choreographs the "
+                f"actor ({evidence_field}); the solver keeps the actor "
+                f"on the geometry path — review the hero/actor balance"
+            ),
+        })
     return conflicts
 
 

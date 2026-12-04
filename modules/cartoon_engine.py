@@ -19,7 +19,7 @@ from typing import Optional, Union
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
-from modules.shot_contract import prepare_render_scene
+from modules.shot_contract import hero_owns_frame_hides_actor, prepare_render_scene
 
 _logger = logging.getLogger(__name__)
 
@@ -214,12 +214,15 @@ def actor_stage_bbox(scene: dict, t: float = 0.75, dur: float = 1.5,
 # camera crop (hero bbox from the SVG placement solver, actor bbox from
 # the measured actor box, crop window from compute_crop_window) — not
 # from framing/hero-name heuristics. One deliberate piece of art
-# metadata remains: _HERO_OWNS_FRAME (face/entity portraits whose art
-# owns the frame; the actor in front of them reads as covering the
-# subject). Everything else is pure bbox geometry. Shots WITHOUT a hero
-# are carried by the actor and are never hidden. An explicit
-# force_actor_visible flag on the scene opts out.
-_HERO_OWNS_FRAME = frozenset({"captain_face", "glowing_eyes", "monster_silhouettes"})
+# metadata remains: the hero-frame set (face/entity portraits whose
+# art owns the frame; the actor in front of them reads as covering
+# the subject) now lives with the shared hide predicate in
+# shot_contract (_HERO_OWNS_FRAME there) — the solver calls
+# hero_owns_frame_hides_actor() for its blanket-hide branch so the
+# contract check judges the same decision. Everything else is pure
+# bbox geometry. Shots WITHOUT a hero are carried by the actor and
+# are never hidden. An explicit force_actor_visible flag on the
+# scene opts out.
 _SUBJECT_FRAMINGS = frozenset({"closeup", "macro", "silhouette", "top_down", "low_angle"})
 
 # ── Stream A (until-clean): per-frame hysteresis state ───────────────────
@@ -351,7 +354,11 @@ def resolve_hero_actor_adjustment(
             sx0 = 0.5
         edge_x = 0.86 if 0.35 <= sx0 <= 0.65 else None
         return False, 0.45, edge_x
-    if framing in ("macro", "closeup", "silhouette") or hero_prop in _HERO_OWNS_FRAME:
+    # Shared blanket-hide predicate (shot_contract): hide only when
+    # the hero owns the frame AND the script carries no actor-action
+    # evidence. A choreographed action falls through to the geometry
+    # path below, which never blanket-hides.
+    if hero_owns_frame_hides_actor(scene):
         return True, 1.0, None
     # Degenerate input (an intent-only dict, as in the Phase 8 unit
     # pins): no stage to measure against, so keep the legacy

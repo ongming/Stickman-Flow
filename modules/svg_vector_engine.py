@@ -3226,14 +3226,17 @@ def _build_recipe_hero_overlay(scene: dict, base_svg: str, mood: str, rng: rando
         lightning=_scene_has_lightning_evidence(scene), rng=rng)
     if _atm:
         parts.append(_atm)
-    if hero_prop:
-        frag, _hero_w = _hero_fragment(hero_prop, hero_cx, hero_cy, hero_s, rng, anchor=anchor)
-        parts.append(frag)
+    # OTS shoulder foreground BEFORE the hero: it must cover the
+    # background/focal layers below, but never the hero above it.
+    # (Fixed geometry/colour; only the paint order changed.)
     if framing == "ots":
         parts.append(
             '<circle cx="150" cy="1500" r="430" fill="#0b1220" stroke="#141724" stroke-width="7"/>'
             '<path d="M-80,1920 Q60,1620 420,1700 L540,1920 Z" fill="#0b1220" stroke="#141724" stroke-width="6"/>'
         )
+    if hero_prop:
+        frag, _hero_w = _hero_fragment(hero_prop, hero_cx, hero_cy, hero_s, rng, anchor=anchor)
+        parts.append(frag)
     for tok in ("black_smoke", "collapse", "burn_ash"):
         if tok in overlay_fx:
             parts.append(_fx_fragment(tok, rng, theme=str(scene.get("world_theme") or ""), framing=framing))
@@ -3341,14 +3344,17 @@ def _build_shot_intent_svg(scene: dict, theme: str, mood: str, rng: random.Rando
         lightning=_scene_has_lightning_evidence(scene), rng=rng)
     if _atm:
         parts.append(_atm)
-    frag, _hero_w = _hero_fragment(hero_prop, hero_cx, hero_cy, hero_s, rng, anchor=anchor)
-    parts.append(frag)
-
+    # OTS shoulder foreground BEFORE the hero: it must cover the
+    # sky/ground/focal layers below, but never the hero above it.
+    # (Fixed geometry/colour; only the paint order changed.)
     if framing == "ots":
         parts.append(
             '<circle cx="150" cy="1500" r="430" fill="#0b1220" stroke="#141724" stroke-width="7"/>'
             '<path d="M-80,1920 Q60,1620 420,1700 L540,1920 Z" fill="#0b1220" stroke="#141724" stroke-width="6"/>'
         )
+    frag, _hero_w = _hero_fragment(hero_prop, hero_cx, hero_cy, hero_s, rng, anchor=anchor)
+    parts.append(frag)
+
     for tok in ("black_smoke", "collapse", "burn_ash"):
         if tok in overlay_fx:
             parts.append(_fx_fragment(tok, rng, theme=theme, framing=framing))

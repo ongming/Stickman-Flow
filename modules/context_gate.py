@@ -866,6 +866,37 @@ _FX_EVIDENCE: dict[str, tuple[str, ...]] = {
 }
 
 
+def _is_recipe_focal_prop(scene, token: str) -> bool:
+    """True when ``token`` names an explicit focal prop of the scene's
+    own stored ``world_recipe``.
+
+    The stored recipe is itself a description of the shot's world:
+    its focal props were placed there by the reconciler (which
+    already applies the spatial gate), so a prop the recipe names
+    explicitly is described evidence, not an undescribed invention.
+    Rule 3c below must not re-convict it for being unnamed in the
+    prose — that double verdict deleted the F3 S07 shield, a prop
+    the recipe itself placed, while the spatial gate (rule 1) still
+    applies to it unchanged. Matching is normalised-query equality
+    against the recipe's own focal_props list, nothing else.
+    """
+    if not isinstance(scene, dict):
+        return False
+    recipe = scene.get("world_recipe")
+    if not isinstance(recipe, dict):
+        return False
+    focal = recipe.get("focal_props")
+    if not isinstance(focal, list):
+        return False
+    want = _norm(str(token or ""))
+    if not want:
+        return False
+    return any(
+        isinstance(fp, dict) and _norm(str(fp.get("query") or "")) == want
+        for fp in focal
+    )
+
+
 def pool_decision(scene, token: str, channel: str = "animated",
                   anim: Optional[str] = None) -> tuple[bool, str]:
     """(allowed, reason) for one token through the single asset pool.
@@ -911,9 +942,12 @@ def pool_decision(scene, token: str, channel: str = "animated",
         if not _discrete_ambient_evidence(asset_id, scene):
             return False, f"asset_pool:{key}:no_ambient_evidence"
 
-    # 3c. Focal props need to be described by the shot.
+    # 3c. Focal props need to be described by the shot — where an
+    # explicit world_recipe focal prop counts as described (see
+    # _is_recipe_focal_prop). A focal named nowhere (neither prose
+    # nor recipe) is still dropped as undescribed.
     if channel == "focal":
-        if not focal_prop_evidenced(scene, token):
+        if not focal_prop_evidenced(scene, token) and not _is_recipe_focal_prop(scene, token):
             return False, f"asset_pool:{key}:focal_not_described"
 
     # 3d. Fx tokens need their own evidence (bolt handled above).

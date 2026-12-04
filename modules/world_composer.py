@@ -1393,6 +1393,15 @@ def compile_world_recipe_to_svg(
             parts.append(svg_m)
 
     # 4. Safe-Slot Open-Vocabulary Focal Props (Iconify cached/live)
+    # A prop that survives reconcile but resolves to nothing (an
+    # unmapped query whose Iconify fallback comes back empty offline)
+    # is recorded with the SAME reason + channel the no-recipe
+    # overlay path (_bg_object_overlay) already uses — an empty
+    # <g data-bg-object-notes> in the SVG itself, plus the scene's
+    # review_reasons list when one exists (the pattern this function
+    # already uses for reconcile reasons above). Never silent, and
+    # no new reason vocabulary or channel is invented here.
+    _undrawn: list[str] = []
     for fp in (rc.get("focal_props") or [])[:4]:
         if not isinstance(fp, dict):
             continue
@@ -1420,6 +1429,14 @@ def compile_world_recipe_to_svg(
             width_px=fp.get("width_px"), height_px=fp.get("height_px"))
         if g_xml:
             parts.append(g_xml)
+        else:
+            _undrawn.append(f"bg_object_undrawn:{q}:no_fragment_or_iconify")
+    if _undrawn:
+        parts.append(f'<g data-bg-object-notes="{xml_esc(" | ".join(_undrawn))}"></g>')
+        if isinstance(scene, dict) and isinstance(scene.get("review_reasons"), list):
+            for _r in _undrawn:
+                if _r not in scene["review_reasons"]:
+                    scene["review_reasons"].append(_r)
 
     return _svg_wrap(defs, "\n".join(parts))
 

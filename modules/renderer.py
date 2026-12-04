@@ -78,6 +78,72 @@ def _record_pool_drops(scene: dict, dropped: list) -> None:
         pass
 
 
+def _record_render_time_dedup_drops(scene: dict, render_copy: dict) -> None:
+    """Record focal props the render-time dedup will remove, with a reason.
+
+    ``render_time_deduped_scene`` (svg_vector_engine) silently drops
+    focal props that duplicate the hero (``suppress_chest``: any shot
+    with a hero_prop loses its chest focal, even a chest the recipe
+    placed as its own object). The dedup DECISION is unchanged here;
+    only its visibility is fixed, through the same ``_dropped_assets``
+    record the pool drops above use on the caller's scene. The diff
+    is computed by running the real dedup function on the render
+    copy (the copy the SVG builder dedups downstream), so the record
+    can never disagree with the decision — never re-implemented
+    here. Only focal_props are diffed: the plan-view split on
+    top-down shots also rewrites ``animated_assets``, but it records
+    its own notes on the copy and moves assets to be redrawn, not
+    dropped, so diffing assets here would misattribute its moves.
+    Best effort and never raising: a recording failure must never
+    fail the render.
+    """
+    try:
+        recipe = render_copy.get("world_recipe")
+        if not isinstance(recipe, dict):
+            return
+        before = recipe.get("focal_props")
+        if not isinstance(before, list) or not before:
+            return
+        from modules.svg_vector_engine import render_time_deduped_scene
+        deduped = render_time_deduped_scene(render_copy)
+        if not isinstance(deduped, dict):
+            return
+        after_recipe = deduped.get("world_recipe")
+        after = after_recipe.get("focal_props") if isinstance(after_recipe, dict) else None
+        if not isinstance(after, list):
+            after = []
+        remaining: dict = {}
+        for fp in after:
+            if isinstance(fp, dict):
+                key = (str(fp.get("query") or ""), str(fp.get("slot") or ""))
+                remaining[key] = remaining.get(key, 0) + 1
+        removed = []
+        for fp in before:
+            if not isinstance(fp, dict):
+                continue
+            key = (str(fp.get("query") or ""), str(fp.get("slot") or ""))
+            if remaining.get(key, 0) > 0:
+                remaining[key] -= 1
+            else:
+                removed.append(fp)
+        if not removed:
+            return
+        intent = render_copy.get("shot_intent")
+        hero_prop = ""
+        if isinstance(intent, dict):
+            hero_prop = str(intent.get("hero_prop") or "")
+        dropped = []
+        for fp in removed:
+            query_key = str(fp.get("query") or "").strip().lower().replace(" ", "_")
+            reason = f"dedup:{query_key}:suppress_chest"
+            if hero_prop:
+                reason += f":hero_prop={hero_prop}"
+            dropped.append((fp, reason))
+        _record_pool_drops(scene, dropped)
+    except Exception:
+        pass
+
+
 def _pool_sanitized_scene(scene: dict) -> dict:
     """Render-time copy of ``scene`` with every object channel pooled.
 
@@ -156,6 +222,11 @@ def _pool_sanitized_scene(scene: dict) -> dict:
     cam_fx = str(scene.get("camera_fx") or "auto").strip().lower()
     if cam_fx == "rgb_glitch" or (cam_motion == "shake" and cam_fx in ("", "auto")):
         out["camera_fx"] = "none"
+
+    # The SVG builder dedups this copy downstream; record what its
+    # dedup removes (e.g. a suppress_chest chest) on the caller's
+    # scene now, while the copy is in hand. Decision unchanged.
+    _record_render_time_dedup_drops(scene, out)
 
     return out
 

@@ -2338,6 +2338,26 @@
     "torn_map", "spike_trap", "bone_hand_lock", "clockwork_robot",
   ]);
   const HERO_OWNS_FRAME = new Set(["captain_face", "glowing_eyes", "monster_silhouettes"]);
+  // R3-C mirror: the shared hide predicate (Python
+  // shot_contract.hero_owns_frame_hides_actor) is GATE ∧ ¬EVIDENCE.
+  // EVIDENCE = non-empty action_description/visual_action (those
+  // fields choreograph the stickman), or a narration actor verb from
+  // the shared _ACTOR_VERB_CUES vocabulary, whole-word matched like
+  // Python's _has_kw. Intent-only specs have no evidence, so every
+  // pinned no-action case keeps its old result exactly.
+  const ACTOR_VERB_CUES = ["walk", "walks", "walking", "run", "runs", "running",
+    "stand", "stands", "standing", "point", "points", "pointing", "kneel",
+    "kneels", "kneeling", "sit", "sits", "sitting", "fly", "flies",
+    "flying", "fall", "falls", "falling", "đi bộ", "chạy", "đứng",
+    "chỉ tay", "quỳ", "ngồi", "bay", "rơi"];
+  const ACTOR_VERB_RE = new RegExp(
+    "(?:^|\\W)(?:" + ACTOR_VERB_CUES.map((c) => c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|") + ")(?:$|\\W)", "i");
+  function hasActorActionEvidence(sp) {
+    if (!sp || typeof sp !== "object") return false;
+    if (String(sp.action_description || "").trim()) return true;
+    if (String(sp.visual_action || "").trim()) return true;
+    return ACTOR_VERB_RE.test(String(sp.narration || ""));
+  }
   const ACTOR_BOX_STANDING = [-240, -350, 240, 215];
   const ACTOR_BOX_HORIZONTAL = [-300, -300, 300, 310];
   const ACTOR_CORE_BOX = [-160, -260, 170, 215];
@@ -3017,8 +3037,8 @@
       const edgeX = (sx0 >= 0.35 && sx0 <= 0.65) ? 0.86 : null;
       return { hide: false, mult: 0.45, edgeX };
     }
-    if (framing === "macro" || framing === "closeup" || framing === "silhouette" ||
-        HERO_OWNS_FRAME.has(hero)) {
+    if ((framing === "macro" || framing === "closeup" || framing === "silhouette" ||
+        HERO_OWNS_FRAME.has(hero)) && !hasActorActionEvidence(spec)) {
       return { hide: true, mult: 1, edgeX: null };
     }
     // Degenerate input (intent-only dict): keep no-adjustment.

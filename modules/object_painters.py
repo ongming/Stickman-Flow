@@ -91,11 +91,11 @@ _DEFAULT_PALETTE = {
 # box would stretch circles into ellipses); tall/wide shape lives
 # inside each painter's drawing, and this table documents it.
 _ASPECTS = {
-    "tower": 0.50, "clock_tower": 0.50, "stone_tower": 0.50,
-    "cloud_tower": 0.50, "cliff": 0.74, "robot": 0.80,
+    "tower": 0.57, "clock_tower": 0.57, "stone_tower": 0.58,
+    "cloud_tower": 0.52, "cliff": 0.74, "robot": 0.80,
     "monster": 0.93, "castle": 1.01, "cloud_castle": 1.01,
     "bridge": 1.56, "stone_bridge": 1.56, "wooden_bridge": 1.56,
-    "cloud_bridge": 1.56, "lake": 1.64, "herd": 1.41, "flock": 1.41,
+    "cloud_bridge": 1.56, "lake": 1.64, "herd": 1.65, "flock": 2.18,
     "sun": 1.0, "sunset_sun": 1.62,
 }
 
@@ -167,36 +167,36 @@ def paint_tower(params=None) -> str:
     # The clock variant is the default: the "clock tower" shots that
     # stayed invisible were a clock face too small to read.
     shaft = (
-        f'<polygon points="74,58 126,58 136,192 64,192" fill="{c["body"]}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
-        f'<line x1="70" y1="96" x2="130" y2="96" stroke="{INK}" stroke-width="3"/>'
-        f'<line x1="68" y1="134" x2="132" y2="134" stroke="{INK}" stroke-width="3"/>'
-        f'<line x1="66" y1="168" x2="134" y2="168" stroke="{INK}" stroke-width="3"/>'
-        f'<rect x="88" y="104" width="24" height="28" rx="12" fill="{INK}"/>'
-        f'<rect x="88" y="142" width="24" height="28" rx="12" fill="{INK}"/>'
-        f'<path d="M86,192 L86,164 Q100,152 114,164 L114,192 Z" fill="{c["accent"]}" stroke="{INK}" stroke-width="4"/>'
+        f'<polygon points="66,58 134,58 144,192 56,192" fill="{c["body"]}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+        f'<line x1="62" y1="96" x2="138" y2="96" stroke="{INK}" stroke-width="3"/>'
+        f'<line x1="60" y1="134" x2="140" y2="134" stroke="{INK}" stroke-width="3"/>'
+        f'<line x1="58" y1="168" x2="142" y2="168" stroke="{INK}" stroke-width="3"/>'
+        f'<rect x="86" y="104" width="28" height="28" rx="12" fill="{INK}"/>'
+        f'<rect x="86" y="142" width="28" height="28" rx="12" fill="{INK}"/>'
+        f'<path d="M84,192 L84,164 Q100,150 116,164 L116,192 Z" fill="{c["accent"]}" stroke="{INK}" stroke-width="4"/>'
     )
     if variant == "clock":
         crown = (
-            f'<rect x="60" y="18" width="80" height="44" fill="{c["trim"]}" stroke="{INK}" stroke-width="5"/>'
-            f'<polygon points="54,20 146,20 100,2" fill="{c["trim"]}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
-            f'<circle cx="100" cy="40" r="17" fill="#fef3c7" stroke="{INK}" stroke-width="3.5"/>'
-            f'<line x1="100" y1="40" x2="100" y2="29" stroke="{INK}" stroke-width="3.5" stroke-linecap="round"/>'
-            f'<line x1="100" y1="40" x2="109" y2="43" stroke="{INK}" stroke-width="3.5" stroke-linecap="round"/>'
+            f'<rect x="52" y="18" width="96" height="44" fill="{c["trim"]}" stroke="{INK}" stroke-width="5"/>'
+            f'<polygon points="46,20 154,20 100,2" fill="{c["trim"]}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+            f'<circle cx="100" cy="40" r="20" fill="#fef3c7" stroke="{INK}" stroke-width="3.5"/>'
+            f'<line x1="100" y1="40" x2="100" y2="27" stroke="{INK}" stroke-width="3.5" stroke-linecap="round"/>'
+            f'<line x1="100" y1="40" x2="111" y2="44" stroke="{INK}" stroke-width="3.5" stroke-linecap="round"/>'
             f'<circle cx="100" cy="40" r="2.5" fill="{INK}"/>'
         )
     elif variant == "spire":
         crown = (
-            f'<polygon points="58,60 142,60 100,6" fill="{c["trim"]}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+            f'<polygon points="50,60 150,60 100,6" fill="{c["trim"]}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
             f'<line x1="100" y1="6" x2="100" y2="-2" stroke="{INK}" stroke-width="3"/>'
-            f'<circle cx="100" cy="40" r="9" fill="{c["accent"]}" stroke="{INK}" stroke-width="3"/>'
+            f'<circle cx="100" cy="40" r="11" fill="{c["accent"]}" stroke="{INK}" stroke-width="3"/>'
         )
     else:  # flat crenellated parapet
         crown = (
-            f'<rect x="60" y="42" width="80" height="18" fill="{c["trim"]}" stroke="{INK}" stroke-width="5"/>'
-            f'<rect x="60" y="26" width="18" height="18" fill="{c["trim"]}" stroke="{INK}" stroke-width="4"/>'
+            f'<rect x="52" y="42" width="96" height="18" fill="{c["trim"]}" stroke="{INK}" stroke-width="5"/>'
+            f'<rect x="52" y="26" width="18" height="18" fill="{c["trim"]}" stroke="{INK}" stroke-width="4"/>'
             f'<rect x="91" y="26" width="18" height="18" fill="{c["trim"]}" stroke="{INK}" stroke-width="4"/>'
-            f'<rect x="122" y="26" width="18" height="18" fill="{c["trim"]}" stroke="{INK}" stroke-width="4"/>'
-            f'<rect x="88" y="66" width="24" height="26" rx="12" fill="{INK}"/>'
+            f'<rect x="130" y="26" width="18" height="18" fill="{c["trim"]}" stroke="{INK}" stroke-width="4"/>'
+            f'<rect x="86" y="66" width="28" height="26" rx="12" fill="{INK}"/>'
         )
     return shaft + crown
 
@@ -406,9 +406,9 @@ def paint_sun(params=None) -> str:
 def _mini_member(cx: float, cy: float, s: float, c: dict, member: str) -> str:
     if member == "bird":
         return (
-            f'<path d="M{cx - 24 * s:.0f},{cy} Q{cx},{cy - 16 * s:.0f} {cx},{cy} '
-            f'Q{cx},{cy - 16 * s:.0f} {cx + 24 * s:.0f},{cy}" fill="none" stroke="{INK}" stroke-width="4" stroke-linecap="round"/>'
-            f'<circle cx="{cx:.0f}" cy="{cy + 6 * s:.0f}" r="{4 * s:.0f}" fill="{INK}"/>'
+            f'<path d="M{cx - 28 * s:.0f},{cy} Q{cx},{cy - 20 * s:.0f} {cx},{cy} '
+            f'Q{cx},{cy - 20 * s:.0f} {cx + 28 * s:.0f},{cy}" fill="none" stroke="{INK}" stroke-width="4" stroke-linecap="round"/>'
+            f'<circle cx="{cx:.0f}" cy="{cy + 6 * s:.0f}" r="{5 * s:.0f}" fill="{INK}"/>'
         )
     # Dino in profile, facing right: head + eye + crest ride ABOVE
     # the body line, tail to the left, legs below — so each member
@@ -433,7 +433,7 @@ def paint_herd(params=None) -> str:
     formation = _choice(params, "formation", ("line", "arc", "circle"), "arc")
     count = int(_clamp(params.get("count", 5), 3, 7, 5))
     if formation == "line":
-        spots = [(26 + i * (148.0 / max(1, count - 1)), 116.0, 0.62) for i in range(count)]
+        spots = [(34 + i * (132.0 / max(1, count - 1)), 116.0, 0.62) for i in range(count)]
     elif formation == "circle":
         spots = []
         for i in range(count):
@@ -445,8 +445,10 @@ def paint_herd(params=None) -> str:
         # the next one's head. No single giant leader in front.
         back = (count + 1) // 2
         front = count - back
-        spots = [(26 + i * (148.0 / max(1, back - 1)), 84.0, 0.56) for i in range(back)]
-        spots += [(40 + i * (120.0 / max(1, front - 1)), 140.0, 0.72) for i in range(front)]
+        # Rows stay inside the 200x200 box: the outermost members'
+        # tails/heads used to spill past the box edges (x < 0).
+        spots = [(34 + i * (132.0 / max(1, back - 1)), 84.0, 0.56) for i in range(back)]
+        spots += [(46 + i * (108.0 / max(1, front - 1)), 140.0, 0.72) for i in range(front)]
     ground = (
         f'<ellipse cx="100" cy="178" rx="88" ry="10" fill="#d6c29f" fill-opacity="0.7"/>'
         if member == "dino" else ""
