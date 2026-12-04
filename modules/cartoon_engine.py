@@ -118,6 +118,104 @@ def _scene_shot_spec(scene: dict) -> dict:
     return spec if isinstance(spec, dict) else {}
 
 
+# Round 7-B: the SINGLE forward table from a shot_spec character verb
+# to the rig preset that performs it. Verbs are the closed,
+# topic-free action words the plan/@action repair path derives
+# (R7-A); every target was verified to exist as a key of
+# ``stickman_rig.ANIM_PRESETS`` at f73a64a (walk_casual, run_fast,
+# fly_sky, freefall, float_panic, sit_think, kneel_plead,
+# lie_flat_floor, swim_tread, climb_ladder, crawl_ground — all
+# present; no target was dropped). Gesture families
+# (reach/point/look/shield/wave/freeze) are DELIBERATELY absent:
+# they are not presets, they are overlays on the generic anim, and
+# routing them through this table would kill the overlay gate in
+# ``stickman_rig._resolve_action_family``. They are driven by the
+# spec action as staging text instead (see render_unified_2d_frame).
+_SPEC_ACTION_TO_ANIM = {
+    "walk": "walk_casual",
+    "run": "run_fast",
+    "fly": "fly_sky",
+    "fall": "freefall",
+    "float": "float_panic",
+    "sit": "sit_think",
+    "kneel": "kneel_plead",
+    "lie": "lie_flat_floor",
+    "swim": "swim_tread",
+    "climb": "climb_ladder",
+    "crawl": "crawl_ground",
+}
+
+# Anims that carry no verb of their own: the generic default the
+# fixtures feed, and the empty field (normalised to idle_breathe by
+# the caller). "none" is NOT here on purpose: it is an explicit
+# hide directive (renderer use_character=False sets stickman_anim
+# to "none", and draw_stickman_on_image returns the background
+# unchanged for it) — letting a spec verb resurrect a deliberately
+# hidden actor would be a user-visible bug, not a verb drive.
+_EFFECTIVE_ANIM_GENERIC = ("idle_breathe", "")
+
+
+def _spec_character_action(scene: dict):
+    """The shot_spec character action string, or None.
+
+    One reader for the spec's drawing truth: ``shot_spec.character``
+    holds the action as a single string (a preset key per the
+    script_gen convention, or a verb the plan repair derived).
+    Anything else (missing spec, non-dict character, non-string
+    action) yields None — never prose, never narration.
+    """
+    char = _scene_shot_spec(scene).get("character")
+    if not isinstance(char, dict):
+        return None
+    action = char.get("action")
+    if not isinstance(action, str):
+        return None
+    action = action.strip()
+    return action or None
+
+
+def _resolve_spec_action_preset(spec_action) -> Optional[str]:
+    """Preset name for a spec character action, or None.
+
+    The verb table above first; a spec action that already IS a
+    preset key (the script_gen convention, e.g. ``walk_casual``)
+    resolves to itself. This is identity on the preset namespace,
+    not a second table: the verb table stays the only verb mapping.
+    Unknown / golden-only verbs (e.g. ``fly_forward_east``) yield
+    None here — repairing them is the derive path's job (R7-A),
+    never a silent guess at render time.
+    """
+    if not spec_action or not isinstance(spec_action, str):
+        return None
+    key = spec_action.strip().lower()
+    if not key:
+        return None
+    if key in _SPEC_ACTION_TO_ANIM:
+        return _SPEC_ACTION_TO_ANIM[key]
+    try:
+        from modules.stickman_rig import ANIM_PRESETS
+    except Exception:
+        return None
+    return key if key in ANIM_PRESETS else None
+
+
+def _resolve_effective_anim(anim: str, spec_action) -> str:
+    """Anim the rig actually performs for this shot.
+
+    Only a generic-default anim is ever overridden, and only when
+    the spec character action resolves to a preset motion. An
+    explicit non-generic anim is never overridden, and a scene
+    with no usable spec evidence keeps its generic anim (honest
+    stillness — the overlay may still move it when a staging line
+    is present). The resolved preset is returned unchanged for
+    every other input.
+    """
+    if str(anim) not in _EFFECTIVE_ANIM_GENERIC:
+        return anim
+    preset = _resolve_spec_action_preset(spec_action)
+    return preset if preset is not None else anim
+
+
 def _smootherstep01(u: float) -> float:
     """C2 smootherstep on [0, 1], clamped; zero slope at both ends."""
     if u <= 0.0:
@@ -144,6 +242,13 @@ def _beat_path_applies(scene: dict, anim: str, start_x: float, start_y: float,
     action = str(char.get("action") or "").strip().lower()
     if not action:
         return False
+    # Round 7-B: a verb-form spec action ("fly") resolves through the
+    # single forward table to the preset ("fly_sky") before the
+    # comparison, so verb specs and preset-key specs take the beat
+    # path identically. Preset-key actions resolve to themselves.
+    resolved = _resolve_spec_action_preset(action)
+    if resolved is not None:
+        action = resolved
     return action == str(anim).lower() or (
         action in _AIRBORNE_ANIMS and str(anim) in _AIRBORNE_ANIMS)
 
@@ -2715,6 +2820,63 @@ def _apply_25d_rim_and_fg(
     return Image.alpha_composite(base, ov)
 
 
+def _populate_render_scene_copy(scene: dict) -> dict:
+    """Render-time copy with shot_spec populated (R7-B), or ``scene``.
+
+    The populate step lives in ``world_composer`` (R7-A) and is
+    imported LAZILY here: a top-level import would cycle
+    (world_composer -> svg_vector_engine -> cartoon_engine paths).
+    Contract with the derive path: ``populate_render_spec(scene)``
+    returns a populated copy (dict), or ``None`` when it populated
+    in place; anything else is ignored and the original scene is
+    used. A missing function (pre-integration tree) falls back
+    silently with NO flag — flagging every render for a function
+    that does not exist yet would drown the review channel. Any
+    other failure IS flagged on the CALLER's scene (the copy is
+    discarded), so a broken derive step is never silent.
+
+    Flag sharing: the review channel is ensured on the caller
+    BEFORE the copy is made (see render_bg_layer), and the copy's
+    ``review_reasons`` list is then pointed at the caller's list
+    object, so reasons appended downstream land on the caller.
+    A boolean ``needs_review`` on the copy cannot flow that way
+    (booleans copy by value), so it is mirrored explicitly onto
+    the caller here, together with any reasons the copy already
+    carried. Never raises.
+    """
+    try:
+        import modules.world_composer as _wc
+    except Exception:
+        return scene
+    populate = getattr(_wc, "populate_render_spec", None)
+    if not callable(populate):
+        return scene
+    try:
+        populated = populate(scene)
+    except Exception as exc:
+        _mark_scene_needs_review(scene, f"render_spec_populate_error:{type(exc).__name__}")
+        return scene
+    if not isinstance(populated, dict) or populated is scene:
+        return scene
+    try:
+        caller_reasons = scene.get("review_reasons")
+        if not isinstance(caller_reasons, list):
+            caller_reasons = []
+            scene["review_reasons"] = caller_reasons
+        copy_reasons = populated.get("review_reasons")
+        copy_flag = bool(populated.get("needs_review"))
+        populated["review_reasons"] = caller_reasons
+        if isinstance(copy_reasons, list):
+            for reason in copy_reasons:
+                if reason not in caller_reasons:
+                    caller_reasons.append(reason)
+        if copy_flag:
+            scene["needs_review"] = True
+    except Exception:
+        pass
+    return populated
+
+
 def render_bg_layer(
     scene: dict,
     t: float,
@@ -2730,6 +2892,17 @@ def render_bg_layer(
     Render high-detail SVG Vector 2D stage (custom AI SVG or 1-point perspective procedural SVG + context props)
     OR fit static bg_image (ai_flat_2d / uploaded_image), then apply animated atmosphere & world_physics overlays.
     """
+    # Round 7-B: the caller's scene dict, kept apart from the working
+    # scene below. The review channel (needs_review / review_reasons)
+    # is ensured on the CALLER before any copy is made — mirroring
+    # prepare_render_scene — so a populated copy's flags can be
+    # shared/mirrored back onto it instead of dying on the copy.
+    # Ensuring creates an empty list only; it sets no flag.
+    caller_scene = scene
+    if isinstance(scene, dict):
+        _existing_reasons = scene.get("review_reasons")
+        if not isinstance(_existing_reasons, list):
+            scene["review_reasons"] = []
     theme = scene.get("world_theme") or "city_street"
     physics = scene.get("world_physics") or "normal"
     sx = float(scene.get("stickman_x", 0.5))
@@ -2745,6 +2918,15 @@ def render_bg_layer(
             else:
                 fitted = bg_image.convert("RGBA") if bg_image.mode != "RGBA" else bg_image.copy()
         return _apply_world_physics_overlay(fitted, theme, physics, t, (sx, sy), is_custom_bg=True)
+
+    # Round 7-B: the vector stage renders from a shot_spec-populated
+    # copy (derive path in world_composer, lazy import inside the
+    # helper; the original scene is used unchanged when the function
+    # is absent or fails). The bg_image path above returns before
+    # this: a fixed image carries no spec to populate, and deriving
+    # one must not flag an uploaded/AI backdrop. The working copy
+    # shares the caller's review_reasons list (see the helper).
+    scene = _populate_render_scene_copy(caller_scene)
 
     eff_t = 0.35 if physics == "time_freeze" else t
     try:
@@ -2794,11 +2976,29 @@ def render_bg_layer(
         # traceback and flag the scene for review, naming the
         # exception. (A rasterize failure inside is flagged there too,
         # with its own reason; both reasons are kept.)
+        # Round 7-B: the flag lands on the CALLER's scene, never on
+        # the populated working copy — flagging the copy would be
+        # invisible to collect_render_review. A boolean needs_review
+        # set on the copy during the failed render is mirrored
+        # explicitly, since booleans do not share across the copy.
         _logger.warning("render_bg_layer failed for theme=%s, falling back to flat stage",
                         theme, exc_info=True)
-        _mark_scene_needs_review(scene, f"render_bg_layer_error:{type(exc).__name__}")
+        _mark_scene_needs_review(caller_scene, f"render_bg_layer_error:{type(exc).__name__}")
+        if scene is not caller_scene:
+            try:
+                if scene.get("needs_review"):
+                    caller_scene["needs_review"] = True
+                _copy_reasons = scene.get("review_reasons")
+                if isinstance(_copy_reasons, list):
+                    _caller_reasons = caller_scene.get("review_reasons")
+                    if isinstance(_caller_reasons, list):
+                        for _r in _copy_reasons:
+                            if _r not in _caller_reasons:
+                                _caller_reasons.append(_r)
+            except Exception:
+                pass
         stage = Image.new("RGBA", canvas_size, (18, 22, 38, 255))
-        stage = _draw_world_stage(stage, theme, physics, t, (sx, sy), scene=scene)
+        stage = _draw_world_stage(stage, theme, physics, t, (sx, sy), scene=caller_scene)
 
     return _apply_world_physics_overlay(stage, theme, physics, t, (sx, sy), is_custom_bg=False)
 
@@ -3621,6 +3821,25 @@ def render_unified_2d_frame(
     tr_in = scene.get("transition_in") or "cut_clean"
     tr_out = scene.get("transition_out") or "cut_clean"
     anim = scene.get("stickman_anim") or "idle_breathe"
+    # Round 7-B: the effective anim. A generic-default anim carries
+    # no verb, so the shot_spec character action (derived by R7-A
+    # from the action text, or already on the scene) is the verb
+    # that drives the rig — through the single forward table in
+    # _SPEC_ACTION_TO_ANIM — but ONLY for motions that have a
+    # preset (fly/fall/walk/...). For the gesture families
+    # (reach/wave/look) the derived spec action is "idle_breathe"
+    # by construction (R7-A: no preset verb exists for them), so
+    # this override is inert there by design and the pose comes
+    # from the rig classifying the staging line (see the
+    # _action_text_early note below). An explicit non-generic
+    # anim is never overridden, and a scene with no usable spec
+    # evidence keeps idle_breathe (honest stillness). The scene
+    # dict itself is NOT mutated: downstream readers that key on
+    # the stickman_anim field (actor hide checks, SVG builder)
+    # keep seeing the field the caller set; only the rig-facing
+    # locals below use the effective anim.
+    _spec_action = _spec_character_action(scene)
+    anim = _resolve_effective_anim(anim, _spec_action)
     theme = scene.get("world_theme") or "city_street"
     start_x = float(scene.get("stickman_x", 0.5))
     start_y = float(scene.get("stickman_y", 0.67))
@@ -3768,6 +3987,19 @@ def render_unified_2d_frame(
     _action_text_early = scene.get("action_description") or scene.get("visual_action") or None
     if not isinstance(_action_text_early, str):
         _action_text_early = None
+    # Round 7-B (R7-A finding, follow-up): the spec character
+    # action is DELIBERATELY never used as staging text here.
+    # R7-A derives it from this same staging line, and for the
+    # gesture families (reach / wave / look_up / look_down) it is
+    # "idle_breathe" by construction — no preset verb exists for
+    # them in ANIM_PRESETS, the rig draws them parametrically over
+    # idle. Counting on the spec to drive a reach/look pose would
+    # therefore read "idle_breathe" and find no gesture. The
+    # family is read from the action text itself, by the rig's
+    # own classifier (stickman_rig._resolve_action_family ->
+    # character_director.classify_action_family) inside the draw
+    # call below; this function only hands it the staging line,
+    # never narration, never the spec action.
     sy = _apply_foot_lock(scene, anim, eff_t, dur, _action_text_early,
                           sx, sy, s_scale, canvas_size[0], canvas_size[1],
                           facing, theme, has_fg_lock, shot_type,

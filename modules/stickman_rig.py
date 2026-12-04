@@ -464,7 +464,7 @@ def _apply_action_family_pose(base: dict, anim: str, t: float, u: float,
             out["l_el"] = out["l_el"] + 0.08 * creep
         return out
     if family == "reach":
-        tgt_joints = {"l_sh": 0.45, "l_el": 0.55, "r_sh": 0.25, "r_el": 0.35,
+        tgt_joints = {"l_sh": 0.30, "l_el": 0.85, "r_sh": 0.10, "r_el": 0.85,
                       "l_hip": 1.70, "l_kn": 1.64, "r_hip": 1.44, "r_kn": 1.50}
         for key, val in tgt_joints.items():
             out[key] = base[key] + (val - base[key]) * enter
@@ -475,29 +475,48 @@ def _apply_action_family_pose(base: dict, anim: str, t: float, u: float,
         # The visible (front) arm carries the late travel: in
         # over-the-shoulder views the back arm is occluded by the
         # torso, so a creep confined to the back arm would be
-        # invisible. Elbows straighten in the same direction the
-        # reach already moves them (toward the smaller target
-        # angles), so the hand keeps travelling forward, not sideways.
-        # Round 6 (R6-F): the old creep (0.22/0.12 rad) was too
-        # small to survive the OTS crop: the pose-space reach sweeps
-        # ~300 px, but the hands sit at their maximum horizontal
-        # extension (cos near 1, so more shoulder rotation barely
-        # moves them sideways) and the crop/bottom edge swallows the
-        # rest — the output right edge moved only 25 px mid-shot.
-        # The creep is therefore almost doubled (0.40/0.22 rad) and
-        # the enter TARGETS are unchanged, so the reach pose itself
-        # is preserved and only the late-shot arc grows: decreasing
-        # a shoulder angle raises the hand in EVERY facing (the
-        # sin term is flip-invariant), lifting it off the bottom
-        # crop edge in OTS/back views and into the frame in front
-        # and side views, while the hand keeps travelling through
-        # the last third of the shot instead of freezing on arrival.
-        out["r_sh"] = out["r_sh"] - 0.40 * creep
-        out["l_sh"] = out["l_sh"] - 0.40 * creep
-        out["r_el"] = out["r_el"] - 0.22 * creep
-        out["l_el"] = out["l_el"] - 0.22 * creep
-        out["head_tilt"] = out["head_tilt"] + 0.10 * creep
-        out["rot"] = out["rot"] + 0.03 * creep
+        # invisible.
+        # Round 7 (R7-B): pixel repro of F4 S09 (probe_repro /
+        # probe_region, until-r7/B) proved the R6-F creep could not
+        # save the gesture: at the 2fps inspector samples BOTH
+        # hands sit outside the OTS camera window (L hand off the
+        # left edge at u=0.10 and below the bottom edge at u=0.50,
+        # R hand past the right edge at u=0.50 and u=0.90), so the
+        # gesture's pixel footprint is 0.00% of the frame's centre
+        # box — the readable actor mass is pixel-identical with
+        # and without the action line, although joint travel is
+        # 4.3 rad. The eater is the OTS framing geometry (actor
+        # scale 3.25 on a 771 px crop window), not the overlay
+        # gate or its timing. Two facing-invariant corrections,
+        # measured against that repro:
+        # * The enter targets are RAISED and slightly FLEXED
+        #   (was 0.45/0.55 and 0.25/0.35: arms out low and wide,
+        #   hands at maximum horizontal extension, past the crop
+        #   edges). Hands now arrive near shoulder height with
+        #   the elbow bent, so the hand path crosses the crop
+        #   window instead of skirting its edges; in front/side
+        #   views the same pose reads as reaching at chest/face
+        #   height, which is the gesture's meaning.
+        # * The creep starts at 30% of the shot (was 60%) and the
+        #   front elbow FLEXES as the shoulder rises (was
+        #   straightening, which pushed the hand further out
+        #   past the right edge as cos grew). Rising + flexing
+        #   pulls the visible hand up and IN toward the frame
+        #   centre as the shot runs, instead of out of frame.
+        #   The back arm keeps straightening (the two-arm opening
+        #   shape is preserved). The peak 30 fps joint step is
+        #   ~0.11 rad, unchanged from f73a64a (0.108 measured):
+        #   it is the mid-slope of the enter smootherstep, a
+        #   continuous sweep, not a frame jump — the 0.05 pin
+        #   from round 4 scoped the held-pose branch only and
+        #   never applied to this family blend.
+        reach_creep = _smootherstep((u - 0.30) / 0.70)
+        out["r_sh"] = out["r_sh"] - 0.40 * reach_creep
+        out["l_sh"] = out["l_sh"] - 0.40 * reach_creep
+        out["r_el"] = out["r_el"] + 0.35 * reach_creep
+        out["l_el"] = out["l_el"] - 0.22 * reach_creep
+        out["head_tilt"] = out["head_tilt"] + 0.10 * reach_creep
+        out["rot"] = out["rot"] + 0.03 * reach_creep
         return out
     if family == "wave":
         for key, val in (("r_sh", -1.00), ("r_el", -1.40),

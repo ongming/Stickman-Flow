@@ -528,19 +528,34 @@ def _wrap_svg(inner: str, clip_defs: str = "", flip_x: bool = False) -> str:
 _GENERIC_POSE_ANIMS = ("idle_breathe", "none", "")
 
 # (family, cues): order is precedence — first matching family wins.
+# Round 7-B: generic-verb coverage for the spec-action fallback
+# path (render_unified_2d_frame passes a spec character action as
+# staging text when no action_description exists). Added cues are
+# generic action VERBS only — no topic nouns, no asset names — each
+# mapping to an existing family, so no new pose vocabulary is
+# invented: grab/grasp/touch/pick/stretch/extend -> the hand
+# extension family (reach); flinch/cower -> the duck/shield family;
+# petrified/paralyzed -> the frozen family; gesture-at -> point.
+# Word-boundary matching in _cue_hit keeps "outreach"/"runway"/
+# "pickup" from firing these cues (pinned).
 _ACTION_POSE_FAMILIES = (
     ("reach", ("reach toward", "reach out", "reach for", "reaching",
                "vươn tay", "vươn tới", "chạm tới", "với tay", "đưa tay",
+               "chạm vào", "nắm lấy",
+               "grab", "grasp", "touch",
+               "stretch", "extend",
                "reach",)),
     ("wave", ("wave goodbye", "wave as", "waves goodbye", "waving",
               "vẫy tay chào", "vẫy tay", "chào tạm biệt", "wave",)),
     ("point", ("point at", "pointing", "point to", "chỉ tay", "chỉ vào",
+               "gesture at",
                "point",)),
     ("shield", ("shield", "che đầu", "che mặt", "giơ tay che",
-                "duck", "dodge", "né",)),
+                "duck", "dodge", "né", "flinch", "cower",)),
     ("freeze", ("freeze in", "frozen in fear", "stand frozen",
-                "đứng sững", "đứng chết trân", "sững người",
-                "tremble", "run rẩy", "shiver", "rùng mình", "freeze",)),
+                "đứng sững", "đứng chết trân", "sững người", "đứng hình",
+                "tremble", "run rẩy", "shiver", "rùng mình", "freeze",
+                "petrified", "paralyzed",)),
     ("look_up", ("look up", "gaze up", "stare up", "ngước lên",
                  "nhìn lên",)),
     ("look_down", ("look down", "gaze down", "stare down", "cúi xuống",

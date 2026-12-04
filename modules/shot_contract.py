@@ -151,6 +151,10 @@ Design (see the Stream A report for the full note):
   returns the original object unchanged when nothing is severe, else a
   shallow copy with ``world_theme`` replaced — the same pattern as
   ``render_time_deduped_scene`` in ``svg_vector_engine``.
+  R7-A: :func:`prepare_render_scene` / :func:`flag_scene_with_contract`
+  judge the render-populated copy (``world_composer.populate_render_spec``,
+  copy-only, lazy import to keep this module stdlib-only); the
+  caller never gains ``shot_spec`` / ``_shot_spec_source`` keys.
 """
 
 import re
@@ -2645,7 +2649,16 @@ def _check_shot_spec(scene: dict) -> list[dict]:
             empty = value is None or (isinstance(value, (str, list, dict)) and not value)
             if empty:
                 richness_problems.append(f"theme.{field} is empty")
-    if richness_problems:
+    # Round-7 exemption: the floor grades the machine-readable form at
+    # ingest (authored specs). A render-derived spec is prose-chunk-derived
+    # by construction — the same measurement that barred a prose floor
+    # (0/50 round-3 fixtures pass, incl. MATCH shots) applies to it, so
+    # grading it manufactures a needs_review flag on every legacy scene
+    # (alg_A consistent-scene doctrine: a hero named in the script is
+    # intentional). Derived-spec thinness is a derivation-coverage
+    # question, not a contract conflict; structural/primary/consistency
+    # checks above still apply to derived specs.
+    if richness_problems and scene.get("_shot_spec_source") != "render_derived":
         conflicts.append({
             "code": "shot_spec_richness",
             "severity": "warning",
@@ -3267,11 +3280,41 @@ def validate_shot_contract(scene: dict, episode_scenes=None, scene_index=None) -
     return contract, bool(reasons), reasons
 
 
+def _render_populated_scene(scene: dict) -> dict:
+    """The scene with a render-derived shot_spec, copy-only.
+
+    R7-A: the render path populates shot_spec from the data the
+    scene already carries (world_composer.populate_render_spec),
+    so contract checks (k)/(m)/(n)/(p) judge the spec the render
+    actually draws from. The import is lazy, inside this function:
+    this module is stdlib-only by design (no sibling imports, no
+    cycles), and world_composer is already loaded by the time any
+    render call reaches here. Any import/derivation failure falls
+    back to the original scene — flagging must never crash a
+    render. The returned copy is shallow (populate's contract), so
+    a ``review_reasons`` list is shared with the caller; the
+    caller itself is never given shot_spec keys by this helper.
+    """
+    try:
+        from modules.world_composer import populate_render_spec
+    except Exception:
+        return scene
+    try:
+        populated = populate_render_spec(scene)
+    except Exception:
+        return scene
+    return populated if isinstance(populated, dict) else scene
+
+
 def flag_scene_with_contract(scene: dict, episode_scenes=None, scene_index=None) -> dict:
     """Flag ``scene`` in place when its contract conflicts.
 
     Mutates ONLY ``needs_review`` / ``review_reasons`` (appended and
     deduped, preserving pre-existing flags). Returns ``scene``.
+    R7-A: conflicts are computed on the render-populated copy
+    (shot_spec derived at render time), but ONLY the two flag keys
+    are ever written back to the caller — the caller gains no
+    shot_spec / _shot_spec_source key from flagging.
     ``episode_scenes`` / ``scene_index`` enable the repeat check (j)
     with an explicit episode list; without them (j) still fires
     when the scene carries ``_excess_repeat`` context attached by
@@ -3280,7 +3323,8 @@ def flag_scene_with_contract(scene: dict, episode_scenes=None, scene_index=None)
     """
     if not isinstance(scene, dict):
         return scene
-    _contract, needs, reasons = validate_shot_contract(scene, episode_scenes, scene_index)
+    populated = _render_populated_scene(scene)
+    _contract, needs, reasons = validate_shot_contract(populated, episode_scenes, scene_index)
     if needs:
         existing = scene.get("review_reasons")
         if not isinstance(existing, list):
@@ -3341,8 +3385,14 @@ def prepare_render_scene(scene: dict, episode_scenes=None, scene_index=None) -> 
     ``render_unified_2d_frame``): flags the original scene dict with
     ``needs_review`` / ``review_reasons`` when the contract conflicts,
     and returns the render-time copy (theme-corrected only on a severe
-    theme/bg contradiction, otherwise the original object itself).
-    One validation pass serves both halves. The repeat check (j)
+    theme/bg contradiction, otherwise the populated copy itself).
+    R7-A: the copy is populated with a render-derived shot_spec
+    BEFORE flagging/validation, so the render draws from the spec
+    the contract judged. The review channel is ensured on the
+    CALLER first, so the populated shallow copy shares the same
+    ``review_reasons`` list object and flag appends are visible on
+    both; the caller itself never gains ``shot_spec`` /
+    ``_shot_spec_source`` keys. One validation pass serves both halves. The repeat check (j)
     runs here from ``episode_scenes`` / ``scene_index`` when given,
     else from the scene-carried ``_excess_repeat`` context.
 
@@ -3362,22 +3412,26 @@ def prepare_render_scene(scene: dict, episode_scenes=None, scene_index=None) -> 
     """
     if not isinstance(scene, dict):
         return scene
-    contract, needs, reasons = validate_shot_contract(scene, episode_scenes, scene_index)
+    # Ensure the review channel on the CALLER first: populate
+    # returns a shallow copy, so it shares this exact list object
+    # with the caller only when the list already exists here.
     existing = scene.get("review_reasons")
     if not isinstance(existing, list):
         existing = []
         scene["review_reasons"] = existing
+    populated = _render_populated_scene(scene)
+    contract, needs, reasons = validate_shot_contract(populated, episode_scenes, scene_index)
     if needs:
         for r in reasons:
             if r not in existing:
                 existing.append(r)
         scene["needs_review"] = True
     corrected = contract.get("corrected_theme")
-    if corrected and corrected != str(scene.get("world_theme") or "").lower():
-        out = dict(scene)
+    if corrected and corrected != str(populated.get("world_theme") or "").lower():
+        out = dict(populated)
         out["world_theme"] = corrected
         return out
-    return scene
+    return populated
 
 
 def context_check(scene: dict) -> dict:

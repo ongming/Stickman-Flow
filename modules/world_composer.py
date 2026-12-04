@@ -1171,6 +1171,608 @@ def scene_objects_from_bg(bg_description: str) -> list[dict]:
     return entries
 
 
+# ── R7-A: render-time shot_spec derivation ───────────────────────────────
+# Until-done round 7 diagnosis (measured, VERIFICATION_REPORT §6):
+# the depth composer, library resolver and rig consume
+# ``shot_spec`` — but the render path populated none of it from the
+# data it already receives, so every new mechanism starved
+# (``objects: []``, ``palette: null``, no primary, ``idle_breathe``
+# despite "Reach toward..."). This section derives a spec at render
+# time from evidence the scene already carries, so the existing
+# consumers execute on real scenes. It is the ONLY new derivation
+# path: storyboard-time spec building stays in script_gen.py, which
+# this module never imports (no new top-level import, no cycle).
+#
+# NARRATION BOUNDARY (read the whole block before touching this code):
+# ``narration`` is spoken-only evidence. It is NEVER a source of
+# objects, places, actions or themes here: no object is ever created
+# from narration, no location is ever inferred from it, and the
+# character verb is never classified from it. Its ONE use is a
+# tie-break vote in primary selection: among objects ALREADY
+# evidenced by the diagram / bg_description, the one whose name the
+# narration also carries may be chosen as primary. A narration
+# naming nothing evidenced changes nothing. Title is never read.
+# ``action_description`` / ``visual_action`` are the choreography
+# fields: they alone feed the character-verb classifiers, exactly
+# as the rig already consumes them (never narration).
+#
+# Sources, in order, all pre-existing scene fields (no new input):
+#   objects:  the scene_objects diagram, mapped with the depth
+#             grade of script_gen._shot_spec_objects_from_scene_objects
+#             (foreground 1.24 / midground 1.06 / background 0.88 /
+#             sky 0.76); else scene_objects_from_bg + normalize
+#             (the shared diagram completion: dedup, layer fix, cap).
+#   primary:  exactly one. shot_intent hero_prop/subject matching
+#             exactly one derived object, else a narration key-noun
+#             matching a derived object (boundary above), else the
+#             largest object in midground/foreground (grade scale;
+#             all-background/sky shots fall back to largest overall).
+#             The primary's scale is boosted like the plan path in
+#             script_gen (x1.25, capped 2.0, strictly above the rest)
+#             so the contract's primary-visibility check (n) holds.
+#   character: verb from action_description/visual_action via
+#             classify_action_family + _script_motions (both lazy
+#             imports inside the function — no top-level import, no
+#             cycle); positions from stickman_x/y + end; facing /
+#             expression only when already an enum value in code.
+#   camera:   framing = first SHOT_TYPES value among shot_spec >
+#             shot_intent.framing > shot_type (the plan vocabulary
+#             "ots"/"top_down"/... is NOT silently mapped to a shot
+#             type: an unlisted intent framing falls through to
+#             shot_type instead of being guessed); movement from
+#             camera_motion; zoom only when the existing spec
+#             already carries a number (never invented).
+#   theme:    family = world_theme verbatim; palette/light = enum
+#             tokens parsed from the PALETTE:/LIGHT: segments of
+#             bg_description only (absent -> None, never guessed;
+#             lighting_mood is deliberately NOT consulted here).
+#   physics:  world_physics when an enum value, else "normal"
+#             (the plan path's default).
+#   fx:       shot_intent.fx filtered to the fx enum, minus the
+#             no-value tokens "auto"/"none" (plan-path rule).
+#
+# Enum tables below are COPIES of the enums in script_gen.py (same
+# values, same spelling), because this module must not import
+# script_gen. Drift is caught by the R7-A probe, which validates
+# every derived spec with the real validate_shot_spec.
+# Two measured gaps are recorded, not papered over:
+#   * Families reach / wave / look_up / look_down have NO preset
+#     verb in ANIM_PRESETS (stickman_rig._apply_action_family_pose
+#     draws them parametrically over a generic idle base). The spec
+#     therefore cannot name them as character.action without
+#     inventing an enum value; the staged stickman_anim (usually
+#     the generic idle_breathe base the family overlay already
+#     applies to) is kept, and a later round must read the family
+#     from action_description/visual_action via
+#     classify_action_family — the same classifier the rig uses.
+#   * When normalize_scene_objects drops EVERY fallback entry
+#     (F3 S02: the prose names only "cloud", which has no
+#     canonical), derivation falls back to the raw fallback
+#     entries mapped with grade scale, so the shot still declares
+#     its evidenced object instead of deriving nothing at all.
+#     The fallback reuses normalize's layer-default positions and
+#     only skips its canonical filter; it fires solely when the
+#     normalized list is empty.
+
+_RENDER_SPEC_LAYERS = ("foreground", "midground", "background", "sky")
+_RENDER_SPEC_LAYER_DEPTH = {"sky": 0.1, "background": 0.3, "midground": 0.6, "foreground": 0.9}
+# SHOT_TYPES (script_gen.py) — the framing enum validate_shot_spec checks.
+_RENDER_SPEC_SHOT_TYPES = (
+    "closeup", "extreme_closeup", "medium", "wide", "low_angle",
+    "high_angle", "tracking", "dutch_zoom", "rule_thirds_left",
+    "rule_thirds_right", "worm_eye_up", "bird_eye_down",
+    "over_the_shoulder", "silhouette_backlit",
+)
+# CAMERA_MOTIONS (script_gen.py) — the movement enum.
+_RENDER_SPEC_CAMERA_MOTIONS = (
+    "zoom_in", "zoom_in_fast", "zoom_out", "zoom_out_fast",
+    "zoom_pulse", "pan_left", "pan_right", "shake", "face_snap_zoom",
+    "double_punch", "freeze_punch", "handheld_cinematic",
+    "whip_pan_right",
+)
+_RENDER_SPEC_FACINGS = ("front", "side_right", "side_left", "back_ots", "silhouette", "auto")
+# SHOT_SPEC_EXPRESSIONS (script_gen.py): eye_state + brow_mode vocab.
+_RENDER_SPEC_EXPRESSIONS = (
+    "bloodshot", "eye_bags", "closed_tight",
+    "neutral", "shocked", "worried", "angry", "happy",
+)
+_RENDER_SPEC_PALETTES = (
+    "midnight_indigo", "crimson_noir", "frost_cyan", "shadow_violet",
+    "amber_panic", "pitch_black_red", "emerald_toxic", "golden_cinema",
+    "cyber_magenta",
+)
+# SHOT_SPEC_LIGHTS (script_gen.py) — LIGHTING_MOODS keys + golden lights.
+_RENDER_SPEC_LIGHTS = (
+    "auto", "day_sunny", "morning_sun", "golden_sunset", "starry_night",
+    "3am_dark", "backlit_nightmare", "cyber_neon", "storm_overcast",
+    "red_emergency", "amber_panic", "amber_warning_strobe",
+)
+_RENDER_SPEC_FX = (
+    "impact_flash", "radial_burst", "vignette_focus", "rgb_glitch",
+    "cinema_bars", "auto", "none",
+    "speed_lines", "impact_shake", "motion_blur_background",
+)
+_RENDER_SPEC_PHYSICS = (
+    "normal", "zero_gravity", "heavy_crash", "time_freeze",
+    "chaos_storm", "spotlight_twist", "violent_impact",
+)
+# Motion (shot_contract._script_motions) -> preset verb. The table is
+# the rig/contract mapping itself (shot_contract._ANIM_MOTION +
+# stickman_rig._apply_action_family_pose preset map): every value is
+# an ANIM_PRESETS key, nothing invented.
+_RENDER_SPEC_MOTION_VERBS = {
+    "fly": "fly_sky", "float": "float_panic", "fall": "freefall",
+    "run": "run_fast", "walk": "walk_casual", "sit": "sit_think",
+    "kneel": "kneel_plead", "lie": "lie_flat_floor",
+    "stand_still": "idle_breathe", "tremble": "shiver_freeze",
+}
+# Family (character_director._ACTION_POSE_FAMILIES) -> preset verb,
+# only where the rig itself samples a preset for the family.
+# reach / wave / look_up / look_down are DELIBERATELY absent: no
+# preset verb exists for them in code (see the section header).
+_RENDER_SPEC_FAMILY_VERBS = {
+    "point": "idea_point", "shield": "shield_duck",
+    "locomotion": "walk_casual", "locomotion_fast": "run_fast",
+    "swim": "swim_tread", "freeze": "shiver_freeze",
+}
+# Generic grammar words, never key nouns (narration vote only).
+_RENDER_SPEC_STOPWORDS = frozenset({
+    "a", "an", "the", "of", "in", "on", "at", "to", "from", "with",
+    "and", "or", "is", "are", "was", "were", "be", "by", "for",
+})
+
+
+def _render_spec_norm(text) -> str:
+    """Normalise a name for comparison: lowercase, words separated."""
+    return re.sub(r"[^a-z0-9]+", " ", str(text or "").lower()).strip()
+
+
+def _render_spec_key_words(text) -> list[str]:
+    """Content words of a name: normalised, stopwords and 1-2 letter
+    fragments dropped (they match everywhere and prove nothing)."""
+    return [w for w in _render_spec_norm(text).split()
+            if w not in _RENDER_SPEC_STOPWORDS and len(w) >= 3]
+
+
+def _render_spec_segment(bg: str, marker: str) -> str:
+    """Text after ``MARKER:`` up to the next labelled segment, or "".
+
+    Markers are the five labelled segments of a structured
+    bg_description. Unlabelled prose has no segment to parse.
+    """
+    text = str(bg or "")
+    markers = ("FOREGROUND:", "MIDGROUND:", "BACKGROUND:", "LIGHT:", "PALETTE:")
+    start = text.upper().find(marker)
+    if start < 0:
+        return ""
+    body_start = start + len(marker)
+    end = len(text)
+    for other in markers:
+        if other == marker:
+            continue
+        idx = text.upper().find(other, body_start)
+        if 0 <= idx < end:
+            end = idx
+    return text[body_start:end]
+
+
+def _render_spec_enum_token(segment: str, tokens) -> Optional[str]:
+    """First enum token named (whole-token) in ``segment``, else None.
+
+    The segment's prose ("amber panic", "day sunny") is normalised
+    the same way the enum is spelled ("amber_panic"), so a colour /
+    light description names an enum only when it actually spells
+    one. Nothing is guessed from colour words: "red" never becomes
+    red_emergency, "amber" alone never becomes amber_panic.
+    """
+    norm = re.sub(r"[^a-z0-9]+", "_", str(segment or "").lower()).strip("_")
+    if not norm:
+        return None
+    padded = f"_{norm}_"
+    for token in tokens:
+        if f"_{token}_" in padded:
+            return token
+    return None
+
+
+def _render_spec_grade(layer: str) -> tuple[float, float]:
+    """(depth, scale) grade for a layer (builder formula, pinned)."""
+    depth = _RENDER_SPEC_LAYER_DEPTH.get(str(layer or "").strip().lower(), 0.6)
+    return depth, round(0.7 + 0.6 * depth, 2)
+
+
+def _render_spec_objects_from_diagram(raw) -> list[dict]:
+    """Map a scene_objects diagram exactly as
+    script_gen._shot_spec_objects_from_scene_objects does: asset =
+    query verbatim, layer (midground fallback), slot = normalised
+    {x, y} coordinates when both are numeric else "center_back",
+    depth + grade scale. No canonical filter, no dedup, no
+    mutation — the builder's own semantics, copied, not improved.
+    """
+    out: list[dict] = []
+    if not isinstance(raw, list):
+        return out
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        query = str(item.get("query") or "").strip()
+        if not query:
+            continue
+        layer = str(item.get("layer") or "midground").strip().lower()
+        if layer not in _RENDER_SPEC_LAYERS:
+            layer = "midground"
+        if isinstance(item.get("x"), (int, float)) and isinstance(item.get("y"), (int, float)) \
+                and not isinstance(item.get("x"), bool) and not isinstance(item.get("y"), bool):
+            slot: object = {"x": float(item["x"]), "y": float(item["y"])}
+        else:
+            slot = "center_back"
+        depth, scale = _render_spec_grade(layer)
+        out.append({"asset": query, "layer": layer, "slot": slot,
+                    "scale": scale, "depth": depth})
+    return out
+
+
+def _render_spec_objects_from_bg(bg: str, scene: Optional[dict]) -> list[dict]:
+    """Map the bg_description fallback diagram through normalize.
+
+    scene_objects_from_bg gives per-layer entries; normalize
+    completes them (dedup, layer fix, cap) and drops unmapped
+    entries with a reason. Only when normalize drops EVERYTHING
+    does the empty-normalize fallback keep the raw entries (grade
+    scale, layer-default position) — see the section header.
+    """
+    entries = scene_objects_from_bg(bg)
+    if not entries:
+        return []
+    try:
+        normalized, _reasons = normalize_scene_objects(entries, scene)
+    except Exception:
+        normalized = []
+    if normalized:
+        out: list[dict] = []
+        for obj in normalized:
+            layer = str(obj.get("layer") or "midground").strip().lower()
+            if layer not in _RENDER_SPEC_LAYERS:
+                layer = "midground"
+            depth, scale = _render_spec_grade(layer)
+            out.append({
+                "asset": str(obj.get("query") or ""),
+                "layer": layer,
+                "slot": {"x": float(obj.get("x")), "y": float(obj.get("y"))},
+                "scale": scale, "depth": depth,
+            })
+        return out
+    # Empty-normalize fallback: every entry was unmapped, but the
+    # prose still evidences them; declare them rather than deriving
+    # no spec at all. Positions reuse normalize's layer defaults.
+    out = []
+    for entry in entries:
+        layer = str(entry.get("layer") or "midground").strip().lower()
+        if layer not in _RENDER_SPEC_LAYERS:
+            layer = "midground"
+        dx, dy = _LAYER_DEFAULT_XY[layer]
+        try:
+            x = float(entry.get("x")) if entry.get("x") is not None else dx
+        except (TypeError, ValueError):
+            x = dx
+        try:
+            y = float(entry.get("y")) if entry.get("y") is not None else dy
+        except (TypeError, ValueError):
+            y = dy
+        depth, scale = _render_spec_grade(layer)
+        query = str(entry.get("query") or "").strip()
+        if not query:
+            continue
+        out.append({"asset": query, "layer": layer,
+                    "slot": {"x": min(0.97, max(0.03, x)),
+                             "y": min(0.97, max(0.03, y))},
+                    "scale": scale, "depth": depth})
+    return out
+
+
+def _render_spec_name_matches(asset: str, candidate: str, canonical_query) -> bool:
+    """True when ``candidate`` names ``asset``: normalised equality,
+    or the same shared canonical (focal_registry). Candidate is a
+    plan value (hero_prop / subject), never narration."""
+    if not asset or not candidate:
+        return False
+    if _render_spec_norm(asset) == _render_spec_norm(candidate):
+        return True
+    if canonical_query is None:
+        return False
+    try:
+        ca, cc = canonical_query(asset), canonical_query(candidate)
+    except Exception:
+        return False
+    return bool(ca) and ca == cc
+
+
+def _render_spec_pick_primary(objects: list[dict], scene: dict, intent: dict) -> int:
+    """Index of the primary object (exactly one), by the priority in
+    the section header. Never raises; -1 is impossible here (the
+    caller guarantees a non-empty list) but kept as a guard.
+    """
+    if not objects:
+        return -1
+    try:
+        from modules.focal_registry import canonical_query as _cq
+    except Exception:
+        _cq = None
+    # 1. shot_intent hero_prop, then subject: exactly one match wins.
+    hero = str(intent.get("hero_prop") or scene.get("hero_prop") or "").strip()
+    subject = str(intent.get("subject") or "").strip()
+    for candidate in (hero, subject):
+        if not candidate:
+            continue
+        matches = [i for i, o in enumerate(objects)
+                   if _render_spec_name_matches(str(o.get("asset") or ""), candidate, _cq)]
+        if len(matches) == 1:
+            return matches[0]
+    # 2. Narration key-noun vote (boundary in the section header):
+    #    only among objects already derived. A full-phrase match
+    #    outranks a single shared word; scale breaks the rest.
+    narration = str(scene.get("narration") or "")
+    narr_padded = f" {_render_spec_norm(narration)} "
+    narr_words = set(_render_spec_key_words(narration))
+    best_idx, best_key = -1, None
+    for i, o in enumerate(objects):
+        asset = str(o.get("asset") or "")
+        words = _render_spec_key_words(asset)
+        if not words:
+            continue
+        phrase = 1 if f" {_render_spec_norm(asset)} " in narr_padded else 0
+        shared = 1 if narr_words & set(words) else 0
+        if not (phrase or shared):
+            continue
+        key = (phrase, shared, float(o.get("scale") or 0.0), -i)
+        if best_key is None or key > best_key:
+            best_key, best_idx = key, i
+    if best_idx >= 0:
+        return best_idx
+    # 3. Largest in midground/foreground, else largest overall.
+    #    Grade scale already encodes depth, so "largest" is the
+    #    grade maximum; ties keep the earliest object.
+    pool = [i for i, o in enumerate(objects)
+            if str(o.get("layer") or "") in ("midground", "foreground")] or list(range(len(objects)))
+    best = pool[0]
+    for i in pool[1:]:
+        if float(objects[i].get("scale") or 0.0) > float(objects[best].get("scale") or 0.0):
+            best = i
+    return best
+
+
+def _render_spec_character(scene: dict, existing_spec: dict) -> dict:
+    """Character block: verb from the choreography fields only.
+
+    Classifier imports are lazy, inside this function: shot_contract
+    is stdlib-only and character_director / stickman_rig import no
+    sibling at top level, so no cycle can form; a failed import
+    degrades to "no mapping" instead of raising. Priority: the
+    most specific scripted motion, then the action family, then the
+    staged stickman_anim when it is itself a valid verb, then the
+    generic idle_breathe base (the base the family overlay applies
+    to in the rig). Narration is never classified.
+    """
+    action_text = str(scene.get("action_description") or scene.get("visual_action") or "")
+    motions: list = []
+    try:
+        from modules.shot_contract import _script_motions as _motions_fn
+        motions = _motions_fn(action_text) or []
+    except Exception:
+        motions = []
+    family = None
+    try:
+        from modules.character_director import classify_action_family as _classify_fn
+        family = _classify_fn(action_text)
+    except Exception:
+        family = None
+    try:
+        from modules.stickman_rig import ANIM_PRESETS as _presets
+        valid_verbs = set(_presets) | {"none"}
+    except Exception:
+        valid_verbs = {"none"}
+    action = None
+    for motion in motions:
+        verb = _RENDER_SPEC_MOTION_VERBS.get(str(motion))
+        if verb and verb in valid_verbs:
+            action = verb
+            break
+    if action is None and family:
+        verb = _RENDER_SPEC_FAMILY_VERBS.get(str(family))
+        if verb and verb in valid_verbs:
+            action = verb
+    if action is None:
+        staged = str(scene.get("stickman_anim") or "").strip()
+        if staged in valid_verbs:
+            action = staged
+    if action is None:
+        action = "idle_breathe" if "idle_breathe" in valid_verbs else "none"
+
+    def _coord(value, fallback=None):
+        if isinstance(value, (int, float)) and not isinstance(value, bool) \
+                and 0.0 <= float(value) <= 1.0:
+            return float(value)
+        if fallback is not None:
+            return _coord(fallback)
+        return None
+
+    start_x = _coord(scene.get("stickman_x"))
+    start_y = _coord(scene.get("stickman_y"))
+    end_x = _coord(scene.get("stickman_end_x"), start_x)
+    end_y = _coord(scene.get("stickman_end_y"), start_y)
+    character: dict = {"action": action}
+    if start_x is not None:
+        character["start_x"] = start_x
+    if start_y is not None:
+        character["start_y"] = start_y
+    if end_x is not None:
+        character["end_x"] = end_x
+    if end_y is not None:
+        character["end_y"] = end_y
+    facing = str(scene.get("facing") or "auto").strip()
+    character["facing"] = facing if facing in _RENDER_SPEC_FACINGS else "auto"
+    # Expression: the existing spec's, else the scene's eye_state —
+    # only when already an enum value (plan-path rule). No enum
+    # exists beyond these values; anything else is dropped, never
+    # guessed.
+    expr = None
+    existing_ch = existing_spec.get("character") if isinstance(existing_spec, dict) else None
+    if isinstance(existing_ch, dict):
+        expr = existing_ch.get("expression")
+    if expr is None:
+        expr = scene.get("eye_state")
+    if expr is not None and str(expr) in _RENDER_SPEC_EXPRESSIONS:
+        character["expression"] = str(expr)
+    return character
+
+
+def _render_spec_camera(scene: dict, intent: dict, existing_spec: dict) -> dict:
+    """Camera block. Framing/movement are taken only when already
+    enum values; an unlisted value falls through to the next
+    source instead of being mapped or guessed."""
+    camera: dict = {}
+    framing = None
+    existing_cam = existing_spec.get("camera") if isinstance(existing_spec, dict) else None
+    candidates = []
+    if isinstance(existing_cam, dict):
+        candidates.append(existing_cam.get("framing"))
+    candidates.append(intent.get("framing"))
+    candidates.append(scene.get("shot_type"))
+    for cand in candidates:
+        value = str(cand or "").strip()
+        if value in _RENDER_SPEC_SHOT_TYPES:
+            framing = value
+            break
+    if framing:
+        camera["framing"] = framing
+    movement = None
+    move_candidates = [scene.get("camera_motion"), scene.get("camera_fx")]
+    if isinstance(existing_cam, dict):
+        move_candidates.append(existing_cam.get("movement"))
+    for cand in move_candidates:
+        value = str(cand or "").strip()
+        if value in _RENDER_SPEC_CAMERA_MOTIONS:
+            movement = value
+            break
+    if movement:
+        camera["movement"] = movement
+    if isinstance(existing_cam, dict):
+        zoom = existing_cam.get("zoom")
+        if isinstance(zoom, (int, float)) and not isinstance(zoom, bool):
+            camera["zoom"] = zoom
+    return camera
+
+
+def _derive_render_shot_spec(scene: dict):
+    """Build the render-time shot_spec for one scene, or None.
+
+    Returns None when the scene already carries a spec with a
+    non-empty objects[] (leave it absolutely alone), when no
+    objects can be evidenced at all, or when the scene is not a
+    dict. Never mutates its input: every object in the returned
+    spec is freshly built.
+    """
+    if not isinstance(scene, dict):
+        return None
+    existing = scene.get("shot_spec")
+    if isinstance(existing, dict):
+        objs = existing.get("objects")
+        if isinstance(objs, list) and len(objs) > 0:
+            return None
+    existing_spec = existing if isinstance(existing, dict) else {}
+    intent = scene.get("shot_intent")
+    intent = intent if isinstance(intent, dict) else {}
+    # Objects: stored diagram first (builder mapping), else the
+    # bg_description fallback through normalize.
+    objects = _render_spec_objects_from_diagram(scene.get("scene_objects"))
+    if not objects:
+        objects = _render_spec_objects_from_bg(str(scene.get("bg_description") or ""), scene)
+    if not objects:
+        return None
+    primary_idx = _render_spec_pick_primary(objects, scene, intent)
+    for i, obj in enumerate(objects):
+        obj["primary"] = (i == primary_idx)
+    # Prominence boost (plan-path rule): the primary is strictly
+    # the largest object, capped at 2.0.
+    if 0 <= primary_idx < len(objects):
+        primary = objects[primary_idx]
+        others = [float(o.get("scale") or 0.0) for j, o in enumerate(objects) if j != primary_idx]
+        top = max(others) if others else 0.0
+        primary["scale"] = round(min(2.0, max(float(primary.get("scale") or 0.0) * 1.25, top + 0.01)), 2)
+    bg = str(scene.get("bg_description") or "")
+    family = str(scene.get("world_theme") or "").strip() or None
+    theme = {
+        "family": family,
+        "palette": _render_spec_enum_token(_render_spec_segment(bg, "PALETTE:"), _RENDER_SPEC_PALETTES),
+        "light": _render_spec_enum_token(_render_spec_segment(bg, "LIGHT:"), _RENDER_SPEC_LIGHTS),
+    }
+    physics = str(scene.get("world_physics") or "normal").strip()
+    if physics not in _RENDER_SPEC_PHYSICS:
+        physics = "normal"
+    fx_raw = intent.get("fx")
+    fx = [str(f) for f in fx_raw
+          if isinstance(fx_raw, list) and str(f) in _RENDER_SPEC_FX and str(f) not in ("auto", "none")]
+    return {
+        "objects": objects,
+        "character": _render_spec_character(scene, existing_spec),
+        "camera": _render_spec_camera(scene, intent, existing_spec),
+        "theme": theme,
+        "physics": physics,
+        "fx": fx,
+    }
+
+
+def derive_render_shot_spec(scene) -> Optional[dict]:
+    """Derive a render-time shot_spec from a scene's own evidence.
+
+    Pure and total: never mutates ``scene``, never raises (any
+    error degrades to None, i.e. "no derived spec — render exactly
+    as before"). Returns None when the scene already carries a
+    dict shot_spec with a non-empty objects[]: an existing spec is
+    left absolutely alone, whatever its other fields say. See the
+    R7-A section header for the source order and the narration
+    boundary. Narration is spoken-only: it is read here solely as
+    a primary-selection vote among objects already evidenced by
+    the diagram / bg_description, never as a source of objects,
+    places or actions.
+    """
+    try:
+        return _derive_render_shot_spec(scene)
+    except Exception:
+        return None
+
+
+def populate_render_spec(scene):
+    """Return the scene carrying a shot_spec, without mutating it.
+
+    COPY-ONLY, by contract: a scene that already carries a valid
+    spec (dict shot_spec with non-empty objects[]) or that already
+    carries ``_shot_spec_source == "render_derived"`` is returned
+    as the ORIGINAL object, untouched. Otherwise, when derivation
+    succeeds, a SHALLOW copy is returned carrying ``shot_spec`` +
+    ``_shot_spec_source = "render_derived"`` — shallow, so the
+    caller's ``review_reasons`` list object is shared with the
+    copy (the render choke point appends flags through it). When
+    derivation yields nothing, the original object is returned.
+    Idempotent: populate(populate(x)) returns the same spec (the
+    second call hits the already-derived short-circuit).
+    """
+    if not isinstance(scene, dict):
+        return scene
+    spec = scene.get("shot_spec")
+    if isinstance(spec, dict) and isinstance(spec.get("objects"), list) and len(spec["objects"]) > 0:
+        return scene
+    if scene.get("_shot_spec_source") == "render_derived":
+        return scene
+    derived = derive_render_shot_spec(scene)
+    if derived is None:
+        return scene
+    out = dict(scene)
+    out["shot_spec"] = derived
+    out["_shot_spec_source"] = "render_derived"
+    return out
+
+
 # ── R4-D: per-shot focal repetition demotion ─────────────────────────────
 # A storyboard recipe is often copied verbatim across every shot of an
 # episode (rule 10 in the script prompt: same location = same recipe),

@@ -11,13 +11,22 @@ S02 13-category list in the R6-LIB manifest — no whole sets vendored.
 Every vendored file: valid XML, has a `viewBox`, 0 embedded raster, 0
 text/font dependency, 0 script/`on*`/external reference after sanitize.
 
+Re-verified 2026-12-05 (round R7-C, from the VM, independently of the
+2026-12-04 checks): every license below was re-fetched from its origin;
+every vendored file was re-fetched from its recorded source URL and
+compared geometry/fills against the committed file (see the
+"License checks" table). The noto license-text gap is resolved in this
+round — see the noto row. No vendored SVG file was added, removed, or
+modified in R7-C; the only new file is `noto-LICENSE.txt` (verbatim
+upstream text).
+
 ## License checks (re-verified 2026-12-04)
 
 | Set | License (checked) | Check source (2026-12-04) |
 |---|---|---|
-| fluent-emoji-flat | MIT | Iconify collections API `license` object (`https://api.iconify.design/collections?prefixes=...`, SPDX `MIT`, url `https://github.com/microsoft/fluentui-emoji/blob/main/LICENSE`) + `iconify/icon-sets` `collections.md` ("Fluent Emoji Flat — License: MIT"). License text fetched verbatim from the raw LICENSE URL. |
-| noto | Apache 2.0 | Iconify collections API (`SPDX Apache-2.0`, license url `https://github.com/googlefonts/noto-emoji/blob/main/svg/LICENSE`) + `collections.md` ("Noto Emoji — License: Apache 2.0"). DISCREPANCY: the linked `svg/LICENSE` file itself returned HTTP 404 on 2026-12-04 (both raw fetch and page fetch). Recorded in `NOTICE.md`; re-check before push. The noto-emoji root `LICENSE` fetched the same day is an OFL font license — NOT the emoji SVG license; it was not used. |
-| game-icons | CC BY 3.0 (per author; a few CC0) | `https://github.com/game-icons/icons/blob/master/license.txt` read verbatim (CC BY 3.0, "Each sub-folders … correspond to a different contributor", "include a mention 'Icons made by {author}'") + Iconify collections API (`CC BY 3.0`, same license URL) + `collections.md` ("Game Icons — License: CC BY 3.0"). Authors below come from the upstream folder of each file. |
+| fluent-emoji-flat | MIT | Iconify collections API `license` object (`https://api.iconify.design/collections?prefixes=...`, SPDX `MIT`, url `https://github.com/microsoft/fluentui-emoji/blob/main/LICENSE`) + `iconify/icon-sets` `collections.md` ("Fluent Emoji Flat — License: MIT"). License text fetched verbatim from the raw LICENSE URL (HTTP 200 both 2026-12-04 and 2026-12-05). R7-C: each of the 3 vendored files re-fetched from its Iconify source URL (HTTP 200) — viewBox, element count, fills and path data identical to the committed files except the documented `1em` → `32` size normalisation. |
+| noto | Apache 2.0 | Iconify collections API (`SPDX Apache-2.0`, license url `https://github.com/googlefonts/noto-emoji/blob/main/svg/LICENSE`) + `collections.md` ("Noto Emoji — License: Apache 2.0"). RESOLVED 2026-12-05 (R7-C): the linked `svg/LICENSE` path returns HTTP 404 because upstream restructured the repo on 2026-09-17 (`svg/` → `2D/svg/`); the license file now published at `2D/svg/LICENSE` was fetched verbatim (raw URL HTTP 200, 574 bytes, contains "Licensed under the Apache License, Version 2.0", SHA-256 in `NOTICE.md` §2) and vendored as `noto-LICENSE.txt`. The repo-root `LICENSE` is the OFL 1.1 font license (HTTP 200, 0 occurrences of "Apache") and does NOT govern the SVGs. The 5 emoji source files exist under `2D/svg/` (HTTP 200 each: `emoji_u26f0`, `emoji_u1f3e2`, `emoji_u1f334`, `emoji_u1f40b`, `emoji_u1f6a6`); their palettes match the vendored Iconify-served files. R7-C: each of the 5 vendored files re-fetched from its Iconify source URL (HTTP 200). |
+| game-icons | CC BY 3.0 (per author; a few CC0) | `https://github.com/game-icons/icons/blob/master/license.txt` read verbatim (CC BY 3.0, "Each sub-folders … correspond to a different contributor", "include a mention 'Icons made by {author}'") + Iconify collections API (`CC BY 3.0`, same license URL) + `collections.md` ("Game Icons — License: CC BY 3.0"). Authors below come from the upstream folder of each file. R7-C: `license.txt` re-fetched 2026-12-05 (HTTP 200, 1421 bytes, byte-identical to the `NOTICE.md` §3.1 quotation); each of the 20 files re-fetched from `raw.githubusercontent.com/game-icons/icons/master/<author>/<name>.svg` (HTTP 200 at the claimed author folder for all 20) — path data identical to the committed file after the documented plate-path removal, glyph fill `#fff` → `currentColor` as documented. No attribution correction was needed. |
 | openmoji (runtime only) | CC BY-SA 4.0 | Iconify collections API. Not vendored. See `RUNTIME_ATTRIBUTION.md`. |
 | twemoji (runtime only) | CC BY 4.0 | Iconify collections API. Not vendored. See `RUNTIME_ATTRIBUTION.md`. |
 | Kenney | CC0 1.0 | `https://kenney.nl/support` ("all game assets … are public domain licensed (CC0)", "Attribution is not required"). License is clean; the FORMAT/download is the blocker — see "Not vendored" below. |
@@ -39,7 +48,9 @@ no API key.
 
 ### noto (Apache 2.0, Google Inc)
 
-Same endpoint as above.
+License text: `noto-LICENSE.txt` in this directory — verbatim fetch of
+upstream `2D/svg/LICENSE`, 2026-12-05 (see `NOTICE.md` §2 for URL, size,
+SHA-256, and why the old `svg/LICENSE` URL 404s). Same endpoint as above.
 
 | File | Source URL |
 |---|---|

@@ -24,14 +24,16 @@ same `iconify_engine` fetch path and are covered by the same table below.
 | Prefix (runtime) | License | Attribution required? | Author / source |
 |---|---|---|---|
 | `fluent-emoji-flat` | MIT | Keep the copyright/license notice in the repo (this file + `NOTICE.md` §1) | Microsoft Corporation — https://github.com/microsoft/fluentui-emoji — license: https://github.com/microsoft/fluentui-emoji/blob/main/LICENSE |
-| `noto` | Apache 2.0 | Keep license + NOTICE; state changes if modified | Google Inc — https://github.com/googlefonts/noto-emoji — license: https://github.com/googlefonts/noto-emoji/blob/main/svg/LICENSE (returns HTTP 404 as of 2026-12-04; see `NOTICE.md` §2) |
+| `noto` | Apache 2.0 | Keep license + NOTICE; state changes if modified | Google Inc — https://github.com/googlefonts/noto-emoji — license file: https://github.com/googlefonts/noto-emoji/blob/main/2D/svg/LICENSE (vendored verbatim as `noto-LICENSE.txt`; the old `svg/LICENSE` URL recorded by Iconify returns HTTP 404 since upstream moved `svg/` → `2D/svg/` on 2026-09-17 — resolved 2026-12-05, see `NOTICE.md` §2; the repo-root `LICENSE` is the OFL font license and does not govern the SVGs) |
 | `openmoji` | CC BY-SA 4.0 | YES — credit OpenMoji + link + indicate changes; adaptations (including recolour/restyle) must be shared under the same license | OpenMoji — https://github.com/hfg-gmuend/openmoji — license: https://creativecommons.org/licenses/by-sa/4.0/ |
 | `twemoji` | CC BY 4.0 | YES — credit Twitter/Twemoji + link + indicate changes | Twitter — https://github.com/jdecked/twemoji — license: https://creativecommons.org/licenses/by/4.0/ |
 | `game-icons` | CC BY 3.0 (per author; a few CC0) | YES — per-author credit: "Icons made by {author}. Available on https://game-icons.net" | GameIcons — https://github.com/game-icons/icons — license: https://github.com/game-icons/icons/blob/master/license.txt |
 
 License facts re-verified 2026-12-04 from the Iconify collections API
 license objects + `iconify/icon-sets` `collections.md` (see
-`SOURCES.md`). The Iconify framework's own license does NOT cover the
+`SOURCES.md`), and re-verified 2026-12-05 (R7-C) from the origins,
+including resolution of the noto license-file move (`svg/LICENSE` →
+`2D/svg/LICENSE`). The Iconify framework's own license does NOT cover the
 icons; each set's license above governs.
 
 ## Required credit lines (copy-ready)

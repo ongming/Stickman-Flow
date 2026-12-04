@@ -11,7 +11,10 @@ and is recorded per asset in `manifest.json` (`recolor_mode`).
 License for each set was re-checked independently on 2026-12-04 from the
 origin (Iconify collections API + `iconify/icon-sets` `collections.md`,
 game-icons `license.txt`, Kenney support page). See `SOURCES.md` for the
-exact check sources and dates.
+exact check sources and dates. On 2026-12-05 (round R7-C) all three sets
+were re-verified again from their origins, and the noto license-text gap
+(§2) was resolved: the upstream license file was found at its moved path
+(`2D/svg/LICENSE`) and is vendored verbatim as `noto-LICENSE.txt`.
 
 ## 1. fluent-emoji-flat — MIT (3 files)
 
@@ -54,24 +57,54 @@ exact check sources and dates.
 - Author: Google Inc — https://github.com/googlefonts/noto-emoji
 - License: Apache 2.0 (SPDX `Apache-2.0`), per the Iconify collections API
   license object and `iconify/icon-sets` `collections.md` (both checked
-  2026-12-04). The license file linked by both sources
+  2026-12-04, re-checked 2026-12-05) AND the license file published in
+  the upstream SVG source directory itself, reproduced verbatim below
+  and vendored as `noto-LICENSE.txt` in this directory (fetched verbatim
+  from
+  https://raw.githubusercontent.com/googlefonts/noto-emoji/main/2D/svg/LICENSE
+  on 2026-12-05: HTTP 200, 574 bytes, SHA-256
+  `611ceab36dae96644ca84e8ace6873821790192bf6f73b0d0624a21b24b4b332`;
+  blob page:
+  https://github.com/googlefonts/noto-emoji/blob/main/2D/svg/LICENSE).
+  The file is the short Apache-2.0 header notice published by upstream
+  for that directory (it points to the full license text at
+  https://www.apache.org/licenses/LICENSE-2.0); no text has been added
+  or invented — `noto-LICENSE.txt` is byte-identical to the fetch.
+- Why the old URL was 404 (resolved 2026-12-05, R7-C): the license URL
+  recorded by Iconify/collections.md
   (`https://github.com/googlefonts/noto-emoji/blob/main/svg/LICENSE`)
-  returned HTTP 404 when fetched on 2026-12-04, so no license text is
-  reproduced here — the discrepancy is recorded, not papered over.
-  Re-checked 2026-12-04 (R6 integration): the raw URL
-  (https://raw.githubusercontent.com/googlefonts/noto-emoji/main/svg/LICENSE)
-  and the blob page URL both still return HTTP 404, so the upstream
-  noto-emoji license text itself remains unverified — no text is
-  reproduced or invented here. The generic Apache-2.0 terms at
-  https://www.apache.org/licenses/LICENSE-2.0 were confirmed
-  reachable the same day; that confirms the license's terms, not
-  that this file is the noto-emoji license file. Before any public
-  push, re-check the noto URL again; keep this notice + a statement
-  of the changes made (sanitize / id-namespacing / size
-  normalisation, listed above).
+  returned HTTP 404 on 2026-12-04 and still does on 2026-12-05, because
+  upstream restructured the repository on 2026-09-17 ("change the
+  directory structure"): the `svg/` directory moved to `2D/svg/`, and
+  its `LICENSE` moved with it. The GitHub API recursive tree of `main`
+  (checked 2026-12-05) lists exactly one `LICENSE` under the SVG source
+  tree: `2D/svg/LICENSE`. The repo-root `LICENSE` is a different file:
+  it is the SIL Open Font License 1.1 governing the emoji *fonts*
+  (verified 2026-12-05: HTTP 200, 4330 bytes, zero occurrences of
+  "Apache"), and it does NOT govern these SVG images — do not cite it
+  as the SVG license. The upstream README's license section agrees
+  with this split: fonts under OFL, "tools and most image resources"
+  under Apache 2.0.
 - Changes made to the files: see the header of this notice (sanitize,
   id-namespacing, `1em` → viewBox size). No colours were changed in the
-  committed files.
+  committed files. This statement of changes is kept here as required
+  by the Apache 2.0 license for modified files.
+
+```
+Copyright 2013 Google, Inc. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+```
 
 ## 3. game-icons — CC BY 3.0, per-author attribution (20 files)
 
