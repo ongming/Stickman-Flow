@@ -2,7 +2,9 @@
 object_painters.py — parameterised hand-drawn object painters.
 
 One painter per object FAMILY (tower, robot, monster, bridge, castle,
-sun/sunset, herd, lake, cliff). Every painter draws in the same
+sun/sunset, herd, lake, cliff, plus the R6-E GAP families: rubble,
+cracked_ground, layered_clouds, speed_streaks, dust_burst,
+fire_hydrant, smoke, airship). Every painter draws in the same
 200x200 local box the focal registry uses (centre 100,100, ink
 ``#141724`` outlines, flat colours), and takes ONLY geometry /
 pose / palette parameters — never a topic name, never a per-topic
@@ -76,12 +78,61 @@ _PALETTES = {
         "red": {"body": "#b45309", "trim": "#7c2d12", "accent": "#f59e0b"},
         "ice": {"body": "#cbd5e1", "trim": "#94a3b8", "accent": "#ffffff"},
     },
+    # R6-E GAP painters (rubbe/debris, cracked ground, layered clouds,
+    # speed streaks, dust burst, hydrant spray, smoke, airship). Same
+    # {body, trim, accent} shape; spray/smoke water and vapour colours
+    # stay fixed inside the painter so a palette never turns water
+    # brown or smoke orange.
+    "rubble": {
+        "stone": {"body": "#78716c", "trim": "#57534e", "accent": "#a8a29e"},
+        "brick": {"body": "#b45309", "trim": "#7c2d12", "accent": "#fca5a5"},
+        "grey": {"body": "#94a3b8", "trim": "#64748b", "accent": "#e2e8f0"},
+    },
+    "cracked_ground": {
+        "stone": {"body": "#94a3b8", "trim": "#64748b", "accent": "#475569"},
+        "dirt": {"body": "#92400e", "trim": "#78350f", "accent": "#57534e"},
+        "asphalt": {"body": "#475569", "trim": "#334155", "accent": "#94a3b8"},
+    },
+    "layered_clouds": {
+        "day": {"body": "#ffffff", "trim": "#dbeafe", "accent": "#93c5fd"},
+        "sunset": {"body": "#fdba74", "trim": "#fb923c", "accent": "#fef3c7"},
+        "storm": {"body": "#94a3b8", "trim": "#64748b", "accent": "#e2e8f0"},
+    },
+    "speed_streaks": {
+        "white": {"body": "#ffffff", "trim": "#e2e8f0", "accent": "#ffffff"},
+        "amber": {"body": "#fbbf24", "trim": "#f59e0b", "accent": "#fef3c7"},
+        "grey": {"body": "#cbd5e1", "trim": "#94a3b8", "accent": "#f1f5f9"},
+    },
+    "dust_burst": {
+        "dust": {"body": "#d6c29f", "trim": "#a16207", "accent": "#fef3c7"},
+        "sand": {"body": "#e7c98a", "trim": "#b45309", "accent": "#fffbeb"},
+        "grey": {"body": "#a8a29e", "trim": "#78716c", "accent": "#e7e5e4"},
+    },
+    "fire_hydrant": {
+        "red": {"body": "#dc2626", "trim": "#7f1d1d", "accent": "#fca5a5"},
+        "yellow": {"body": "#facc15", "trim": "#a16207", "accent": "#fef9c3"},
+        "brass": {"body": "#b45309", "trim": "#78350f", "accent": "#fde68a"},
+    },
+    "smoke": {
+        "grey": {"body": "#cbd5e1", "trim": "#94a3b8", "accent": "#f1f5f9"},
+        "dark": {"body": "#57534e", "trim": "#292524", "accent": "#a8a29e"},
+        "white": {"body": "#ffffff", "trim": "#e2e8f0", "accent": "#ffffff"},
+    },
+    "airship": {
+        "brass": {"body": "#b45309", "trim": "#78350f", "accent": "#fde047"},
+        "red": {"body": "#dc2626", "trim": "#7f1d1d", "accent": "#fef3c7"},
+        "teal": {"body": "#0d9488", "trim": "#134e4a", "accent": "#ccfbf1"},
+    },
 }
 
 _DEFAULT_PALETTE = {
     "tower": "stone", "robot": "brass", "monster": "violet",
     "bridge": "stone", "castle": "stone", "sun": "day",
     "herd": "green", "lake": "blue", "cliff": "stone",
+    "rubble": "stone", "cracked_ground": "stone",
+    "layered_clouds": "day", "speed_streaks": "white",
+    "dust_burst": "dust", "fire_hydrant": "red", "smoke": "grey",
+    "airship": "brass",
 }
 
 # Width / height ratio (in PIXELS) of the drawing inside its
@@ -97,6 +148,15 @@ _ASPECTS = {
     "bridge": 1.56, "stone_bridge": 1.56, "wooden_bridge": 1.56,
     "cloud_bridge": 1.56, "lake": 1.64, "herd": 1.65, "flock": 2.18,
     "sun": 1.0, "sunset_sun": 1.62,
+    # R6-E GAP families (measured from each painter's drawn box).
+    "rubble": 1.64, "debris": 1.64,
+    "cracked_ground": 1.64, "cracked_sidewalk": 1.64,
+    "layered_clouds": 1.86, "clouds": 1.86,
+    "speed_streaks": 2.40, "speed_lines": 2.40,
+    "dust_burst": 1.30,
+    "fire_hydrant": 1.72, "hydrant_spray": 1.72,
+    "smoke": 0.85, "smoke_plume": 0.85, "tire_smoke": 1.80,
+    "airship": 1.90,
 }
 
 
@@ -503,6 +563,375 @@ def paint_cliff(params=None) -> str:
     )
 
 
+# ── Rubble / debris (R6-E GAP) ────────────────────────────────────────────
+# A pile of broken chunks: angular polygons with crack lines and
+# pebbles, wide and low so it reads as ground debris, not a rock.
+# Params: count 3..8 (chunks), variant "pile"/"scattered",
+# palette (stone/brick/grey).
+
+_RUBBLE_CHUNKS = [
+    # (points, fill-role) in the 200x200 box; drawn back-to-front.
+    ("28,168 62,138 96,150 88,178 44,184", "trim"),
+    ("78,160 108,128 142,140 136,172 96,178", "body"),
+    ("126,166 152,140 182,152 176,180 140,184", "trim"),
+    ("52,142 74,120 96,128 88,148 60,150", "body"),
+    ("104,132 124,112 146,120 138,140 112,140", "accent"),
+    ("16,176 34,158 52,166 44,184 22,184", "body"),
+    ("158,140 174,124 190,132 184,150 164,148", "body"),
+]
+
+
+def paint_rubble(params=None) -> str:
+    params = params or {}
+    c = _colours("rubble", params)
+    count = int(_clamp(params.get("count", 5), 3, 8, 5))
+    variant = _choice(params, "variant", ("pile", "scattered"), "pile")
+    parts = [
+        f'<ellipse cx="100" cy="184" rx="90" ry="9" fill="{INK}" fill-opacity="0.18"/>'
+    ]
+    chunks = _RUBBLE_CHUNKS[:count]
+    if variant == "scattered":
+        # Same chunks, spread: shift the outer chunks outward/down so
+        # the pile reads as debris thrown across the ground.
+        shifted = []
+        for i, (pts, role) in enumerate(chunks):
+            dx = (-14 if i % 3 == 0 else (14 if i % 3 == 2 else 0))
+            dy = 6 if i % 2 == 0 else 0
+            moved = " ".join(
+                f"{float(x) + dx:.0f},{float(y) + dy:.0f}"
+                for x, y in (p.split(",") for p in pts.split(" "))
+            )
+            shifted.append((moved, role))
+        chunks = shifted
+    for pts, role in chunks:
+        parts.append(
+            f'<polygon points="{pts}" fill="{c[role]}" stroke="{INK}" '
+            f'stroke-width="4" stroke-linejoin="round"/>'
+        )
+    # Crack lines across the two largest chunks + pebbles.
+    parts.append(
+        f'<polyline points="88,146 100,158 94,170" fill="none" stroke="{INK}" stroke-width="3"/>'
+        f'<polyline points="140,148 150,158 146,168" fill="none" stroke="{INK}" stroke-width="3"/>'
+        f'<circle cx="66" cy="186" r="5" fill="{c["trim"]}" stroke="{INK}" stroke-width="2.5"/>'
+        f'<circle cx="118" cy="188" r="4" fill="{c["trim"]}" stroke="{INK}" stroke-width="2.5"/>'
+        f'<circle cx="162" cy="186" r="5" fill="{c["body"]}" stroke="{INK}" stroke-width="2.5"/>'
+    )
+    return "".join(parts)
+
+
+# ── Cracked ground (R6-E GAP) ─────────────────────────────────────────────
+# A large cracked ground slab: the ground itself, not a small cracked
+# object. Cracks radiate from one impact point; the "lifted" variant
+# tilts one slab up (golden S02 sidewalk slab) with a shadow gap.
+# Params: variant "flat"/"lifted", cracks 2..6, crack_x 0..1 (impact
+# point across the slab), palette (stone/dirt/asphalt).
+
+def paint_cracked_ground(params=None) -> str:
+    params = params or {}
+    c = _colours("cracked_ground", params)
+    variant = _choice(params, "variant", ("flat", "lifted"), "flat")
+    n_cracks = int(_clamp(params.get("cracks", 4), 2, 6, 4))
+    cx = 20 + 160 * _clamp(params.get("crack_x", 0.5), 0.0, 1.0, 0.5)
+    slab = (
+        f'<polygon points="8,118 192,118 188,192 12,192" fill="{c["body"]}" '
+        f'stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+        f'<line x1="10" y1="142" x2="190" y2="142" stroke="{INK}" stroke-width="3"/>'
+        f'<line x1="11" y1="168" x2="189" y2="168" stroke="{INK}" stroke-width="3"/>'
+        f'<line x1="70" y1="118" x2="70" y2="192" stroke="{INK}" stroke-width="3"/>'
+        f'<line x1="132" y1="118" x2="132" y2="192" stroke="{INK}" stroke-width="3"/>'
+    )
+    # Short jagged cracks around the impact point (fixed fan, first
+    # N): two segments each, staying near the impact so they read as
+    # cracks in the slab instead of sticks laid across it.
+    fan = [
+        (cx - 34, 138), (cx - 20, 160), (cx + 6, 132), (cx + 30, 142),
+        (cx + 38, 162), (cx - 38, 126),
+    ]
+    cracks = ""
+    for ex, ey in fan[:n_cracks]:
+        mx, my = (cx + ex) / 2 + 4, (124 + ey) / 2 - 3
+        cracks += (
+            f'<polyline points="{cx:.0f},124 {mx:.0f},{my:.0f} {ex:.0f},{ey:.0f}" '
+            f'fill="none" stroke="{INK}" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>'
+        )
+    lifted = ""
+    if variant == "lifted":
+        # One slab section tilts up around its left edge: a clear
+        # raised parallelogram overlapping the slab's top edge, with
+        # its thickness face and a dark gap underneath.
+        x0 = max(16.0, min(96.0, cx - 36))
+        lifted = (
+            f'<polygon points="{x0:.0f},122 {x0 + 72:.0f},122 {x0 + 72:.0f},132 {x0:.0f},132" '
+            f'fill="{INK}" fill-opacity="0.35"/>'
+            f'<polygon points="{x0:.0f},122 {x0 + 72:.0f},100 {x0 + 78:.0f},116 {x0 + 6:.0f},132" '
+            f'fill="{c["trim"]}" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+            f'<line x1="{x0 + 6:.0f}" y1="124" x2="{x0 + 74:.0f}" y2="104" stroke="{INK}" stroke-width="2.5"/>'
+            f'<line x1="{x0 + 22:.0f}" y1="120" x2="{x0 + 26:.0f}" y2="106" stroke="{INK}" stroke-width="2.5"/>'
+            f'<line x1="{x0 + 48:.0f}" y1="113" x2="{x0 + 52:.0f}" y2="101" stroke="{INK}" stroke-width="2.5"/>'
+        )
+    return slab + cracks + lifted
+
+
+# ── Layered clouds (R6-E GAP) ─────────────────────────────────────────────
+# Big multi-layer clouds: a small pale back row and a large front row,
+# so a sky reads as layered depth instead of one pictogram puff.
+# Params: layers 1..2, count 2..5 (front puffs), palette
+# (day/sunset/storm). The front row always fills the box width.
+
+def _cloud_puff(cx: float, cy: float, s: float, fill: str, stroke_w: float, opacity: float = 1.0) -> str:
+    return (
+        f'<g fill="{fill}" fill-opacity="{opacity:.2f}" stroke="{INK}" stroke-width="{stroke_w}">'
+        f'<circle cx="{cx - 34 * s:.0f}" cy="{cy:.0f}" r="{20 * s:.0f}"/>'
+        f'<circle cx="{cx:.0f}" cy="{cy - 14 * s:.0f}" r="{26 * s:.0f}"/>'
+        f'<circle cx="{cx + 34 * s:.0f}" cy="{cy:.0f}" r="{20 * s:.0f}"/>'
+        f'<rect x="{cx - 52 * s:.0f}" y="{cy - 2 * s:.0f}" width="{104 * s:.0f}" height="{22 * s:.0f}" rx="{11 * s:.0f}"/>'
+        f'</g>'
+    )
+
+
+def paint_layered_clouds(params=None) -> str:
+    params = params or {}
+    c = _colours("layered_clouds", params)
+    layers = int(_clamp(params.get("layers", 2), 1, 2, 2))
+    count = int(_clamp(params.get("count", 3), 2, 5, 3))
+    parts = []
+    if layers == 2:
+        for bx, by, bs in ((48, 52, 0.5), (100, 42, 0.56), (152, 52, 0.5)):
+            parts.append(_cloud_puff(bx, by, bs, c["trim"], 3, 0.85))
+    # Front puffs stay inside the box: centres inset by the puff half
+    # width (a puff spans ~104*s wide), so nothing clips at the edges.
+    front = [(48, 126, 0.68), (100, 116, 0.8), (152, 126, 0.68),
+             (76, 138, 0.6), (124, 138, 0.6)]
+    for fx, fy, fs in front[:count]:
+        parts.append(_cloud_puff(fx, fy, fs, c["body"], 4))
+    return "".join(parts)
+
+
+# ── Speed streaks (R6-E GAP) ──────────────────────────────────────────────
+# Horizontal motion streaks, all pointing ONE way: the taper points
+# backwards (the trail), the thick end leads. Golden S02 needs them
+# eastward; "west" mirrors the whole set. Params: direction
+# "east"/"west", count 3..8, speed 0..1 (streak length), palette.
+
+def paint_speed_streaks(params=None) -> str:
+    params = params or {}
+    c = _colours("speed_streaks", params)
+    direction = _choice(params, "direction", ("east", "west"), "east")
+    count = int(_clamp(params.get("count", 5), 3, 8, 5))
+    speed = _clamp(params.get("speed", 0.7), 0.0, 1.0, 0.7)
+    rows = [
+        (46, 0.90), (78, 1.00), (110, 0.80), (140, 0.95), (168, 0.70),
+        (62, 0.60), (126, 0.65), (154, 0.55),
+    ]
+    parts = []
+    for y, weight in rows[:count]:
+        length = 60 + 110 * speed * weight
+        thick = 3 + 5 * weight
+        x0 = 100 - length / 2
+        x1 = 100 + length / 2
+        if direction == "west":
+            x0, x1 = 200 - x1, 200 - x0
+        lead, tail = (x1, x0) if direction == "east" else (x0, x1)
+        # Tapered streak: thin at the trailing tail, thick at the lead.
+        parts.append(
+            f'<polygon points="{tail:.0f},{y - 1:.0f} {lead:.0f},{y - thick / 2:.0f} '
+            f'{lead:.0f},{y + thick / 2:.0f} {tail:.0f},{y + 1:.0f}" '
+            f'fill="{c["body"]}" fill-opacity="{0.55 + 0.35 * weight:.2f}"/>'
+        )
+        parts.append(
+            f'<line x1="{tail:.0f}" y1="{y + thick + 4:.0f}" x2="{tail + (length * 0.35 if direction == "east" else -length * 0.35):.0f}" '
+            f'y2="{y + thick + 4:.0f}" stroke="{c["trim"]}" stroke-width="2.5" stroke-linecap="round" '
+            f'fill-opacity="0.6"/>'
+        )
+    return "".join(parts)
+
+
+# ── Dust burst (R6-E GAP) ─────────────────────────────────────────────────
+# A radial dust burst at the exact spot feet leave the ground: puffs
+# thrown up and out from one ground origin, plus a ground haze.
+# Params: radius 0..1 (spread), density 0..1 (puff count), palette.
+
+def paint_dust_burst(params=None) -> str:
+    params = params or {}
+    c = _colours("dust_burst", params)
+    radius = _clamp(params.get("radius", 0.7), 0.0, 1.0, 0.7)
+    density = _clamp(params.get("density", 0.7), 0.0, 1.0, 0.7)
+    ox, oy = 100.0, 172.0
+    parts = [
+        f'<ellipse cx="{ox:.0f}" cy="{oy + 8:.0f}" rx="{62 + 20 * radius:.0f}" ry="10" '
+        f'fill="{c["body"]}" fill-opacity="0.55"/>'
+    ]
+    rays = [(-72, 0.95), (-46, 1.0), (-18, 0.85), (14, 0.9), (42, 1.0), (68, 0.9)]
+    n_rays = max(3, int(round(len(rays) * density)))
+    for ang_deg, strength in rays[:n_rays]:
+        ang = math.radians(ang_deg)
+        # A thin throw streak along the ray first, so the burst reads
+        # as thrown outward, not as a cluster of bubbles.
+        reach = (34 + 62 * radius) * strength
+        tx, ty = ox + reach * math.sin(ang), oy - reach * math.cos(ang) * 0.82
+        parts.append(
+            f'<line x1="{ox:.0f}" y1="{oy - 4:.0f}" x2="{tx:.0f}" y2="{ty:.0f}" '
+            f'stroke="{c["trim"]}" stroke-width="3" stroke-linecap="round" fill-opacity="0.7"/>'
+        )
+        for step, frac in ((0.5, 0.6), (0.8, 0.4), (1.0, 0.26)):
+            dist = reach * step
+            px = ox + dist * math.sin(ang)
+            py = oy - dist * math.cos(ang) * 0.82
+            r = 15 * frac + 8 * radius * frac + 3
+            parts.append(
+                f'<circle cx="{px:.0f}" cy="{py:.0f}" r="{r:.0f}" fill="{c["body"]}" '
+                f'fill-opacity="{0.9 - 0.3 * step:.2f}" stroke="{INK}" stroke-width="2.5"/>'
+            )
+    parts.append(
+        f'<circle cx="{ox - 26:.0f}" cy="{oy - 6:.0f}" r="7" fill="{c["accent"]}" stroke="{INK}" stroke-width="2.5"/>'
+        f'<circle cx="{ox + 30:.0f}" cy="{oy - 4:.0f}" r="5" fill="{c["accent"]}" stroke="{INK}" stroke-width="2.5"/>'
+        f'<circle cx="{ox - 52:.0f}" cy="{oy + 2:.0f}" r="4" fill="{c["trim"]}" stroke="{INK}" stroke-width="2"/>'
+        f'<circle cx="{ox + 56:.0f}" cy="{oy + 4:.0f}" r="4" fill="{c["trim"]}" stroke="{INK}" stroke-width="2"/>'
+    )
+    return "".join(parts)
+
+
+# ── Fire hydrant + spray (R6-E GAP) ───────────────────────────────────────
+# A hydrant with a sideways water jet: body, dome, caps, flange and a
+# tapered jet + droplets + mist, all in ONE horizontal direction.
+# Params: direction "east"/"west", spray 0..1 (jet length),
+# palette (red/yellow/brass). Water colours stay fixed blue.
+
+_WATER = "#38bdf8"
+_WATER_LIGHT = "#bae6fd"
+
+
+def paint_fire_hydrant(params=None) -> str:
+    params = params or {}
+    c = _colours("fire_hydrant", params)
+    direction = _choice(params, "direction", ("east", "west"), "east")
+    spray = _clamp(params.get("spray", 0.8), 0.0, 1.0, 0.8)
+    # Hydrant sits left-of-centre when spraying east, mirrored west.
+    hx = 62.0 if direction == "east" else 138.0
+    sgn = 1.0 if direction == "east" else -1.0
+    jet_x0 = hx + sgn * 26
+    jet_len = 34 + 96 * spray
+    jet_x1 = jet_x0 + sgn * jet_len
+    body = (
+        f'<ellipse cx="{hx:.0f}" cy="188" rx="34" ry="7" fill="{INK}" fill-opacity="0.18"/>'
+        f'<rect x="{hx - 26:.0f}" y="178" width="52" height="12" rx="5" fill="{c["trim"]}" stroke="{INK}" stroke-width="4"/>'
+        f'<rect x="{hx - 18:.0f}" y="104" width="36" height="78" rx="8" fill="{c["body"]}" stroke="{INK}" stroke-width="5"/>'
+        f'<path d="M{hx - 18:.0f},112 Q{hx:.0f},84 {hx + 18:.0f},112 Z" fill="{c["body"]}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+        f'<rect x="{hx - 5:.0f}" y="86" width="10" height="12" rx="4" fill="{c["trim"]}" stroke="{INK}" stroke-width="3"/>'
+        f'<rect x="{hx - 30:.0f}" y="126" width="14" height="18" rx="6" fill="{c["trim"]}" stroke="{INK}" stroke-width="4"/>'
+        f'<rect x="{hx + 16:.0f}" y="126" width="14" height="18" rx="6" fill="{c["trim"]}" stroke="{INK}" stroke-width="4"/>'
+        f'<circle cx="{hx:.0f}" cy="146" r="9" fill="{c["accent"]}" stroke="{INK}" stroke-width="3.5"/>'
+        f'<line x1="{hx - 18:.0f}" y1="160" x2="{hx + 18:.0f}" y2="160" stroke="{INK}" stroke-width="3"/>'
+    )
+    # Jet: tapered polygon from the nozzle, droplets thinning out,
+    # mist puff at the far end. All x-coordinates follow sgn.
+    y_top, y_bot = 128.0, 142.0
+    jet = (
+        f'<polygon points="{jet_x0:.0f},{y_top:.0f} {jet_x1:.0f},{y_top + 4:.0f} '
+        f'{jet_x1:.0f},{y_bot - 4:.0f} {jet_x0:.0f},{y_bot:.0f}" '
+        f'fill="{_WATER}" fill-opacity="0.9"/>'
+        f'<line x1="{jet_x0:.0f}" y1="{(y_top + y_bot) / 2 - 3:.0f}" x2="{jet_x1:.0f}" '
+        f'y2="{(y_top + y_bot) / 2 - 3:.0f}" stroke="{_WATER_LIGHT}" stroke-width="4" stroke-linecap="round"/>'
+    )
+    drops = ""
+    for frac, r in ((0.45, 5), (0.65, 4), (0.85, 3)):
+        dx = jet_x0 + sgn * jet_len * frac
+        drops += (
+            f'<circle cx="{dx:.0f}" cy="{y_top - 8:.0f}" r="{r}" fill="{_WATER}" stroke="{INK}" stroke-width="2"/>'
+            f'<circle cx="{dx + sgn * 8:.0f}" cy="{y_bot + 8:.0f}" r="{max(2, r - 1)}" fill="{_WATER}" stroke="{INK}" stroke-width="2"/>'
+        )
+    mist = (
+        f'<ellipse cx="{jet_x1 + sgn * 10:.0f}" cy="{(y_top + y_bot) / 2:.0f}" rx="16" ry="12" '
+        f'fill="{_WATER_LIGHT}" fill-opacity="0.75" stroke="{INK}" stroke-width="2.5"/>'
+    )
+    return body + jet + drops + mist
+
+
+# ── Smoke (R6-E GAP) ──────────────────────────────────────────────────────
+# Two honest shapes, one mechanism: "plume" rises in an S-curve of
+# growing puffs; "tire" rolls low along the ground with a skid line
+# (golden S02 tire smoke). Params: variant "plume"/"tire",
+# density 0..1, drift 0..1 (top lean), palette.
+
+def paint_smoke(params=None) -> str:
+    params = params or {}
+    c = _colours("smoke", params)
+    variant = _choice(params, "variant", ("plume", "tire"), "plume")
+    density = _clamp(params.get("density", 0.7), 0.0, 1.0, 0.7)
+    drift = _clamp(params.get("drift", 0.4), 0.0, 1.0, 0.4)
+    if variant == "tire":
+        parts = [
+            f'<line x1="18" y1="182" x2="182" y2="182" stroke="{INK}" stroke-width="4" stroke-linecap="round"/>'
+            f'<line x1="30" y1="188" x2="120" y2="188" stroke="{INK}" stroke-width="3" stroke-dasharray="12 8" stroke-linecap="round"/>'
+        ]
+        puffs = [(44, 166, 14), (76, 158, 18), (110, 164, 15), (142, 170, 11), (162, 174, 8)]
+        n = max(2, int(round(len(puffs) * density)))
+        for px, py, pr in puffs[:n]:
+            parts.append(
+                f'<circle cx="{px}" cy="{py}" r="{pr}" fill="{c["body"]}" fill-opacity="0.85" '
+                f'stroke="{INK}" stroke-width="3"/>'
+                f'<circle cx="{px - 5}" cy="{py - 5}" r="{max(3, pr // 3)}" fill="{c["accent"]}" fill-opacity="0.8"/>'
+            )
+        return "".join(parts)
+    parts = []
+    stack = [(100, 168, 16), (92, 132, 20), (104, 96, 24), (96, 58, 27)]
+    lean = 26 * drift
+    for i, (px, py, pr) in enumerate(stack):
+        x = px + lean * (i / 3.0)
+        parts.append(
+            f'<circle cx="{x:.0f}" cy="{py}" r="{pr}" fill="{c["body"]}" '
+            f'fill-opacity="{0.9 - 0.13 * i:.2f}" stroke="{INK}" stroke-width="3.5"/>'
+            f'<circle cx="{x - pr // 3:.0f}" cy="{py - pr // 3}" r="{max(4, pr // 3)}" '
+            f'fill="{c["accent"]}" fill-opacity="0.7"/>'
+        )
+    parts.append(
+        f'<ellipse cx="100" cy="186" rx="40" ry="7" fill="{INK}" fill-opacity="0.15"/>'
+    )
+    return "".join(parts)
+
+
+# ── Airship (R6-E GAP, parametric) ────────────────────────────────────────
+# The registry already has a fixed airship fragment; this painter adds
+# the parameterised form (variant + palette) stream B can vary. The
+# envelope fills the box width; gondola, fins, struts and propeller
+# stay attached at every variant. Params: variant
+# "dirigible"/"balloon", palette (brass/red/teal).
+
+def paint_airship(params=None) -> str:
+    params = params or {}
+    c = _colours("airship", params)
+    variant = _choice(params, "variant", ("dirigible", "balloon"), "dirigible")
+    if variant == "balloon":
+        envelope = (
+            f'<ellipse cx="100" cy="76" rx="66" ry="44" fill="{c["body"]}" stroke="{INK}" stroke-width="6"/>'
+            f'<path d="M40,66 Q100,44 160,66" fill="none" stroke="{c["trim"]}" stroke-width="5"/>'
+            f'<path d="M38,88 Q100,66 162,88" fill="none" stroke="{c["trim"]}" stroke-width="5"/>'
+            f'<ellipse cx="78" cy="58" rx="20" ry="10" fill="{c["accent"]}" fill-opacity="0.8"/>'
+        )
+        gondola_y = 138
+    else:
+        envelope = (
+            f'<ellipse cx="100" cy="70" rx="82" ry="30" fill="{c["body"]}" stroke="{INK}" stroke-width="6"/>'
+            f'<path d="M24,64 Q100,44 176,64" fill="none" stroke="{c["trim"]}" stroke-width="5"/>'
+            f'<path d="M24,78 Q100,58 176,78" fill="none" stroke="{c["trim"]}" stroke-width="5"/>'
+            f'<polygon points="176,60 194,70 176,80" fill="{c["accent"]}" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+            f'<polygon points="168,92 182,112 158,100" fill="{c["trim"]}" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+            f'<ellipse cx="70" cy="58" rx="18" ry="9" fill="{c["accent"]}" fill-opacity="0.85"/>'
+        )
+        gondola_y = 118
+    return (
+        envelope +
+        f'<line x1="84" y1="{gondola_y - 14}" x2="84" y2="{gondola_y}" stroke="{INK}" stroke-width="3"/>'
+        f'<line x1="116" y1="{gondola_y - 14}" x2="116" y2="{gondola_y}" stroke="{INK}" stroke-width="3"/>'
+        f'<rect x="72" y="{gondola_y}" width="56" height="30" rx="8" fill="{c["trim"]}" stroke="{INK}" stroke-width="5"/>'
+        f'<rect x="80" y="{gondola_y + 7}" width="12" height="12" fill="{c["accent"]}" stroke="{INK}" stroke-width="2.5"/>'
+        f'<rect x="108" y="{gondola_y + 7}" width="12" height="12" fill="{c["accent"]}" stroke="{INK}" stroke-width="2.5"/>'
+        f'<circle cx="142" cy="{gondola_y + 14}" r="10" fill="none" stroke="{INK}" stroke-width="3"/>'
+        f'<line x1="142" y1="{gondola_y + 2}" x2="142" y2="{gondola_y + 26}" stroke="{INK}" stroke-width="3" stroke-linecap="round"/>'
+        f'<line x1="130" y1="{gondola_y + 14}" x2="154" y2="{gondola_y + 14}" stroke="{INK}" stroke-width="3" stroke-linecap="round"/>'
+    )
+
+
 # ── Dispatcher ────────────────────────────────────────────────────────────
 
 _PAINTERS = {
@@ -529,6 +958,23 @@ _PAINTERS = {
                                         "formation": (p or {}).get("formation") or "arc"}),
     "lake": paint_lake,
     "cliff": paint_cliff,
+    # R6-E GAP families (record source: painter:<family>).
+    "rubble": paint_rubble,
+    "debris": paint_rubble,
+    "cracked_ground": paint_cracked_ground,
+    "cracked_sidewalk": lambda p=None: paint_cracked_ground(
+        {**(p or {}), "variant": (p or {}).get("variant") or "lifted"}),
+    "layered_clouds": paint_layered_clouds,
+    "clouds": paint_layered_clouds,
+    "speed_streaks": paint_speed_streaks,
+    "speed_lines": paint_speed_streaks,
+    "dust_burst": paint_dust_burst,
+    "fire_hydrant": paint_fire_hydrant,
+    "hydrant_spray": paint_fire_hydrant,
+    "smoke": paint_smoke,
+    "smoke_plume": lambda p=None: paint_smoke({**(p or {}), "variant": "plume"}),
+    "tire_smoke": lambda p=None: paint_smoke({**(p or {}), "variant": "tire"}),
+    "airship": paint_airship,
 }
 
 PAINTER_CANONICALS = frozenset(_PAINTERS)

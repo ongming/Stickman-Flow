@@ -159,6 +159,51 @@ _QUERY_ALIASES = {
     "blimp": "airship",
     "zeppelin": "airship",
     "pedestal": "pedestal",
+    # R6-E: support-vocabulary stems (world_composer._SUPPORT_QUERY_STEMS)
+    # as canonical aliases, so canonical_query() recognises a support
+    # stem the same way the token fallback in _is_support_query() does.
+    # Adding them here changes no rendering: none of these canonicals
+    # is a registry fragment, so resolve_focal_fragment() still falls
+    # through to the Iconify path exactly as before.
+    "plinth": "plinth",
+    "plinths": "plinth",
+    "stone plinth": "plinth",
+    "podium": "podium",
+    "podiums": "podium",
+    "dais": "dais",
+    "socle": "socle",
+    "socles": "socle",
+    "riser": "riser",
+    "risers": "riser",
+    "stand": "stand",
+    "stands": "stand",
+    "base": "base",
+    "bases": "base",
+    "platform": "platform",
+    "platforms": "platform",
+    "mount": "mount",
+    "mounts": "mount",
+    "bracket": "bracket",
+    "brackets": "bracket",
+    "stone pedestal": "pedestal",
+    # R6-E: painter-family phrases (modules/object_painters.py). These
+    # canonicals are painter families, not registry fragments; the
+    # alias only gives canonical_query() a stable name for them.
+    # A bare "smoke" is deliberately NOT aliased: the gate classifies
+    # smoke as atmosphere/non-focal, and the painter is reached via
+    # "tire smoke" / "smoke plume" or directly via paint_object().
+    "rubble": "rubble",
+    "debris": "rubble",
+    "cracked ground": "cracked_ground",
+    "cracked sidewalk": "cracked_sidewalk",
+    "speed streaks": "speed_streaks",
+    "speed lines": "speed_streaks",
+    "dust burst": "dust_burst",
+    "fire hydrant": "fire_hydrant",
+    "hydrant": "fire_hydrant",
+    "layered clouds": "layered_clouds",
+    "tire smoke": "tire_smoke",
+    "smoke plume": "smoke_plume",
     "jewel": "jewel",
     "gem": "jewel",
     "wind jewel": "jewel",
@@ -219,6 +264,168 @@ def canonical_query(query: str) -> str:
     if " " not in q and q in _FRAGMENTS:
         return q
     return ""
+
+
+# ── Library filename normalisation (R6-E) ─────────────────────────────────
+# Library asset filenames ("plinth_02.svg", "game-icons__office-chair.svg",
+# "noto/whale.svg") must be normalised to a canonical BEFORE any
+# vendoring / matching step: numeric suffixes and separators are
+# stripped, then the stem is mapped through an explicit table. A stem
+# with no table entry maps to "" — never a guess.
+#
+# Phrase tables for the GATE live in OTHER files and are NOT touched
+# here (this file's scope is the registry + this normaliser):
+#   * modules/context_gate.py  — OBJECT_VOCABULARY phrase table
+#     (pedestal entry with "bệ đá"/"bệ" at ~line 565)
+#   * modules/shot_contract.py — phrase table (pedestal at ~line 1394)
+#   * modules/world_composer.py — _SUPPORT_QUERY_STEMS (~line 1317) and
+#     _is_support_query()
+# Coordinator: if gate phrase matching must recognise plinth / podium /
+# dais / socle / riser, add those stems to THOSE tables; do not add
+# substring matching here. A bare "bệ" is ambiguous on its own —
+# matching must reuse the existing phrase tables with phrase
+# boundaries, never a raw substring check — so "bệ" alone is in
+# UNMAPPED_FILENAME_STEMS and normalises to "".
+
+# The vendored subset (source of truth: assets/library/manifest.json).
+# Qualified filenames (prefix + name) resolve only when the pair is
+# in this set — e.g. "noto__castle.svg" is NOT here (noto:castle was
+# excluded at vendoring for >8 fills), so it normalises to "".
+_VENDORED_LIBRARY_IDS = frozenset({
+    "fluent-emoji-flat:castle", "fluent-emoji-flat:newspaper",
+    "fluent-emoji-flat:whale",
+    "noto:mountain", "noto:office-building", "noto:palm-tree",
+    "noto:whale", "noto:vertical-traffic-light",
+    "game-icons:bridge", "game-icons:stone-bridge", "game-icons:chest",
+    "game-icons:nest-eggs", "game-icons:oyster-pearl",
+    "game-icons:park-bench", "game-icons:temple-gate",
+    "game-icons:habitat-dome", "game-icons:rock-golem",
+    "game-icons:castle-ruins", "game-icons:wooden-fence",
+    "game-icons:desk", "game-icons:desk-lamp", "game-icons:lava",
+    "game-icons:tv-tower", "game-icons:office-chair",
+    "game-icons:trash-can", "game-icons:street-light",
+    "game-icons:dust-cloud", "game-icons:shattered-glass",
+})
+
+# Unqualified stems with exactly ONE canonical. Ambiguous stems
+# ("castle", "whale" — present in two vendored sets) are deliberately
+# ABSENT: an unqualified filename cannot choose between sets.
+_LIBRARY_FILENAME_STEMS = {
+    # Vendored game-icons stems (unique in the subset).
+    "bridge": "game-icons:bridge",
+    "stone-bridge": "game-icons:stone-bridge",
+    "chest": "game-icons:chest",
+    "nest-eggs": "game-icons:nest-eggs",
+    "oyster-pearl": "game-icons:oyster-pearl",
+    "park-bench": "game-icons:park-bench",
+    "temple-gate": "game-icons:temple-gate",
+    "habitat-dome": "game-icons:habitat-dome",
+    "rock-golem": "game-icons:rock-golem",
+    "castle-ruins": "game-icons:castle-ruins",
+    "wooden-fence": "game-icons:wooden-fence",
+    "desk": "game-icons:desk",
+    "desk-lamp": "game-icons:desk-lamp",
+    "lava": "game-icons:lava",
+    "tv-tower": "game-icons:tv-tower",
+    "office-chair": "game-icons:office-chair",
+    "trash-can": "game-icons:trash-can",
+    "street-light": "game-icons:street-light",
+    "dust-cloud": "game-icons:dust-cloud",
+    "shattered-glass": "game-icons:shattered-glass",
+    # Vendored noto / fluent stems unique in the subset.
+    "mountain": "noto:mountain",
+    "office-building": "noto:office-building",
+    "palm-tree": "noto:palm-tree",
+    "vertical-traffic-light": "noto:vertical-traffic-light",
+    "newspaper": "fluent-emoji-flat:newspaper",
+    # Support-vocabulary stems (canonical is the stem itself).
+    "pedestal": "pedestal",
+    "plinth": "plinth",
+    "podium": "podium",
+    "dais": "dais",
+    "socle": "socle",
+    "riser": "riser",
+    "stand": "stand",
+    "base": "base",
+    "platform": "platform",
+    "mount": "mount",
+    "bracket": "bracket",
+    # Painter-family stems (modules/object_painters.py, R6-E).
+    "rubble": "rubble",
+    "debris": "rubble",
+    "cracked-ground": "cracked_ground",
+    "cracked-sidewalk": "cracked_sidewalk",
+    "speed-streaks": "speed_streaks",
+    "speed-lines": "speed_streaks",
+    "dust-burst": "dust_burst",
+    "fire-hydrant": "fire_hydrant",
+    "hydrant": "fire_hydrant",
+    "layered-clouds": "layered_clouds",
+    "tire-smoke": "tire_smoke",
+    "smoke-plume": "smoke_plume",
+}
+
+# Stems investigated in R6-LIB / R6-E with NO canonical. Recorded so a
+# later round does not guess one: "f1-car" is the wrong vehicle type,
+# "brick"/"sidewalk"/"skyscraper" name a part / surface / horizon
+# mechanism rather than a drawable object, "speed-boat" /
+# "high-speed-train" are not streaks, and a bare "bệ" is ambiguous.
+UNMAPPED_FILENAME_STEMS = frozenset({
+    "f1-car", "brick", "sidewalk", "skyscraper",
+    "speed-boat", "high-speed-train", "bệ",
+})
+
+_NUM_SUFFIX_RE = re.compile(r"^(?P<stem>.*?)(?:[_\-.]v?\d+|[_-]\d+[a-z]?)$")
+_KNOWN_SET_PREFIXES = frozenset({
+    "fluent-emoji-flat", "noto", "game-icons", "openmoji", "twemoji",
+})
+
+
+def _strip_filename_suffix(stem: str) -> str:
+    """Strip ONE trailing numeric/version suffix (_02, -2, _v3, ...)."""
+    prev = None
+    cur = stem
+    while prev != cur:
+        prev = cur
+        m = _NUM_SUFFIX_RE.match(cur)
+        if m and m.group("stem"):
+            cur = m.group("stem")
+    return cur
+
+
+def normalize_library_filename(filename: str) -> str:
+    """Canonical id for a library asset filename, or "" when unmapped.
+
+    Accepts "plinth_02.svg", "game-icons__office-chair.svg",
+    "noto/whale.svg", "office_chair-2.png". Separators ("_", "-", " ")
+    are equivalent; a trailing numeric/version suffix is stripped;
+    an unqualified stem shared by two vendored sets (e.g. "whale")
+    is ambiguous and returns "". Never raises, never guesses.
+    """
+    raw = str(filename or "").strip().lower()
+    if not raw:
+        return ""
+    base = raw.replace("\\", "/").rsplit("/", 1)[-1]
+    # Directory-qualified form: "noto/whale.svg" keeps its set prefix.
+    parts = [p for p in raw.replace("\\", "/").split("/") if p]
+    prefix = None
+    if len(parts) >= 2 and parts[-2] in _KNOWN_SET_PREFIXES:
+        prefix = parts[-2]
+    if "." in base:
+        base = base.rsplit(".", 1)[0]
+    if "__" in base:
+        maybe_prefix, _, name = base.partition("__")
+        if maybe_prefix in _KNOWN_SET_PREFIXES:
+            prefix = maybe_prefix
+            base = name
+    stem = _strip_filename_suffix(base).strip("-_ ")
+    stem = re.sub(r"[_\s]+", "-", stem)
+    if prefix:
+        canon = f"{prefix}:{stem}"
+        return canon if canon in _VENDORED_LIBRARY_IDS else ""
+    if stem in UNMAPPED_FILENAME_STEMS:
+        return ""
+    return _LIBRARY_FILENAME_STEMS.get(stem, "")
 
 
 # ── Hand-drawn fragments (200x200 local box, centre 100,100) ─────────────

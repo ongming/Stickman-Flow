@@ -10,7 +10,7 @@ walking actor for a flying beat, a hidden actor for a "stands in the
 center" beat).
 
 This module is the single choke point for that cross-check. It is
-stdlib-only and imports nothing from ``modules`` so the other streams
+stdlib-only and imports nothing from the sibling package so the other streams
 can reuse it without import cycles, and it never rewrites narration:
 narration is READ-ONLY evidence here (the narration/TTS/subtitle legs
 are out of scope for this stream).
@@ -98,14 +98,27 @@ Design (see the Stream A report for the full note):
         otherwise, so legacy scenes are unaffected: recognised
         theme-family mismatch, structural problems in present
         ``objects[]`` entries, the richness floor on ``objects[]``
-        (FG/MG >= 3, BG >= 1 with depth, non-empty light/palette),
-        spec-layer vs prose-layer consistency, and exactly one
-        ``primary`` object with placement. No other enum is
-        validated (vocabularies unlisted); no scale comparison
-        across objects (semantics undefined); the consumption
-        audit and in-frame primary prominence need the R6
-        composer's per-object records and are insertion-point
-        comments in the (k) section, not code.
+        counting ONLY concrete objects (slot + positive scale;
+        R6-D, R5-C correction — prose is never counted), spec-layer
+        vs prose-layer consistency, and exactly one ``primary``
+        object with placement. No other enum is validated
+        (vocabularies unlisted).
+    (m) consume-all audit (R6-D, §1b/§2.3): when the scene carries
+        the composer's draw record (``_composer_draw_record``),
+        every declared ``objects[]`` asset must be placed or
+        dropped, with dropped entries naming asset + reason.
+        Silent with no record; placed extras are never flagged.
+    (n) primary visibility (R6-D, §5/§8): the primary object must
+        be the largest declared object by scale, and (with a draw
+        record) must be placed, not dropped, not >= 0.50 covered,
+        not < 0.50 remaining in the crop.
+    (o) focal_absent carried (R6-D): draw-record absent entries
+        surface as ``focal_absent`` conflicts through the normal
+        flagging channel, so they reach episode.json even when
+        the solver's shared-list append dropped them.
+    (p) pending spec-fx (R6-D): a validated golden fx enum with no
+        fragment implementation yet is flagged until the composer
+        records it as applied. Validated is not drawn.
     (l) LIGHT / PALETTE presence in a labelled 5-layer description
         (§1b floor, §10 light leg) — warning only, naming the empty
         side. Only descriptions naming all three spatial layers are
@@ -732,7 +745,7 @@ def _is_hidden(scene: dict) -> bool:
 # ---------------------------------------------------------------------------
 # Shared hero-frame hide predicate (R3-C).
 #
-# This module is stdlib-only and imports nothing from ``modules``, so
+# This module is stdlib-only and imports nothing from the sibling package, so
 # it is the one place both the layout solver
 # (``cartoon_engine.resolve_hero_actor_adjustment``) and the contract
 # check (``_check_hidden_actor`` below) can import the predicate from
@@ -1078,7 +1091,12 @@ def _check_anim_physics(scene: dict) -> list[dict]:
         })
     if _has_kw(text, _FLOAT_CUES):
         grounded = anim not in _AIRBORNE_ANIMS
-        if grounded and physics in ("normal", "heavy_crash"):
+        # R6-D: violent_impact is a grounding impact physics like
+        # heavy_crash (both added as WORLD_PHYSICS values); a
+        # weightless script with a grounded actor under either is
+        # the same contradiction. No behaviour equivalence is
+        # claimed for rendering — only this contradiction rule.
+        if grounded and physics in ("normal", "heavy_crash", "violent_impact"):
             conflicts.append({
                 "code": "anim_physics",
                 "severity": "warning",
@@ -1305,7 +1323,7 @@ def _check_anim_script(scene: dict) -> list[dict]:
 #
 # Local mirror of the repo's own object vocabulary (context_gate
 # OBJECT_VOCABULARY + focal_registry aliases + object painters) —
-# this module stays stdlib-only and imports nothing from ``modules``,
+# this module stays stdlib-only and imports nothing from the sibling package,
 # so the table is duplicated here in miniature, generic object words
 # only, no topic names. Narration / title are NEVER read here: the
 # context-gate rule is that they never evidence a place or an
@@ -1318,7 +1336,7 @@ def _check_anim_script(scene: dict) -> list[dict]:
 # asset, a recipe arch module, or a dedup-suppression record (the
 # object was intentionally suppressed as a duplicate of the hero —
 # accounted for, not missing). On top of that, the render-time
-# reconciler fills at most _FOCAL_CAP focal props from
+# reconciler fills at most _FOCAL_TOTAL_CAP focal props from
 # bg_description itself, so a bg-named object inside the cap counts
 # as drawn even when the stored recipe is null: flagging it would
 # claim the renderer never attempts it, which the reconciler's own
@@ -1337,23 +1355,27 @@ def _check_anim_script(scene: dict) -> list[dict]:
 # itself names the object is judged normally.
 # ---------------------------------------------------------------------------
 
-# Cap tension (R6-LIB, LIBRARY_EVALUATION.md cap_tension_hard —
-# READ, DO NOT RESOLVE HERE): this mirror counts the CURRENT
-# reconciler's kept-list cap (world_composer: len(kept) >= 4, two
-# sites) plus the separate diagram ceiling _SCENE_OBJECT_CAP = 6.
-# The §1b richness floor needs >= 7 objects (FG >= 3 + MG >= 3 +
-# BG >= 1), which NEITHER cap can satisfy literally — the floor is
-# UNREACHABLE under current caps. The per-layer-cap proposal
-# (FG/MG/BG <= 4, total <= 10) is UNAPPROVED and decided in
-# round 6. Therefore a beyond-cap flag from this check is a
-# RECORD of a drop under today's cap (object + slot position +
-# reason, in the message), NEVER a final verdict that the object
-# must stay dropped, and never a reason to lower the floor. When
-# round 6 changes cap semantics, this constant, the slot walk
-# and every cap-4 pin must be re-derived together (manifest
-# pin_impact); until then the mirror stays faithful to the
-# reconciler as it exists today.
-_FOCAL_CAP = 4
+# Cap semantics (R6-A, decided in round 6 — COMPOSER_PLAN §2.3):
+# the reconciler's caps are now PER LAYER (foreground / midground /
+# background / sky <= 4 each, total counted <= 10, diagram-explicit
+# and marked-support props exempt; world_composer
+# _SCENE_OBJECT_LAYER_CAPS / _SCENE_OBJECT_TOTAL_CAP). The old
+# total cap-4 and diagram ceiling 6 are gone, and with them the
+# cap_tension_hard unreachable floor: the §1b richness floor
+# (>= 7 objects: FG >= 3 + MG >= 3 + BG >= 1) fits inside the
+# per-layer/total budget. This mirror counts ONLY the total cap:
+# the flat slot walk carries no layer (the reconciler's layer is
+# geometric — slot/y — not the prose segment), so a per-layer
+# drop cannot be mirrored here; such drops surface through the
+# reconciler's own scene_object_cap:/bg_object_cap: records.
+# Counting the total only can under-flag (a 5th-in-layer object
+# counts as drawn here), never invent a missing object — the
+# mirror's stated safe direction. A beyond-cap flag from this
+# check is a RECORD of a drop under today's total cap (object +
+# slot position + reason, in the message), NEVER a final verdict
+# that the object must stay dropped, and never a reason to lower
+# the floor.
+_FOCAL_TOTAL_CAP = 10
 
 _KEY_OBJECT_PHRASES: dict[str, tuple[str, ...]] = {
     "tower": ("tower", "towers", "clock tower", "stone tower", "cloud tower",
@@ -1391,7 +1413,7 @@ _KEY_OBJECT_PHRASES: dict[str, tuple[str, ...]] = {
     "ship": ("ship", "ships", "boat", "boats", "sailboat", "ghost ship",
              "pirate ship", "thuyền", "con tàu", "tàu ma"),
     "chimney": ("chimney", "chimneys", "smokestack", "ống khói"),
-    "pedestal": ("pedestal", "pedestals", "bệ đá", "bệ"),
+    "pedestal": ("pedestal", "pedestals", "plinth", "podium", "dais", "socle", "riser", "bệ đá", "bệ"),
     "coral": ("coral", "coral reef", "san hô"),
     "rock": ("rock", "rocks", "stone", "stones", "tảng đá", "hòn đá"),
     "tree": ("tree", "trees", "palm tree", "ancient tree", "cây", "cây cọ"),
@@ -1525,7 +1547,9 @@ def _action_text(scene: dict) -> str:
 # (world_composer.reconcile_recipe_with_description, over
 # extract_bg_objects) fills them: stored focal props first, then
 # bg_description objects in WRITTEN chunk order, at most
-# _FOCAL_CAP props in total. A chunk that names a key object AND a
+# _FOCAL_TOTAL_CAP props in total (R6-A per-layer caps are NOT
+# mirrored — see the cap-semantics note at _FOCAL_TOTAL_CAP).
+# A chunk that names a key object AND a
 # chunk that names no vocabulary object at all ("fern leaves",
 # "footprints") each occupy exactly one slot — the reconciler's
 # open-vocabulary raw fallback turns a short concrete chunk into a
@@ -1837,14 +1861,14 @@ def _check_key_object_missing(scene: dict) -> list[dict]:
                 drawn_texts.append(_norm_words(keyword))
 
     # Render-time inference mirror: the reconciler fills at most
-    # _FOCAL_CAP focal props from bg_description, in written chunk
+    # _FOCAL_TOTAL_CAP focal props from bg_description, in written chunk
     # order; stored focal props occupy those slots first. A chunk
     # naming no vocabulary object still occupies a slot when the
     # reconciler's raw fallback turns it into a prop, so the walk
     # in _bg_slot_items counts canon and raw occupants alike and
     # only the canons among the first ``budget`` occupants count
     # as drawn here.
-    budget = _FOCAL_CAP - len(focal_props)
+    budget = _FOCAL_TOTAL_CAP - len(focal_props)
     slot_items = _bg_slot_items(scene)
     inferred = {
         value for kind, value in slot_items[:budget] if kind == "canon"
@@ -1886,7 +1910,7 @@ def _check_key_object_missing(scene: dict) -> list[dict]:
             mechanism = (
                 f"beyond the focal cap (slot-walk position {walk_pos[canon]} "
                 f"of {len(slot_items)}, {budget} free slot(s) after stored props; "
-                f"cap-4 drop recorded for the round-6 cap decision, not a final verdict)"
+                f"total-cap drop recorded under the R6-A per-layer/total caps, not a final verdict)"
             )
         elif not _text_names_canon(bg_place_norm, canon):
             mechanism = "named only in action_description/visual_action (the bg inference never scans choreography)"
@@ -2379,8 +2403,9 @@ def _check_excess_repeat_carried(scene: dict, entries: list[dict]) -> list[dict]
 #     depth, ``theme.light`` and ``theme.palette`` non-empty. The
 #     floor counts DECLARED objects in the spec, not placed ones:
 #     placement under today's caps may still drop them
-#     (cap_tension_hard — the floor is unreachable under the
-#     current 4/6 caps; the per-layer proposal is unapproved).
+#     (R6-A per-layer caps: FG/MG/BG/sky <= 4, total <= 10;
+#     per-layer drops are not mirrored by check (h)'s flat
+#     total-cap walk — see _FOCAL_TOTAL_CAP).
 #     Those drops surface in the (h) / reconciler records, never
 #     by silently lowering this floor or by counting recipe
 #     objects as floor objects. The floor is deliberately NOT applied to prose: measured on the
@@ -2575,12 +2600,31 @@ def _check_shot_spec(scene: dict) -> list[dict]:
             placed.append({"asset": asset, "layer": layer, "entry": entry})
 
     # Richness floor (§1b) on objects[] + theme light/palette.
+    # R6-D (R5-C correction, locked): the floor counts ONLY
+    # concrete objects — an entry with a usable slot AND a
+    # positive numeric scale. A bare asset name with no slot/scale
+    # is not a placed object and never counts toward the floor.
+    # Prose is NEVER counted (chunk counting scored 0/50 including
+    # 8/8 MATCH shots) and the "asset not named in prose" check is
+    # REJECTED (theme ambient assets are legitimately unnamed).
+    # Silent when there is no shot_spec: _check_shot_spec returns
+    # [] before this point when spec is None.
     counts = {layer: 0 for layer in _SPEC_LAYERS}
     bg_has_depth = False
     for item in placed:
-        counts[item["layer"]] += 1
+        entry = item["entry"]
+        slot = entry.get("slot")
+        slot_ok = False
+        if isinstance(slot, dict):
+            slot_ok = all(isinstance(slot.get(k), (int, float)) and not isinstance(slot.get(k), bool) for k in ("x", "y"))
+        elif isinstance(slot, str):
+            slot_ok = bool(slot.strip())
+        scale = entry.get("scale")
+        scale_ok = isinstance(scale, (int, float)) and not isinstance(scale, bool) and scale > 0
+        if slot_ok and scale_ok:
+            counts[item["layer"]] += 1
         if item["layer"] == "background":
-            depth = item["entry"].get("depth")
+            depth = entry.get("depth")
             if isinstance(depth, (int, float)) and not isinstance(depth, bool):
                 bg_has_depth = True
     richness_problems: list[str] = []
@@ -2732,6 +2776,401 @@ def _check_light_palette_present(scene: dict) -> list[dict]:
     }]
 
 
+# ---------------------------------------------------------------------------
+# (m) Consume-all, (n) primary visibility, (o) carried focal_absent,
+# (p) pending spec-fx — R6-D (SHOT_SPEC_DESIGN §1b/§5/§8, COMPOSER_PLAN §2.3/§5).
+#
+# All four checks read the composer's per-shot draw record, when the
+# scene carries one. The record is the ONLY source that can separate
+# placed / dropped / covered / cropped / absent (the §3 step-5
+# distinction rounds 3-4 asked for); without it these checks are
+# SILENT — an absent record is never itself a conflict, because
+# every pre-composer scene legitimately has none. The record is
+# written by the composer (stream B/C), never invented here.
+#
+# Record schema (scene["_composer_draw_record"], JSON-serialisable):
+#   {"placed":   [{"asset": str, "layer": str, "slot": ..., "scale": float,
+#                  "depth": float, "primary": bool, ...}],
+#    "dropped":  [{"asset": str, "reason": str, ...}],
+#    "covered":  [{"asset": str, "fraction": float, "covered_by": str, ...}],
+#    "cropped":  [{"asset": str, "remaining": float, ...}],
+#    "applied_fx": [str, ...],          # spec fx the composer applied
+#    "absent":   [{"asset": str, ...}]}  # alternative absent shape; an
+#                                       # entry with drawn=False in any
+#                                       # list also counts as absent
+# Asset identity is normalised with _norm_words (underscores/spaces
+# equivalent), the same normalisation _check_key_object_missing uses.
+#
+# (m) consume-all: every object declared in shot_spec objects[] must
+# appear in placed or dropped, exactly accounted (described =
+# placed + dropped, counted per distinct asset). A dropped entry
+# without a named asset or a reason is a conflict. Objects the
+# composer placed that the spec never declared are NOT flagged:
+# theme-ambient assets are legitimate (the R5-C rejected check).
+# (n) primary visibility: the single primary object (spec flag,
+# never inferred from narration) must be the largest declared
+# object by scale (field-level, no record needed) and, when a
+# record exists, must be placed and neither dropped, mostly
+# covered (>= 0.50) nor mostly cropped (remaining < 0.50). A
+# primary missing from every record list is flagged unrecorded.
+# (o) focal_absent carried: record entries marked absent
+# (drawn=False / status "absent" / listed under "absent") surface
+# here as focal_absent conflicts, so the flag reaches episode.json
+# through flag_scene_with_contract even when the solver's
+# shared-list append (which needs a pre-existing review_reasons
+# list) dropped it on a clean scene. This check reads records
+# only; it never invents absence from prose.
+# (p) pending spec-fx: a shot_spec fx[] value whose fragment does
+# not exist yet (SHOT_SPEC_FX_IMPLEMENTATION statuses in
+# script_gen: rig_only / compose_exists / pending) is flagged
+# until the record's applied_fx claims it. The pending set is
+# duplicated here in miniature because this module is stdlib-only
+# and imports nothing from the sibling package — keep it in sync with
+# script_gen.SHOT_SPEC_FX_IMPLEMENTATION.
+# ---------------------------------------------------------------------------
+
+_DRAW_RECORD_KEY = "_composer_draw_record"
+
+# fx enums validated in script_gen.SHOT_SPEC_FX whose _fx_fragment
+# implementation does not exist yet (R6-D golden fx). Keep in sync
+# with script_gen.SHOT_SPEC_FX_IMPLEMENTATION.
+_SHOT_SPEC_FX_PENDING = frozenset({
+    "speed_lines", "impact_shake", "motion_blur_background",
+})
+
+
+def composer_draw_record(scene: dict):
+    """The composer's per-shot draw record, or None when absent.
+
+    Returns the record dict only when it is a dict carrying at
+    least one of the known lists; anything else (missing key,
+    non-dict, empty dict) is "no record" and every consumer below
+    stays silent. Pure, no mutation.
+    """
+    if not isinstance(scene, dict):
+        return None
+    record = scene.get(_DRAW_RECORD_KEY)
+    if not isinstance(record, dict):
+        return None
+    if not any(isinstance(record.get(k), list) for k in ("placed", "dropped", "covered", "cropped", "absent")):
+        return None
+    return record
+
+
+def _record_entries(record: dict, key: str) -> list[dict]:
+    entries = record.get(key)
+    if not isinstance(entries, list):
+        return []
+    return [e for e in entries if isinstance(e, dict)]
+
+
+def _record_asset_names(entries: list[dict]) -> set[str]:
+    names: set[str] = set()
+    for e in entries:
+        asset = str(e.get("asset") or e.get("label") or e.get("query") or "").strip()
+        if asset:
+            names.add(_norm_words(asset))
+    return names
+
+
+def _check_shot_spec_consume_all(scene: dict) -> list[dict]:
+    """(m) consume-all: described objects are placed or dropped, named."""
+    spec = _shot_spec(scene)
+    record = composer_draw_record(scene)
+    if spec is None or record is None:
+        return []
+    entries = _spec_entries(spec)
+    if not isinstance(entries, list) or not entries:
+        # Non-list objects is check (k)'s shot_spec_invalid; the
+        # sentinel must never be iterated here (int6: crash guard).
+        return []
+    described: dict[str, str] = {}
+    for entry in entries:
+        asset = str(entry.get("asset") or "").strip()
+        if asset:
+            described[_norm_words(asset)] = asset
+    if not described:
+        return []
+    placed = _record_asset_names(_record_entries(record, "placed"))
+    dropped_entries = _record_entries(record, "dropped")
+    dropped: set[str] = set()
+    conflicts: list[dict] = []
+    for e in dropped_entries:
+        asset = str(e.get("asset") or e.get("label") or e.get("query") or "").strip()
+        reason = str(e.get("reason") or "").strip()
+        if not asset:
+            conflicts.append({
+                "code": "consume_all",
+                "severity": "warning",
+                "message": "consume_all: composer dropped an object without naming it (dropped entry has no asset)",
+            })
+            continue
+        dropped.add(_norm_words(asset))
+        if not reason:
+            conflicts.append({
+                "code": "consume_all",
+                "severity": "warning",
+                "message": f"consume_all: dropped object {asset} has no recorded reason",
+            })
+    for norm_name, asset in described.items():
+        if norm_name not in placed and norm_name not in dropped:
+            conflicts.append({
+                "code": "consume_all",
+                "severity": "warning",
+                "message": (
+                    f"consume_all: described object {asset} is neither placed "
+                    f"nor dropped in the composer draw record "
+                    f"({len(placed)} placed, {len(dropped)} dropped, "
+                    f"{len(described)} described)"
+                ),
+            })
+    return conflicts
+
+
+def _check_shot_spec_primary_visibility(scene: dict) -> list[dict]:
+    """(n) primary: largest by scale, and visible in the record."""
+    spec = _shot_spec(scene)
+    if spec is None:
+        return []
+    entries = _spec_entries(spec)
+    if not isinstance(entries, list) or not entries:
+        # Non-list objects is check (k)'s shot_spec_invalid; the
+        # sentinel must never be iterated here (int6: crash guard).
+        return []
+    primaries = [e for e in entries if e.get("primary") is True]
+    if len(primaries) != 1:
+        # Exactly-one-primary is check (k)'s job; visibility of a
+        # non-unique primary is undefined here.
+        return []
+    primary = primaries[0]
+    conflicts: list[dict] = []
+    p_asset = str(primary.get("asset") or "").strip()
+    p_norm = _norm_words(p_asset)
+    p_scale = primary.get("scale")
+    if isinstance(p_scale, (int, float)) and not isinstance(p_scale, bool):
+        for e in entries:
+            if e is primary:
+                continue
+            s = e.get("scale")
+            if isinstance(s, (int, float)) and not isinstance(s, bool) and s > p_scale:
+                conflicts.append({
+                    "code": "primary_not_largest",
+                    "severity": "warning",
+                    "message": (
+                        f"primary_not_largest: primary object {p_asset} "
+                        f"(scale {p_scale}) is smaller than "
+                        f"{str(e.get('asset') or '')} (scale {s}); the main "
+                        f"idea must be the largest object in the shot"
+                    ),
+                })
+                break
+    record = composer_draw_record(scene)
+    if record is None or not p_norm:
+        return conflicts
+    placed = _record_entries(record, "placed")
+    dropped = _record_entries(record, "dropped")
+    covered = _record_entries(record, "covered")
+    cropped = _record_entries(record, "cropped")
+
+    def _names(es: list[dict]) -> set[str]:
+        return _record_asset_names(es)
+
+    if p_norm in _names(dropped):
+        conflicts.append({
+            "code": "primary_dropped",
+            "severity": "warning",
+            "message": f"primary_dropped: primary object {p_asset} was dropped by the composer",
+        })
+        return conflicts
+    if p_norm not in _names(placed):
+        conflicts.append({
+            "code": "primary_unrecorded",
+            "severity": "warning",
+            "message": (
+                f"primary_unrecorded: primary object {p_asset} appears in "
+                f"neither the placed nor the dropped record; its "
+                f"visibility cannot be verified"
+            ),
+        })
+        return conflicts
+    for e in covered:
+        if _norm_words(str(e.get("asset") or e.get("label") or "")) == p_norm:
+            frac = e.get("fraction")
+            if isinstance(frac, (int, float)) and not isinstance(frac, bool) and frac >= 0.50:
+                conflicts.append({
+                    "code": "primary_covered",
+                    "severity": "warning",
+                    "message": (
+                        f"primary_covered: primary object {p_asset} is "
+                        f"{frac:.2f} covered by {str(e.get('covered_by') or 'another object')}; "
+                        f"the main idea must stay visible"
+                    ),
+                })
+            break
+    for e in cropped:
+        if _norm_words(str(e.get("asset") or e.get("label") or "")) == p_norm:
+            rem = e.get("remaining")
+            if isinstance(rem, (int, float)) and not isinstance(rem, bool) and rem < 0.50:
+                conflicts.append({
+                    "code": "primary_cropped",
+                    "severity": "warning",
+                    "message": (
+                        f"primary_cropped: primary object {p_asset} has only "
+                        f"{rem:.2f} remaining inside the camera crop; the "
+                        f"main idea must stay in frame"
+                    ),
+                })
+            break
+    return conflicts
+
+
+def _check_drawn_records_focal_absent(scene: dict) -> list[dict]:
+    """(o) focal_absent carried on the composer's draw record."""
+    record = composer_draw_record(scene)
+    if record is None:
+        return []
+    conflicts: list[dict] = []
+    seen: set[str] = set()
+    candidates: list[dict] = []
+    candidates.extend(_record_entries(record, "absent"))
+    for key in ("placed", "dropped", "covered", "cropped"):
+        for e in _record_entries(record, key):
+            if e.get("drawn") is False or str(e.get("status") or "").strip().lower() == "absent":
+                candidates.append(e)
+    for e in candidates:
+        asset = str(e.get("asset") or e.get("label") or e.get("query") or "").strip()
+        if not asset:
+            continue
+        norm_name = _norm_words(asset)
+        if norm_name in seen:
+            continue
+        seen.add(norm_name)
+        conflicts.append({
+            "code": "focal_absent",
+            "severity": "warning",
+            "message": f"focal_absent:{asset}",
+        })
+    return conflicts
+
+
+def _check_shot_spec_fx_pending(scene: dict) -> list[dict]:
+    """(p) spec fx whose fragment implementation does not exist yet."""
+    spec = _shot_spec(scene)
+    if spec is None:
+        return []
+    fx = spec.get("fx")
+    if not isinstance(fx, list):
+        return []
+    pending = [str(f) for f in fx if str(f) in _SHOT_SPEC_FX_PENDING]
+    if not pending:
+        return []
+    record = composer_draw_record(scene)
+    applied: set[str] = set()
+    if record is not None:
+        applied_fx = record.get("applied_fx")
+        if isinstance(applied_fx, list):
+            applied = {str(f) for f in applied_fx}
+    conflicts: list[dict] = []
+    for token in pending:
+        if token in applied:
+            continue
+        conflicts.append({
+            "code": "shot_spec_fx_pending",
+            "severity": "warning",
+            "message": (
+                f"shot_spec_fx_pending: spec fx {token} is a validated "
+                f"enum but has no _fx_fragment implementation yet "
+                f"(stream B/C); the effect is not drawn until the "
+                f"composer records it as applied"
+            ),
+        })
+    return conflicts
+
+
+def crop_reason_for_drawn(label: str, visible_fraction, drawn: bool = True) -> Optional[str]:
+    """The ONE drawn-record-gated crop reason for a focal (R6-D).
+
+    Returns None when no crop claim may be made: the focal was
+    never drawn (``drawn`` is False — the honest reason is
+    ``focal_absent``, owned by check (o), never a crop claim) or
+    at least half of it is visible (``visible_fraction >= 0.50`` —
+    fully visible by the crop recorder's own threshold). Only a
+    drawn focal with less than half visible may be reported as
+    ``crop_excludes_focal:<label>``; the edge-only variant is the
+    render recorder's job (mid-frame vs current-frame), not this
+    helper's. Render emitters that bypass this helper are listed
+    in the R6-D flag-emitter audit in the coordinator report
+    (cartoon_engine.compute_crop_window keep section +
+    render_unified_2d_frame recorder, svg_vector_engine solver
+    notes): they must call this helper, or an equivalent
+    drawn-record gate, before emitting a crop reason. Pure.
+    """
+    if not drawn:
+        return None
+    if label is None or not str(label).strip():
+        return None
+    try:
+        frac = float(visible_fraction)
+    except (TypeError, ValueError):
+        return None
+    if frac >= 0.50:
+        return None
+    return f"crop_excludes_focal:{label}"
+
+
+def sanitize_crop_reasons(reasons, drawn_records) -> list[str]:
+    """Drop overstated crop reasons using drawn records (R6-D).
+
+    ``reasons`` is a list of review-reason strings;
+    ``drawn_records`` maps normalised focal label -> (drawn, visible
+    fraction), as the composer's draw record reports them. A
+    ``crop_excludes_focal`` / ``crop_excludes_focal_edge`` reason
+    for a focal that was never drawn is replaced by
+    ``focal_absent:<label>``; one for a focal at least half visible
+    is dropped outright (fully visible is not edge-cropped).
+    Reasons for focals with no record, and every non-crop reason,
+    pass through unchanged (fail-open: an unknown focal keeps its
+    existing claim). Pure: returns a new list, never mutates.
+    The render path must call this (or gate at emission) before
+    persisting reasons — see crop_reason_for_drawn.
+    """
+    if not isinstance(reasons, list):
+        return []
+    records = drawn_records if isinstance(drawn_records, dict) else {}
+    out: list[str] = []
+    for reason in reasons:
+        if not isinstance(reason, str):
+            out.append(reason)
+            continue
+        label = None
+        for prefix in ("crop_excludes_focal_edge:", "crop_excludes_focal:"):
+            if reason.startswith(prefix):
+                label = reason[len(prefix):].split(":")[0]
+                break
+        if label is None:
+            out.append(reason)
+            continue
+        key = _norm_words(label)
+        if key not in records:
+            out.append(reason)
+            continue
+        drawn, frac = records[key][0], records[key][1]
+        if not drawn:
+            replacement = f"focal_absent:{label}"
+            if replacement not in out:
+                out.append(replacement)
+            continue
+        try:
+            frac_f = float(frac)
+        except (TypeError, ValueError):
+            out.append(reason)
+            continue
+        if frac_f >= 0.50:
+            continue
+        out.append(reason)
+    return out
+
+
 def build_shot_contract(scene: dict, episode_scenes=None, scene_index=None) -> dict:
     """Resolve one scene into a single checked contract.
 
@@ -2772,6 +3211,10 @@ def build_shot_contract(scene: dict, episode_scenes=None, scene_index=None) -> d
     conflicts.extend(_check_key_object_missing(scene))
     conflicts.extend(_check_shot_spec(scene))
     conflicts.extend(_check_light_palette_present(scene))
+    conflicts.extend(_check_shot_spec_consume_all(scene))
+    conflicts.extend(_check_shot_spec_primary_visibility(scene))
+    conflicts.extend(_check_drawn_records_focal_absent(scene))
+    conflicts.extend(_check_shot_spec_fx_pending(scene))
     if episode_scenes is not None:
         idx = scene_index
         if idx is None:
@@ -2812,6 +3255,9 @@ def validate_shot_contract(scene: dict, episode_scenes=None, scene_index=None) -
     grep-able strings of the form
     ``shot_contract:<code>:<severity>:<detail>``.
     ``episode_scenes`` / ``scene_index`` enable the repeat check (j).
+    ``needs_review`` False here means ONLY "no conflict seen" —
+    never "cinematic" (§10): depth, motion, light and scale are
+    proven only by render + eye check, never by this function.
     """
     contract = build_shot_contract(scene, episode_scenes, scene_index)
     reasons = [
@@ -2899,15 +3345,29 @@ def prepare_render_scene(scene: dict, episode_scenes=None, scene_index=None) -> 
     One validation pass serves both halves. The repeat check (j)
     runs here from ``episode_scenes`` / ``scene_index`` when given,
     else from the scene-carried ``_excess_repeat`` context.
+
+    R6-D: the review channel is ALWAYS ensured here (an empty
+    ``review_reasons`` list is created on a clean scene, WITHOUT
+    setting ``needs_review``). The solver/solver-adjacent code
+    appends focal_absent / crop notes only to an EXISTING list
+    (the shared-list pattern in cartoon_engine /
+    svg_vector_engine ``_append_joint_review_reason``): on a
+    clean scene with no list, those notes were silently dropped
+    and never reached episode.json (the F1/F4 grep-0 in round 5).
+    Ensuring the list at this choke point — before any frame is
+    rendered — is what lets those notes survive. No flag is
+    invented: a clean scene keeps ``needs_review`` unset/False
+    and an empty reasons list, exactly as
+    ``collect_render_review`` already renders it.
     """
     if not isinstance(scene, dict):
         return scene
     contract, needs, reasons = validate_shot_contract(scene, episode_scenes, scene_index)
+    existing = scene.get("review_reasons")
+    if not isinstance(existing, list):
+        existing = []
+        scene["review_reasons"] = existing
     if needs:
-        existing = scene.get("review_reasons")
-        if not isinstance(existing, list):
-            existing = []
-            scene["review_reasons"] = existing
         for r in reasons:
             if r not in existing:
                 existing.append(r)

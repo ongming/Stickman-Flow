@@ -1555,6 +1555,90 @@ def _fx_fragment(token: str, rng: random.Random, theme: Optional[str] = None,
 # These run ONLY for scenes with a structured shot_intent; legacy scenes
 # never reach this code, so their SVG stays byte-identical.
 
+# ── Round 6-B: FG speed streaks, golden S02 (option (a)) ─────────────────
+# Probe verdict (r6B_pins.py, eye-checked on real render frames):
+# full-width streaks composited AFTER the actor read as "streaks
+# past the body" (3,960 streak px inside the actor footprint, face
+# and hoodie still readable); the same streaks with a gap around
+# the actor bbox (option (b)) read as "streaks stop at the body"
+# and made the body look static. Option (a) is therefore the
+# chosen mechanism; option (b) was probed and rejected, and the
+# §3 order is NOT changed for other foreground objects.
+#
+# JUNCTION WITH STREAM C (cartoon_engine, not this file): this
+# emitter returns a SEPARATE full-frame SVG that must be rasterized
+# and composited after the actor (after draw_stickman_fn in
+# render_unified_2d_frame). Appending its lines to the base SVG
+# would put them UNDER the actor — that is option (b)'s layer and
+# is explicitly not done here. Until stream C adds the post-actor
+# composite step, build_scene_svg records the pending overlay
+# (data-streak-overlay) so the gap is visible, not silent.
+
+
+def _scene_wants_speed_lines(scene: Optional[dict]) -> bool:
+    """True when the shot_spec fx list asks for speed_lines.
+
+    Spec-driven only (SHOT_SPEC_DESIGN.md §2): narration/prose is
+    never read here. ``shot_intent`` fx is not consulted — the
+    golden fx vocabulary lives in shot_spec (R5-E).
+    """
+    try:
+        if not isinstance(scene, dict):
+            return False
+        spec = scene.get("shot_spec")
+        if not isinstance(spec, dict):
+            return False
+        fx = spec.get("fx")
+        return isinstance(fx, list) and "speed_lines" in [str(t) for t in fx]
+    except Exception:
+        return False
+
+
+def streak_overlay_svg(scene: Optional[dict],
+                       rng: Optional[random.Random] = None) -> str:
+    """Full-frame FG speed-streak overlay (post-actor composite).
+
+    Streak-type ONLY: horizontal eastward lines (white/amber, thin,
+    tapered heads), no objects, no washes. Design coordinates
+    1080x1920, matching the base SVG; the compositing stage scales
+    it to the stage size. Deterministic for a scene (seeded from
+    the scene when ``rng`` is not given, like every other builder).
+    The returned document carries
+    ``data-post-actor-overlay="speed_lines"`` so the compositing
+    stage (stream C) and QA can identify it. Returns "" when the
+    scene does not ask for speed_lines.
+    """
+    if not _scene_wants_speed_lines(scene):
+        return ""
+    if rng is None:
+        try:
+            _, seed = _resolve_layout_and_seed(scene)
+        except Exception:
+            seed = 1
+        rng = random.Random(seed)
+    lines: list[str] = []
+    for _k in range(26):
+        y = rng.randint(80, 1840)
+        if _k % 2 == 0:
+            y = rng.randint(640, 1280)  # flight band
+        x0 = rng.randint(-40, 360)
+        ln = rng.randint(260, 700)
+        wd = rng.randint(3, 7)
+        col = "#ffffff" if rng.random() < 0.6 else "#ffbe50"
+        op = "0.75" if col == "#ffffff" else "0.80"
+        lines.append(
+            f'<line x1="{x0}" y1="{y}" x2="{x0 + ln}" y2="{y}" '
+            f'stroke="{col}" stroke-width="{wd}" stroke-opacity="{op}" stroke-linecap="round"/>')
+        lines.append(
+            f'<line x1="{x0 + ln}" y1="{y}" x2="{x0 + ln + 46}" y2="{y}" '
+            f'stroke="#ffffff" stroke-width="{max(2, wd - 2)}" stroke-opacity="0.9" stroke-linecap="round"/>')
+    inner = "\n".join(lines)
+    return (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 1920" width="1080" height="1920">'
+        f'<g data-post-actor-overlay="speed_lines" data-streak-mode="post_actor">\n{inner}\n</g></svg>'
+    )
+
+
 def _hero_group(name: str, width: int, inner: str, bbox: Optional[tuple[float, float, float, float]] = None) -> str:
     # Stream C: data-hero-bbox carries the MEASURED stage bbox (see
     # _hero_bbox/_HERO_EXTENTS) so layout code can reason about the hero
@@ -1958,8 +2042,16 @@ def _joint_focal_bboxes(scene: Optional[dict], floor_y: int = 1460,
             _hy = _hy_fn(_shot, _shell)
             _hy_eff = _hy
         else:
+            # R6-A/int6: NO [:4] slice here. focal_props_for_
+            # description already enforces the per-layer caps
+            # (FG/MG/BG/sky <= 4, total <= 10, diagram/support
+            # exempt, each drop recorded) — a second flat cap
+            # would silently cut kept props 5+ from the joint
+            # solve (hero placement + overlay entries). The
+            # recipe branch above keeps its pinned [:4] shape
+            # (out of this align's scope).
             _props, _reasons = _fpd(scene)
-            _props = list(_props or [])[:4]
+            _props = list(_props or [])
             _hy_eff = int(floor_y)
             _shell = ""
         _intent = scene.get("shot_intent") if isinstance(scene.get("shot_intent"), dict) else {}
@@ -2017,21 +2109,41 @@ def _joint_focal_bboxes(scene: Optional[dict], floor_y: int = 1460,
             # never moves the hero for it. On any resolution error
             # the entry fails open to the old slot-box behaviour.
             try:
-                from modules.focal_registry import resolve_focal_fragment as _rff2
-                _frag2, _src2 = _rff2(
-                    _q, _cx / 1080.0, _cy / 1920.0,
-                    size_px=210.0 * _sc,
-                    flip_x=bool(_fp.get("flip_x", False)),
-                    embed_fn=lambda *a, **k: "",
-                    painter_params=_fp.get("painter_params") if isinstance(_fp.get("painter_params"), dict) else None,
-                    width_px=_fp.get("width_px"), height_px=_fp.get("height_px"))
+                # Round 6-B: the single resolve order (registry ->
+                # library -> painter) via scene_architect; the old
+                # focal_registry call with a stubbed Iconify embed
+                # is kept only as a fallback if that module cannot
+                # be imported. The resolve source rides the entry
+                # so the solver/contract can audit it.
+                try:
+                    from modules.scene_architect import resolve_scene_object_fragment as _r6b_res
+                    _frag2, _src2 = _r6b_res(
+                        _q, _cx / 1080.0, _cy / 1920.0,
+                        size_px=210.0 * _sc,
+                        flip_x=bool(_fp.get("flip_x", False)),
+                        painter_params=_fp.get("painter_params") if isinstance(_fp.get("painter_params"), dict) else None,
+                        width_px=_fp.get("width_px"), height_px=_fp.get("height_px"))
+                except Exception:
+                    from modules.focal_registry import resolve_focal_fragment as _rff2
+                    _frag2, _src2 = _rff2(
+                        _q, _cx / 1080.0, _cy / 1920.0,
+                        size_px=210.0 * _sc,
+                        flip_x=bool(_fp.get("flip_x", False)),
+                        embed_fn=lambda *a, **k: "",
+                        painter_params=_fp.get("painter_params") if isinstance(_fp.get("painter_params"), dict) else None,
+                        width_px=_fp.get("width_px"), height_px=_fp.get("height_px"))
+                    _src2 = "registry" if _src2 == "hand_drawn" else str(_src2)
+                _entry["resolve_source"] = _src2
                 if not _frag2:
                     _entry["drawn"] = False
                     _entry["drawn_bbox"] = None
                 else:
-                    _db2 = _drawn_fragment_bbox(_frag2)
+                    _db2, _rec2 = _measured_fragment_bbox(
+                        _frag2, asset=_q, source=_src2)
                     if _db2 is not None:
                         _entry["drawn_bbox"] = _db2
+                    elif _rec2:
+                        _entry["bbox_unmeasured"] = _rec2
             except Exception:
                 pass
             _out.append(_entry)
@@ -3624,8 +3736,49 @@ def _drawn_fragment_bbox(fragment: str) -> Optional[tuple[float, float, float, f
 
         _acc: list = [None]
 
+        def _svg_viewbox_map(_el):
+            """viewBox->viewport map for a nested <svg> element.
+
+            Round 6-B (library fragments): a vendored library file
+            is a whole <svg viewBox="0 0 W H"> document, possibly
+            embedded raw with x/y/width/height. Its shapes live in
+            viewBox coordinates; without this map the walker would
+            measure them at viewBox scale near the origin. The
+            default preserveAspectRatio (xMidYMid meet) is honoured;
+            "none" maps non-uniformly. No viewBox -> identity.
+            """
+            try:
+                if _el.tag.rsplit("}", 1)[-1] != "svg":
+                    return (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+                _vb = _el.get("viewBox") or _el.get("viewbox")
+                if not _vb:
+                    return (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+                _nums = [float(_v) for _v in re.split(r"[,\s]+", _vb.strip()) if _v]
+                if len(_nums) != 4 or _nums[2] <= 0 or _nums[3] <= 0:
+                    return (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+                _minx, _miny, _vw, _vh = _nums
+                _x = float(_el.get("x", 0) or 0)
+                _y = float(_el.get("y", 0) or 0)
+                _w = _el.get("width")
+                _h = _el.get("height")
+                if _w is None or _h is None:
+                    return (1.0, 0.0, 0.0, 1.0, _x - _minx, _y - _miny) \
+                        if (_x or _y) else (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+                _w, _h = float(_w), float(_h)
+                _par = str(_el.get("preserveAspectRatio") or "xMidYMid meet").strip()
+                if _par.split()[-1] == "none":
+                    _sx, _sy = _w / _vw, _h / _vh
+                    return (_sx, 0, 0, _sy, _x - _minx * _sx, _y - _miny * _sy)
+                _s = min(_w / _vw, _h / _vh)
+                _ox = _x + (_w - _vw * _s) / 2.0
+                _oy = _y + (_h - _vh * _s) / 2.0
+                return (_s, 0, 0, _s, _ox - _minx * _s, _oy - _miny * _s)
+            except (TypeError, ValueError):
+                return (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+
         def _walk(_el, _m):
             _m2 = _mat_mul(_m, _parse_transform(_el.get("transform") or ""))
+            _m2 = _mat_mul(_m2, _svg_viewbox_map(_el))
             for _x, _y in _pts(_el):
                 _px = _m2[0] * _x + _m2[1] * _y + _m2[4]
                 _py = _m2[2] * _x + _m2[3] * _y + _m2[5]
@@ -3643,6 +3796,50 @@ def _drawn_fragment_bbox(fragment: str) -> Optional[tuple[float, float, float, f
         return tuple(_acc[0]) if _acc[0] else None
     except Exception:
         return None
+
+
+def _library_fragment_bbox(fragment: str) -> Optional[tuple[float, float, float, float]]:
+    """Dedicated bbox path for vendored-library fragments (Round 6-B).
+
+    A library fragment is a whole ``<svg viewBox="...">`` document
+    (possibly raw, possibly inside a placement ``<g transform>``),
+    NOT the registry's 200x200 ``<g>`` wrapper. This path requires
+    a real viewBox in the fragment: it parses the viewBox and the
+    true placement transform via :func:`_drawn_fragment_bbox`
+    (whose walker maps viewBox coordinates onto the stage) and
+    returns None when no viewBox-bearing ``<svg>`` is present, so
+    callers can record ``bbox_unmeasured:<asset>`` instead of
+    silently falling back to the slot box. Never raises.
+    """
+    try:
+        if not fragment or "<svg" not in str(fragment):
+            return None
+        if not re.search(r"viewBox\s*=", str(fragment)):
+            return None
+        return _drawn_fragment_bbox(fragment)
+    except Exception:
+        return None
+
+
+def _measured_fragment_bbox(fragment: str, asset: Optional[str] = None,
+                            source: Optional[str] = None
+                            ) -> tuple[Optional[tuple[float, float, float, float]], Optional[str]]:
+    """Measure a fragment; return ``(bbox, record)``.
+
+    ``record`` is ``"bbox_unmeasured:<asset>"`` exactly when the
+    fragment came from the library (``source`` starts with
+    ``"library:"``) and no bbox could be measured — the caller
+    must surface the record instead of silently using the slot
+    box. Registry/painter fragments keep the old fail-open
+    behaviour (record None). Never raises.
+    """
+    try:
+        bbox = _drawn_fragment_bbox(fragment) if fragment else None
+    except Exception:
+        bbox = None
+    if bbox is None and source and str(source).startswith("library:") and asset:
+        return None, f"bbox_unmeasured:{asset}"
+    return bbox, None
 
 
 def _svg_fragment_bbox(fragment: str) -> Optional[tuple[float, float, float, float]]:
@@ -3704,6 +3901,9 @@ def _build_plan_view_svg(scene: dict, theme: str, mood: str, rng: random.Random)
     # render-time split, and dropped side-view sprites are recorded
     # in data-plan-view-notes rather than drawn silently.
     plan_notes: list[str] = list(scene.get("_plan_view_asset_notes") or [])
+    # Round 6-B overlay records: flat items actually drawn from
+    # animated_assets on this path (see the loop below).
+    _pv_overlay_drawn: list[str] = []
     _plan_glyph_boxes: list = []  # (canonical, slot bbox) for the hero-cover record
     _recipe = scene.get("world_recipe") if isinstance(scene.get("world_recipe"), dict) else None
     if not _recipe:
@@ -3818,6 +4018,8 @@ def _build_plan_view_svg(scene: dict, theme: str, mood: str, rng: random.Random)
                     _frag2, _w2 = _pv_frag(str(_it.get("plan_key") or ""), _cx, _cy, 0.45 * _sm, rng)
                     if _frag2:
                         parts.append(_frag2)
+                        _pv_overlay_drawn.append(
+                            f"overlay_drawn:{_it.get('plan_key')}:plan_view:animated_assets")
                 else:
                     try:
                         from modules.focal_registry import canonical_query as _canon_q2
@@ -3832,6 +4034,8 @@ def _build_plan_view_svg(scene: dict, theme: str, mood: str, rng: random.Random)
                         plan_notes.append(f"plan_view_dropped:{_it.get('plan_key')}:no_flat_fragment")
                     elif _frag2:
                         parts.append(_frag2)
+                        _pv_overlay_drawn.append(
+                            f"overlay_drawn:{_it.get('plan_key')}:plan_view:animated_assets")
                         _half2 = 105.0 * _sm
                         _gbox2 = (_cx - _half2, _cy - _half2,
                                   _cx + _half2, _cy + _half2)
@@ -3878,6 +4082,7 @@ def _build_plan_view_svg(scene: dict, theme: str, mood: str, rng: random.Random)
     hero_prop = str(intent.get("hero_prop") or "")
     if _plan_hero_frag:
         parts.append(_plan_hero_frag)
+        _pv_overlay_drawn.append(f"overlay_drawn:hero:{hero_prop}")
     fx = intent.get("fx") or []
     if "fog" in fx or str(intent.get("mood") or "") == "fog":
         for (mx, my, mrx) in ((240, 420, 300), (820, 700, 340), (300, 1500, 320), (760, 1620, 300)):
@@ -3930,6 +4135,14 @@ def _build_plan_view_svg(scene: dict, theme: str, mood: str, rng: random.Random)
                 '<ellipse cx="540" cy="960" rx="330" ry="260" fill="#22c55e" fill-opacity="0.25"/>'
                 '<ellipse cx="540" cy="960" rx="190" ry="150" fill="#4ade80" fill-opacity="0.3"/>'
                 '</g>')
+    # Round 6-B: overlay records for this path — flat animated
+    # assets actually drawn (collected above) + flat fx actually
+    # drawn (read back from the data-fx markers just emitted, so
+    # the record can never claim an fx that was not drawn).
+    for _fx_tok in sorted(set(re.findall(r'data-fx="([^"]+)"', "\n".join(parts)))):
+        _pv_overlay_drawn.append(f"overlay_drawn:fx:{_fx_tok}")
+    if _pv_overlay_drawn:
+        parts.append(f'<g data-overlay-sources="{xml_esc(" | ".join(_pv_overlay_drawn))}"></g>')
     return _svg_wrap("", "\n".join(parts))
 
 
@@ -3992,6 +4205,67 @@ def _bg_object_overlay(scene: dict, floor_y: int = 1460,
     for _e in _joint_focal_bboxes(scene, floor_y, apply_dedup=True):
         _entries_by_query.setdefault(_e["query"], []).append(_e)
     _placed: list[tuple] = []
+    # Round 6-B primary prominence (SHOT_SPEC_DESIGN.md §8): the
+    # shot_spec primary is the single largest / eye-leading object.
+    # Supports never scale larger than it (clamped below, only when
+    # the primary is itself drawn by this overlay); a primary that
+    # ends up covered or cropped is recorded + flagged for review,
+    # never shrunk or hidden here. Matching is by normalized asset
+    # key (scene_architect._norm_asset_key). R6-A/int6: the
+    # pre-existing props[:4] slice is GONE — reconcile already
+    # enforces the per-layer caps (FG/MG/BG/sky <= 4, total <= 10,
+    # diagram/support exempt, drops recorded), so this overlay
+    # draws ALL kept props; a primary among them is drawn here,
+    # and the primary_capped record below can no longer fire from
+    # slicing (it is kept for the record vocabulary only).
+    _primary_key = ""
+    _primary_scale: Optional[float] = None
+    _keepout_band: Optional[tuple[float, float]] = None
+    _primary_obj = None
+    _nak_ov = None
+    try:
+        from modules.scene_architect import (
+            shot_spec_primary as _ssp_ov, _norm_asset_key as _nak_ov,
+            primary_keepout_band as _pkb_ov)
+        _primary_obj = _ssp_ov(scene)
+        if _primary_obj:
+            _primary_key = _nak_ov(_primary_obj.get("asset"))
+            _keepout_band = _pkb_ov(scene)
+    except Exception:
+        _primary_obj = None
+        _nak_ov = None
+    # The clamp reference is the primary's EFFECTIVE scale in this
+    # overlay — the reconcile prop scale it is actually drawn at —
+    # not the spec's declared scale, which reconcile may not use.
+    # (A support clamped to the declared scale could still end up
+    # drawn larger than the primary.) Falls back to the declared
+    # scale only when the primary has no prop here (in which case
+    # no clamping happens anyway — see _primary_drawn_here).
+    if _primary_obj is not None and _nak_ov is not None:
+        try:
+            _primary_scale = float(_primary_obj.get("scale") or 1.0)
+        except (TypeError, ValueError):
+            _primary_scale = None
+        for _fp0 in props:
+            if isinstance(_fp0, dict) and _nak_ov(_fp0.get("query")) == _primary_key:
+                try:
+                    _primary_scale = max(0.5, min(2.6, float(_fp0.get("scale") or 1.15)))
+                except (TypeError, ValueError):
+                    pass
+                break
+    _primary_in_props = _primary_drawn_here = False
+    if _nak_ov is not None and _primary_key:
+        try:
+            _primary_in_props = any(
+                isinstance(_fp, dict) and _nak_ov(_fp.get("query")) == _primary_key
+                for _fp in props)
+            _primary_drawn_here = any(
+                isinstance(_fp, dict) and _nak_ov(_fp.get("query")) == _primary_key
+                for _fp in props)
+        except Exception:
+            _primary_in_props = _primary_drawn_here = False
+    if _primary_in_props and not _primary_drawn_here:
+        reasons.append(f"primary_capped:{_primary_obj.get('asset')}")
 
     def _cover_of(_b: tuple) -> tuple[float, float, str]:
         """(hard cover, actor cover, kinds).
@@ -4017,7 +4291,10 @@ def _bg_object_overlay(scene: dict, floor_y: int = 1460,
 
     drawn: list[str] = []
     queries: list[str] = []
-    for fp in props[:4]:
+    # R6-A/int6: draw ALL kept props (caps already enforced +
+    # recorded by reconcile); the old props[:4] silently cut
+    # props 5+ with no record.
+    for fp in props:
         if not isinstance(fp, dict):
             continue
         q = str(fp.get("query") or "").strip()
@@ -4035,6 +4312,11 @@ def _bg_object_overlay(scene: dict, floor_y: int = 1460,
             sc_f = max(0.5, min(2.6, float(fp.get("scale") or 1.15)))
         except (TypeError, ValueError):
             sc_f = 1.15
+        _is_primary_fp = bool(_primary_key) and _nak_ov is not None and _nak_ov(q) == _primary_key
+        if (not _is_primary_fp and _primary_scale is not None
+                and _primary_drawn_here):
+            # Support scale never exceeds the primary's scale.
+            sc_f = min(sc_f, max(0.5, _primary_scale))
         _entry = None
         _cands = _entries_by_query.get(q) or []
         if _cands:
@@ -4072,19 +4354,66 @@ def _bg_object_overlay(scene: dict, floor_y: int = 1460,
                     _reason = f"focal_covered:{_canon}:{_orig_hard:.2f}:{_orig_kinds or 'occluder'}"
                     reasons.append(_reason)
                     _append_joint_review_reason(scene, _reason)
-        g_xml, _src = _rff(q, px, py, size_px=210.0 * sc_f, flip_x=bool(fp.get("flip_x", False)))
+        # Round 6-B: single resolve order (registry -> library ->
+        # painter) with a recorded source per object; the old
+        # focal_registry call (with its runtime Iconify fallback)
+        # is kept only if scene_architect cannot be imported.
+        try:
+            from modules.scene_architect import resolve_scene_object_fragment as _r6b_res_ov
+            g_xml, _src = _r6b_res_ov(q, px, py, size_px=210.0 * sc_f,
+                                      flip_x=bool(fp.get("flip_x", False)))
+        except Exception:
+            g_xml, _src = _rff(q, px, py, size_px=210.0 * sc_f, flip_x=bool(fp.get("flip_x", False)))
+            _src = "registry" if _src == "hand_drawn" else str(_src)
+        reasons.append(f"resolve_source:{q}:{_src}")
         if g_xml:
             drawn.append(g_xml)
             queries.append(q)
+            # Drawn bbox for the primary / keep-out checks below
+            # (slot box only when nothing measurable was drawn).
+            _slot_box = (px * 1080.0 - 105.0 * sc_f, py * 1920.0 - 105.0 * sc_f,
+                         px * 1080.0 + 105.0 * sc_f, py * 1920.0 + 105.0 * sc_f)
+            _drawn_box = _slot_box
+            try:
+                _dbx, _recx = _measured_fragment_bbox(g_xml, asset=q, source=_src)
+                if _recx:
+                    reasons.append(_recx)
+                if _dbx is not None:
+                    _drawn_box = _dbx
+            except Exception:
+                pass
+            if _is_primary_fp:
+                _hard_p, _actor_p, _kinds_p = _cover_of(_drawn_box)
+                if _hard_p >= 0.50:
+                    _reason = f"primary_covered:{q}:{_hard_p:.2f}:{_kinds_p or 'occluder'}"
+                    reasons.append(_reason)
+                    _append_joint_review_reason(scene, _reason)
+                _bx0 = max(0.0, _drawn_box[0]); _by0 = max(0.0, _drawn_box[1])
+                _bx1 = min(1080.0, _drawn_box[2]); _by1 = min(1920.0, _drawn_box[3])
+                _area_b = max(0.0, (_drawn_box[2] - _drawn_box[0])) * max(0.0, (_drawn_box[3] - _drawn_box[1]))
+                _vis = (max(0.0, _bx1 - _bx0) * max(0.0, _by1 - _by0) / _area_b) if _area_b > 0 else 0.0
+                if _vis <= 0.0:
+                    _reason = f"primary_cropped:{q}"
+                    reasons.append(_reason)
+                    _append_joint_review_reason(scene, _reason)
+                elif _vis < 1.0:
+                    reasons.append(f"primary_crop_edge:{q}:{_vis:.2f}")
+            elif _keepout_band is not None and _primary_drawn_here:
+                _cx_box = (_drawn_box[0] + _drawn_box[2]) / 2.0
+                if _keepout_band[0] <= _cx_box <= _keepout_band[1] and sc_f > 1.0:
+                    reasons.append(f"primary_keepout:{q}")
             if _entry is not None:
                 if entries_out is not None:
                     entries_out.append(_entry)
                 _placed.append(_entry["bbox"])
             else:
-                _placed.append((px * 1080.0 - 105.0 * sc_f, py * 1920.0 - 105.0 * sc_f,
-                                px * 1080.0 + 105.0 * sc_f, py * 1920.0 + 105.0 * sc_f))
+                _placed.append(_slot_box)
         else:
-            reasons.append(f"bg_object_undrawn:{q}:no_fragment_or_iconify")
+            reasons.append(f"bg_object_undrawn:{q}:no_resolve_source")
+            if _is_primary_fp:
+                _reason = f"primary_undrawn:{q}"
+                reasons.append(_reason)
+                _append_joint_review_reason(scene, _reason)
     if not drawn and not reasons:
         return ""
     notes = f' data-bg-object-notes="{xml_esc(" | ".join(reasons))}"' if reasons else ""
@@ -4167,6 +4496,15 @@ def _build_recipe_hero_overlay(scene: dict, base_svg: str, mood: str, rng: rando
         lightning=_scene_has_lightning_evidence(scene), rng=rng)
     if _atm:
         parts.append(_atm)
+    # Round 6-B atmosphere record: _atmosphere_layer above is the
+    # ONE backlight pass for this shot (ATMOSPHERE_ORDER). The
+    # empty marker lets the contract count passes; it draws
+    # nothing. The PIL-side stages (rim / scene_vfx / physics in
+    # cartoon_engine) are stream C's junction — they must read
+    # atmosphere_order() / _intent_fog_drawn and never re-apply a
+    # wash this pass already drew. _hero_fragment / _fx_fragment
+    # below add no wash of their own (pinned).
+    parts.append('<g data-atmosphere-pass="backlight:single"></g>')
     # OTS shoulder foreground BEFORE the hero: it must cover the
     # background/focal layers below, but never the hero above it.
     # (Fixed geometry/colour; only the paint order changed.)
@@ -4181,6 +4519,19 @@ def _build_recipe_hero_overlay(scene: dict, base_svg: str, mood: str, rng: rando
     for tok in ("black_smoke", "collapse", "burn_ash"):
         if tok in overlay_fx:
             parts.append(_fx_fragment(tok, rng, theme=str(scene.get("world_theme") or ""), framing=framing))
+    # Round 6-B overlay records (golden #3): every overlay this
+    # builder pastes — hero + fx — carries its source, in the
+    # data-overlay-sources channel the contract reads. GFX /
+    # animated_assets pasted by the PIL stage are recorded at the
+    # build_scene_svg handoff (same channel); see that function.
+    _ov_recs = []
+    if hero_prop:
+        _ov_recs.append(f"overlay_drawn:hero:{hero_prop}")
+    for _tok in ("black_smoke", "collapse", "burn_ash"):
+        if _tok in overlay_fx:
+            _ov_recs.append(f"overlay_drawn:fx:{_tok}")
+    if _ov_recs:
+        parts.append(f'<g data-overlay-sources="{xml_esc(" | ".join(_ov_recs))}"></g>')
     # Round 4-A: visibility decisions ride the existing
     # data-bg-object-notes channel (and the scene's existing
     # review_reasons list, when one exists) — no new channel.
@@ -4301,6 +4652,9 @@ def _build_shot_intent_svg(scene: dict, theme: str, mood: str, rng: random.Rando
         lightning=_scene_has_lightning_evidence(scene), rng=rng)
     if _atm:
         parts.append(_atm)
+    # Round 6-B: same single-pass atmosphere record as the recipe
+    # overlay (see _build_recipe_hero_overlay).
+    parts.append('<g data-atmosphere-pass="backlight:single"></g>')
     # OTS shoulder foreground BEFORE the hero: it must cover the
     # sky/ground/focal layers below, but never the hero above it.
     # (Fixed geometry/colour; only the paint order changed.)
@@ -4321,6 +4675,17 @@ def _build_shot_intent_svg(scene: dict, theme: str, mood: str, rng: random.Rando
     for tok in ("black_smoke", "collapse", "burn_ash"):
         if tok in overlay_fx:
             parts.append(_fx_fragment(tok, rng, theme=theme, framing=framing))
+
+    # Round 6-B overlay records (same channel as the recipe
+    # overlay): hero + fx drawn by this builder, with sources.
+    _ov_recs_si = []
+    if hero_prop:
+        _ov_recs_si.append(f"overlay_drawn:hero:{hero_prop}")
+    for _tok in ("black_smoke", "collapse", "burn_ash"):
+        if _tok in overlay_fx:
+            _ov_recs_si.append(f"overlay_drawn:fx:{_tok}")
+    if _ov_recs_si:
+        parts.append(f'<g data-overlay-sources="{xml_esc(" | ".join(_ov_recs_si))}"></g>')
 
     tk_defs_inner = _texture_kit_defs_inner(scene)
     defs_inner = sky_defs + tk_defs_inner
@@ -4374,6 +4739,42 @@ def build_scene_svg(scene: Optional[dict], theme: str) -> str:
                         svg_text = svg_text.replace(_vig, _ov + "\n" + _vig, 1)
                     elif "</svg>" in svg_text:
                         svg_text = svg_text.replace("</svg>", _ov + "\n</svg>", 1)
+    # Round 6-B overlay handoff records (golden #3): the animated
+    # assets / GFX this SVG hands to the PIL stage (vector_assets.
+    # composite_animated_assets, called from cartoon_engine — not
+    # this file) are recorded here, in the data-overlay-sources
+    # channel, with their source list. This is the HANDOFF set:
+    # whether the PIL stage actually pastes each item is stream
+    # C/D's check (the record must match the paste; an item in
+    # this record that never appears, or a paste with no record,
+    # is a contract violation). Recipe / shot-intent builders may
+    # already have emitted a group in the same channel for the
+    # overlays THEY drew; readers concatenate every group, so
+    # this handoff group is appended in addition, never merged.
+    if scene and isinstance(scene.get("animated_assets"), list) and scene["animated_assets"]:
+        _handoff = []
+        for _it in scene["animated_assets"]:
+            if not isinstance(_it, dict):
+                continue
+            _aid = str(_it.get("asset") or _it.get("id") or "").strip()
+            if not _aid:
+                continue
+            _layer = str(_it.get("layer") or "front")
+            _handoff.append(f"overlay_source:{_aid}:animated_assets:{_layer}")
+        if _handoff and "</svg>" in svg_text:
+            svg_text = svg_text.replace(
+                "</svg>",
+                f'<g data-overlay-sources="{xml_esc(" | ".join(_handoff))}"></g>\n</svg>', 1)
+    # Round 6-B streak record (option (a), golden S02): when the
+    # shot_spec asks for speed_lines, the streak overlay is a
+    # POST-ACTOR composite (streak_overlay_svg, stream C's stage),
+    # not part of this base SVG. Record the pending overlay here
+    # so a shot that needs streaks but never gets the composite
+    # is visible in the artifact instead of silently streak-less.
+    if _scene_wants_speed_lines(scene) and "</svg>" in svg_text:
+        svg_text = svg_text.replace(
+            "</svg>",
+            '<g data-streak-overlay="speed_lines:post_actor_pending"></g>\n</svg>', 1)
     # QA Round 1: _build_scene_svg_core overlays the shot-intent hero/fx
     # in the explicit-recipe, auto-recipe, and hero branches — but when
     # NO recipe exists at all (infer_offline_world_recipe returns None
@@ -4430,7 +4831,15 @@ def _build_scene_svg_core(scene: Optional[dict], theme: str) -> str:
         return _build_recipe_hero_overlay(scene, base_svg, mood, random.Random(seed))
     if scene and isinstance(scene.get("scene_graph"), dict) and scene["scene_graph"].get("mode") == "custom_scene_graph":
         from modules.scene_architect import compile_scene_graph_to_svg
-        return compile_scene_graph_to_svg(scene["scene_graph"], mood=mood)
+        # Round 6-B: the graph compiler reads shot_spec for primary
+        # prominence from the graph dict; pass the scene's spec
+        # through on a shallow copy (never mutate the caller's
+        # graph) when the graph does not carry its own.
+        _sg = scene["scene_graph"]
+        if isinstance(scene.get("shot_spec"), dict) and not isinstance(_sg.get("shot_spec"), dict):
+            _sg = dict(_sg)
+            _sg["shot_spec"] = scene["shot_spec"]
+        return compile_scene_graph_to_svg(_sg, mood=mood)
     # Phase 6: explicit AI recipe / scene graph above keep precedence. A
     # structured shot intent outranks only the auto-inferred recipe and the
     # generic theme presets below, so legacy scenes (no shot_intent) and
@@ -5589,6 +5998,11 @@ def rasterize_scene_vector_base(
         # scenes differing only by framing/hero would share one preview.
         json.dumps(scene.get("shot_intent") or {}, sort_keys=True, default=str),
         json.dumps(scene.get("animated_assets") or [], sort_keys=True, default=str),
+        # Round 6-B: the SVG builders read shot_spec (primary
+        # prominence, keep-out, graph pass-through), so the cache
+        # must vary with it too, or editing only the spec would
+        # return a stale raster from the same process.
+        json.dumps(scene.get("shot_spec") or {}, sort_keys=True, default=str),
     ]
     key = hashlib.sha1("|".join(sig_parts).encode("utf-8")).hexdigest()
 

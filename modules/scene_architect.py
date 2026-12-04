@@ -82,6 +82,336 @@ def _extract_svg_inner_and_viewbox(svg_text: str) -> tuple[float, float, str]:
     return vw, vh, inner
 
 
+# ── Round 6-B: single scene-graph resolve order ──────────────────────────
+# SHOT_SPEC_DESIGN.md §3 step 1 / COMPOSER_PLAN.md §3 step 1: the ONLY
+# resolve order on the scene-graph -> SVG path is
+#   registry (resolve_focal_fragment) -> vendored SVG library (R6-LIB
+#   subset, stream E) -> parameterised painter (object_painters).
+# The hero character NEVER resolves through this order (see
+# resolve_scene_object_fragment's is_hero_character guard): the hero is
+# always the vector rig. No runtime Iconify fetch lives in this order:
+# embed_iconify_into_svg below is the legacy path owned by
+# focal_registry / world_composer, not a step of this order.
+#
+# JUNCTION WITH STREAM E (wired at R6 integration, int6): the
+# vendored library module (modules/library_assets.py, assets/
+# library/) IS delivered, and _vendored_library_resolver below is
+# registered via register_library_resolver at import time — the
+# registration hook is the contract, exactly as stream B wrote it.
+# resolve_library_fragment below is unchanged: it validates the
+# resolver's output and never raises. When no resolver is
+# registered (a pin cleared it with None, or the library module
+# failed to import) it returns ("", None) and resolution falls
+# through to the painter, fail-open, with the source recorded
+# as such. Do NOT call a guessed stream-E module name from here
+# outside the adapter; the pin proves the order with a stub
+# resolver registered over this one.
+_LIBRARY_RESOLVER = None
+
+
+def register_library_resolver(fn) -> None:
+    """Register stream E's vendored-library resolver.
+
+    ``fn(canonical, x_norm, y_norm, size_px, rot_deg, flip_x)`` must
+    return ``(fragment, library_id)`` with ``library_id`` like
+    ``"noto:newspaper"`` / a vendored file name, or ``("", None)``
+    when the subset has no asset for the canonical. The resolver
+    must return sanitized, placement-wrapped fragments only (see
+    COMPOSER_PLAN.md §6); unsafe markup is rejected by the caller.
+    Passing None clears the registration (used by pins).
+    """
+    global _LIBRARY_RESOLVER
+    _LIBRARY_RESOLVER = fn
+
+
+def resolve_library_fragment(canonical: str, x_norm: float = 0.5,
+                             y_norm: float = 0.5, size_px: float = 220.0,
+                             rot_deg: float = 0.0,
+                             flip_x: bool = False) -> tuple[str, Optional[str]]:
+    """Resolve one canonical from the vendored SVG library (R6-LIB).
+
+    Returns ``(fragment, library_id)`` or ``("", None)``. With the
+    R6-E resolver registered (int6 wiring below) this returns a
+    placement-wrapped fragment for a vendored canonical; with no
+    resolver registered it returns ``("", None)`` — the library
+    step is present in the order but empty, so callers fall through
+    to the painter instead of inventing an asset or fetching one
+    at runtime. Never raises.
+    """
+    try:
+        if _LIBRARY_RESOLVER is None:
+            return "", None
+        out = _LIBRARY_RESOLVER(str(canonical or ""), float(x_norm),
+                                float(y_norm), float(size_px),
+                                float(rot_deg), bool(flip_x))
+        if isinstance(out, tuple) and len(out) == 2:
+            frag, lib_id = out
+        elif isinstance(out, str):
+            frag, lib_id = out, str(canonical or "")
+        else:
+            return "", None
+        if not isinstance(frag, str) or not frag.strip():
+            return "", None
+        if not isinstance(lib_id, str) or not lib_id.strip():
+            return "", None
+        return frag, lib_id.strip()
+    except Exception:
+        return "", None
+
+
+# ── R6 integration (int6): wire stream E's resolver via the hook ─────────
+# Choice (coordinator task, option 1): register E's resolver through
+# B's register_library_resolver hook — NOT a stub-body replacement.
+# The hook IS B's contract (its docstring + the stub-resolver pin);
+# replacing the stub body would hard-code E into B and leave the
+# hook dead. The adapter below is the ONLY new code: it maps a
+# resolve-order key to E's canonical id, asks E for the sanitized
+# inner markup (library_fragment_inner), and wraps it in the same
+# placement <g> the registry uses, keeping the whole <svg viewBox>
+# document inside so svg_vector_engine's library bbox path can
+# measure it. Palette is None (original colours; game-icons glyphs
+# still get E's default INK restyle) — B's resolve signature
+# carries no palette, so no palette flows through this junction;
+# palette unification stays with the single atmosphere pass.
+# Never raises; any failure returns ("", None) (fail-open to the
+# painter, as B designed). Import failure leaves the junction
+# unregistered, also fail-open.
+def _vendored_library_canonical(key: str) -> str:
+    """Vendored canonical id for a resolve-order key, or "".
+
+    Accepts E's canonical ids verbatim ("game-icons:office-chair"),
+    unqualified stems / filenames via focal_registry's normaliser
+    ("office_chair", "plinth_02.svg" -> stem map), and the
+    _norm_asset_key-mangled qualified form ("game_icons:office_chair"
+    -> "game-icons:office-chair"). Ambiguous stems ("whale",
+    "castle") map to "" here on purpose: the registry step runs
+    first and owns them. Never guesses, never raises.
+    """
+    raw = str(key or "").strip()
+    if not raw:
+        return ""
+    try:
+        from modules.library_assets import list_library_assets as _lla
+        _ids = set(_lla())
+    except Exception:
+        return ""
+    if raw in _ids:
+        return raw
+    try:
+        from modules.focal_registry import (
+            normalize_library_filename as _nlf)
+    except Exception:
+        return ""
+    try:
+        canon = _nlf(raw)
+        if canon:
+            return canon
+        mangled = raw.replace("_", "-")
+        if mangled in _ids:
+            return mangled
+        return _nlf(mangled) or ""
+    except Exception:
+        return ""
+
+
+def _vendored_library_resolver(canonical: str, x_norm: float = 0.5,
+                               y_norm: float = 0.5,
+                               size_px: float = 220.0, rot_deg: float = 0.0,
+                               flip_x: bool = False
+                               ) -> tuple[str, Optional[str]]:
+    """Hook-shaped adapter over stream E (see module junction note).
+
+    Returns ``(fragment, canonical)`` with the canonical id as the
+    library_id (callers record ``library:<canonical>``; the file
+    record ``library:<file>`` is library_assets.resolve_record).
+    """
+    try:
+        canon = _vendored_library_canonical(canonical)
+        if not canon:
+            return "", None
+        from modules.library_assets import (
+            library_fragment_inner as _lfi)
+        vw, vh, inner = _lfi(canon, palette=None, target_size=256)
+        if not inner or vw <= 0 or vh <= 0:
+            return "", None
+        cx = max(0.0, min(1.0, float(x_norm))) * 1080.0
+        cy = max(0.0, min(1.0, float(y_norm))) * 1920.0
+        # Uniform scale: the asset's longest side == size_px (all
+        # vendored viewBoxes are square, so this is exact).
+        k = max(8.0, float(size_px)) / max(float(vw), float(vh))
+        sx = -k if flip_x else k
+        frag = (
+            f'<g data-focal="{canon}" data-focal-source="library" '
+            f'transform="translate({cx:.1f},{cy:.1f}) '
+            f'rotate({float(rot_deg):.1f}) scale({sx:.4f},{k:.4f}) '
+            f'translate({-vw / 2.0:.1f},{-vh / 2.0:.1f})">'
+            f'<svg viewBox="0 0 {vw:g} {vh:g}" width="{vw:g}" '
+            f'height="{vh:g}">{inner}</svg></g>'
+        )
+        return frag, canon
+    except Exception:
+        return "", None
+
+
+try:
+    register_library_resolver(_vendored_library_resolver)
+except Exception:
+    pass
+
+
+def _norm_asset_key(asset: object) -> str:
+    """Canonical key for matching a shot_spec asset to a registry query.
+
+    The R5-A reader lesson: "fire crystal" and "fire_crystal" are the
+    same asset. Spaces, underscores and dashes unify; case folds.
+    """
+    return re.sub(r"[\s_\-]+", "_", str(asset or "").strip().lower())
+
+
+def shot_spec_primary(spec_or_scene: object) -> Optional[dict]:
+    """The single ``primary`` object of a shot_spec, or None.
+
+    Accepts a scene dict (reads ``scene["shot_spec"]``) or a shot_spec
+    dict directly (reads ``spec["objects"]``). ``primary`` is the
+    machine-readable main-idea flag (SHOT_SPEC_DESIGN.md §8): it is
+    NEVER inferred from narration here. Malformed input -> None.
+    Never raises.
+    """
+    try:
+        spec = spec_or_scene
+        if isinstance(spec_or_scene, dict) and isinstance(
+                spec_or_scene.get("shot_spec"), dict):
+            spec = spec_or_scene["shot_spec"]
+        if not isinstance(spec, dict):
+            return None
+        objs = spec.get("objects")
+        if not isinstance(objs, list):
+            return None
+        for obj in objs:
+            if isinstance(obj, dict) and obj.get("primary") is True:
+                return obj
+        return None
+    except Exception:
+        return None
+
+
+def shot_spec_objects(spec_or_scene: object) -> list[dict]:
+    """The ``objects[]`` list of a shot_spec (scene or spec), or []."""
+    try:
+        spec = spec_or_scene
+        if isinstance(spec_or_scene, dict) and isinstance(
+                spec_or_scene.get("shot_spec"), dict):
+            spec = spec_or_scene["shot_spec"]
+        if not isinstance(spec, dict):
+            return []
+        objs = spec.get("objects")
+        return [o for o in objs if isinstance(o, dict)] if isinstance(objs, list) else []
+    except Exception:
+        return []
+
+
+def primary_keepout_band(spec_or_scene: object, framing: str = "",
+                         shot_type: str = "") -> Optional[tuple[float, float]]:
+    """Empty-side keep-out band (stage x, px) for thirds framings.
+
+    ``rule_thirds_left`` puts the subject at the left third and keeps
+    the RIGHT side empty for the flight path / direction of motion
+    (golden S02); ``rule_thirds_right`` mirrors it. Framing is read
+    from the shot_spec camera first, then the explicit arguments,
+    then the scene's shot_type. Any other framing -> no band (None).
+    """
+    fr = ""
+    try:
+        spec = spec_or_scene
+        if isinstance(spec_or_scene, dict) and isinstance(
+                spec_or_scene.get("shot_spec"), dict):
+            spec = spec_or_scene["shot_spec"]
+        if isinstance(spec, dict):
+            cam = spec.get("camera")
+            if isinstance(cam, dict):
+                fr = str(cam.get("framing") or "")
+        if not fr:
+            fr = str(framing or shot_type or "")
+        if not fr and isinstance(spec_or_scene, dict):
+            fr = str(spec_or_scene.get("shot_type") or "")
+    except Exception:
+        fr = str(framing or shot_type or "")
+    fr = fr.strip().lower()
+    if fr == "rule_thirds_left":
+        return (540.0, 1080.0)
+    if fr == "rule_thirds_right":
+        return (0.0, 540.0)
+    return None
+
+
+_UNSAFE_FRAGMENT = re.compile(
+    r"<\s*(script|foreignobject|iframe)\b|\son\w+\s*=|javascript\s*:",
+    re.IGNORECASE)
+
+
+def resolve_scene_object_fragment(query: str, x_norm: float, y_norm: float,
+                                  size_px: float = 220.0, rot_deg: float = 0.0,
+                                  flip_x: bool = False, painter_params=None,
+                                  width_px: float = None,
+                                  height_px: float = None,
+                                  *, is_hero_character: bool = False
+                                  ) -> tuple[str, str]:
+    """Resolve ONE scene object in the single R6-B order.
+
+    registry -> vendored library -> parameterised painter. Returns
+    ``(fragment, source)`` where source is one of ``"registry"``,
+    ``"library:<id>"``, ``"painter:<family>"``, ``"unresolved"``, or
+    ``"hero_rig:never_library"`` (hero characters: this function
+    never draws them — the rig does — so it returns no fragment).
+    Painter canonicals are tried at the painter step, AFTER the
+    library, so a library asset always wins over the painter for
+    the same canonical. Fragments carrying script/foreignObject/
+    iframe markup or event handlers are rejected as unresolved
+    (the library resolver must sanitize; see register_library_-
+    resolver). Never raises.
+    """
+    if is_hero_character:
+        return "", "hero_rig:never_library"
+    try:
+        from modules.focal_registry import (
+            canonical_query as _cq, resolve_focal_fragment as _rff)
+        from modules.object_painters import PAINTER_CANONICALS as _pc
+        from modules.focal_registry import _FRAGMENTS as _frags
+    except Exception:
+        return "", "unresolved"
+    try:
+        canon = _cq(query)
+        lib_key = canon or _norm_asset_key(query)
+        # Step 1: registry (hand-drawn fragments only — painter
+        # canonicals are deferred to step 3 so the library wins).
+        if canon and canon in _frags and canon not in _pc:
+            frag, _src = _rff(query, x_norm, y_norm, size_px=size_px,
+                              rot_deg=rot_deg, flip_x=flip_x,
+                              embed_fn=lambda *a, **k: "",
+                              painter_params=painter_params,
+                              width_px=width_px, height_px=height_px)
+            if frag and not _UNSAFE_FRAGMENT.search(frag):
+                return frag, "registry"
+        # Step 2: vendored SVG library (stream E junction).
+        lib_frag, lib_id = resolve_library_fragment(
+            lib_key, x_norm, y_norm, size_px=size_px,
+            rot_deg=rot_deg, flip_x=flip_x)
+        if lib_frag and not _UNSAFE_FRAGMENT.search(lib_frag):
+            return lib_frag, f"library:{lib_id}"
+        # Step 3: parameterised painter fallback.
+        if canon and canon in _pc:
+            frag, _src = _rff(query, x_norm, y_norm, size_px=size_px,
+                              rot_deg=rot_deg, flip_x=flip_x,
+                              embed_fn=lambda *a, **k: "",
+                              painter_params=painter_params,
+                              width_px=width_px, height_px=height_px)
+            if frag and not _UNSAFE_FRAGMENT.search(frag):
+                return frag, f"painter:{canon}"
+        return "", "unresolved"
+    except Exception:
+        return "", "unresolved"
+
+
 def embed_iconify_into_svg(query_or_id: str, x_norm: float, y_norm: float, size_px: float = 220.0, rot_deg: float = 0.0, flip_x: bool = False) -> str:
     """Resolve an icon from Open-Vocabulary Iconify and emit an SVG <g> transform block."""
     from modules.iconify_engine import get_iconify_svg, is_iconify_id, resolve_iconify_id
@@ -154,15 +484,29 @@ def compile_scene_graph_to_svg(scene_graph: dict, mood: str = "day_sunny") -> st
     # from the scene's scene_objects) so a custom graph cannot
     # silently drop it. Diagram objects draw here, after the
     # architecture and before the static props, in layer order
-    # (sky/background first, foreground last). Only hand-drawn
-    # registry objects draw: anything else is recorded in
-    # data-scene-object-notes and drawn as nothing — an Iconify
-    # fallback on this path could smuggle in an ungated globe/planet
-    # icon, and the diagram contract only covers drawable objects.
+    # (sky/background first, foreground last).
+    # Round 6-B: every object resolves through the SINGLE order
+    # (registry -> vendored library -> painter; see
+    # resolve_scene_object_fragment). There is no Iconify fallback
+    # on this path — a runtime fetch could smuggle in an ungated
+    # globe/planet icon, and the diagram contract only covers
+    # drawable objects. Every attempt records its resolve source
+    # in data-resolve-sources so the contract can audit it.
     _diagram_notes: list[str] = []
+    _resolve_notes: list[str] = []
+    _primary_sg = shot_spec_primary(sg.get("shot_spec") or sg)
+    _primary_key = _norm_asset_key(_primary_sg.get("asset")) if _primary_sg else ""
+    _primary_scale = 1.0
+    if _primary_sg:
+        try:
+            _primary_scale = float(_primary_sg.get("scale") or 1.0)
+        except (TypeError, ValueError):
+            _primary_scale = 1.0
+    _keepout = primary_keepout_band(sg.get("shot_spec") or sg) if _primary_sg else None
+    _drawn_areas: list[tuple[str, float, float]] = []  # (query, area, centre_x)
+    _primary_drawn = False
     _diagram = sg.get("scene_objects") if isinstance(sg.get("scene_objects"), list) else []
     if _diagram:
-        from modules.focal_registry import HAND_DRAWN_QUERIES, canonical_query as _cq_sg, resolve_focal_fragment
         from modules.world_composer import normalize_scene_objects as _norm_sg
         _sg_scene = {"world_theme": str(sg.get("world_theme") or ""),
                      "bg_description": str(sg.get("bg_description") or "")}
@@ -170,26 +514,53 @@ def compile_scene_graph_to_svg(scene_graph: dict, mood: str = "day_sunny") -> st
         _diagram_notes.extend(_reasons_sg)
         from modules.context_gate import object_allowed as _allowed_sg
         for _obj in sorted(_objs_sg, key=lambda o: {"sky": 0, "background": 1, "midground": 2, "foreground": 3}[o["layer"]]):
-            _canon = _obj["canonical"]
-            if _canon not in HAND_DRAWN_QUERIES:
-                _diagram_notes.append(f"scene_object_unmapped:{_obj['query']}")
-                continue
             _ok, _why = _allowed_sg(_sg_scene, _obj["query"], _sg_scene["world_theme"])
             if not _ok:
                 _diagram_notes.append(f"scene_object_gated:{_obj['query']}:{_why}")
+                _resolve_notes.append(f"resolve_source:{_obj['query']}:gated")
                 continue
-            _g, _src = resolve_focal_fragment(
+            _g, _src = resolve_scene_object_fragment(
                 _obj["query"], _obj["x"], _obj["y"],
                 painter_params=_obj["painter_params"] or None,
                 width_px=_obj["width_px"], height_px=_obj["height_px"])
+            _resolve_notes.append(f"resolve_source:{_obj['query']}:{_src}")
             if _g:
                 parts.append(_g)
+                _is_primary = bool(_primary_key) and (
+                    _norm_asset_key(_obj["query"]) == _primary_key
+                    or _norm_asset_key(_obj.get("canonical")) == _primary_key)
+                if _is_primary:
+                    _primary_drawn = True
+                _wpx = float(_obj["width_px"]) if _obj.get("width_px") is not None else 210.0
+                _hpx = float(_obj["height_px"]) if _obj.get("height_px") is not None else 210.0
+                _drawn_areas.append((_obj["query"], _wpx * _hpx,
+                                     float(_obj["x"]) * 1080.0))
+                if _keepout and not _is_primary:
+                    _cx_px = float(_obj["x"]) * 1080.0
+                    if _keepout[0] <= _cx_px <= _keepout[1]:
+                        _diagram_notes.append(f"primary_keepout:{_obj['query']}")
             else:
-                _diagram_notes.append(f"scene_object_undrawn:{_obj['query']}")
-    if _diagram_notes:
-        parts.append(f'<g data-scene-object-notes="{xml_esc(" | ".join(_diagram_notes))}"></g>')
+                # Keep the old vocabulary: no source in the single
+                # order at all -> unmapped; a known source that
+                # produced no fragment -> undrawn.
+                try:
+                    from modules.focal_registry import HAND_DRAWN_QUERIES as _hdq2
+                    _mapped = _obj.get("canonical") in _hdq2
+                except Exception:
+                    _mapped = False
+                _diagram_notes.append(
+                    f"scene_object_{'undrawn' if _mapped else 'unmapped'}:{_obj['query']}")
+                if _primary_key and (
+                        _norm_asset_key(_obj["query"]) == _primary_key
+                        or _norm_asset_key(_obj.get("canonical")) == _primary_key):
+                    _diagram_notes.append(f"primary_undrawn:{_obj['query']}")
+    # Notes are emitted once, after the static props below, so the
+    # diagram + prop + primary records share one group.
 
-    # Layer 4: Static Props embedded crisp from Open-Vocabulary Iconify
+    # Layer 4: Static Props — Round 6-B: the same single resolve
+    # order as the diagram (registry -> library -> painter), with a
+    # recorded source per prop. The old Iconify fallback is gone
+    # from this path: an unresolvable prop is recorded, not fetched.
     for sp in sg.get("static_props") or []:
         if not isinstance(sp, dict):
             continue
@@ -201,23 +572,56 @@ def compile_scene_graph_to_svg(scene_graph: dict, mood: str = "day_sunny") -> st
         sz = float(sp.get("scale") or 1.0) * 180.0
         rot = float(sp.get("rot") or 0.0)
         flp = bool(sp.get("flip_x", False))
-        # Stream B (until-clean): hand-drawn registry first — the
-        # same painters the recipe path uses — Iconify only when the
-        # registry has no fragment for the query. A static prop may
-        # carry painter_params / w / h like a diagram object.
-        from modules.focal_registry import HAND_DRAWN_QUERIES as _hdq, canonical_query as _cq_sp
-        _canon_sp = _cq_sp(q)
-        if _canon_sp and _canon_sp in _hdq:
-            _pp = sp.get("painter_params") if isinstance(sp.get("painter_params"), dict) else None
-            _wp = float(sp["w"]) * 1080.0 if sp.get("w") is not None else None
-            _hp = float(sp["h"]) * 1920.0 if sp.get("h") is not None else None
-            g_xml, _src_sp = resolve_focal_fragment(
-                q, px, py, size_px=sz, rot_deg=rot, flip_x=flp,
-                painter_params=_pp, width_px=_wp, height_px=_hp)
-        else:
-            g_xml = embed_iconify_into_svg(q, px, py, size_px=sz, rot_deg=rot, flip_x=flp)
+        _pp = sp.get("painter_params") if isinstance(sp.get("painter_params"), dict) else None
+        _wp = float(sp["w"]) * 1080.0 if sp.get("w") is not None else None
+        _hp = float(sp["h"]) * 1920.0 if sp.get("h") is not None else None
+        g_xml, _src_sp = resolve_scene_object_fragment(
+            q, px, py, size_px=sz, rot_deg=rot, flip_x=flp,
+            painter_params=_pp, width_px=_wp, height_px=_hp)
+        _resolve_notes.append(f"resolve_source:{q}:{_src_sp}")
         if g_xml:
             parts.append(g_xml)
+            _is_primary_sp = bool(_primary_key) and _norm_asset_key(q) == _primary_key
+            if _is_primary_sp:
+                _primary_drawn = True
+            _area_sp = (_wp or sz) * (_hp or sz)
+            _drawn_areas.append((q, _area_sp, px * 1080.0))
+            if _primary_key and not _is_primary_sp:
+                try:
+                    _prop_scale = float(sp.get("scale") or 1.0)
+                except (TypeError, ValueError):
+                    _prop_scale = 1.0
+                if _prop_scale > _primary_scale:
+                    _diagram_notes.append(f"primary_overshadowed:{q}")
+                if _keepout and _keepout[0] <= px * 1080.0 <= _keepout[1] and _prop_scale > 1.0:
+                    _diagram_notes.append(f"primary_keepout:{q}")
+        else:
+            _diagram_notes.append(f"scene_object_unmapped:{q}")
+    # Primary prominence on this path is record-only: explicit
+    # diagram/static placements are never shrunk or hidden here.
+    # A support drawn larger than the primary, or a primary that
+    # never drew, is recorded for the contract (stream D), which
+    # owns needs_review on the scene.
+    if _primary_sg and _drawn_areas:
+        _p_area = max((a for _q, a, _x in _drawn_areas
+                       if _norm_asset_key(_q) == _primary_key), default=None)
+        if _p_area is not None:
+            for _q, _a, _x in _drawn_areas:
+                if _norm_asset_key(_q) != _primary_key and _a > _p_area:
+                    _diagram_notes.append(f"primary_overshadowed:{_q}")
+        elif not _primary_drawn:
+            _diagram_notes.append(
+                f"primary_undrawn:{_primary_sg.get('asset')}")
+    if _diagram_notes:
+        parts.append(f'<g data-scene-object-notes="{xml_esc(" | ".join(_diagram_notes))}"></g>')
+    if _resolve_notes:
+        parts.append(f'<g data-resolve-sources="{xml_esc(" | ".join(_resolve_notes))}"></g>')
+    # Round 6-B atmosphere record: the sky gradient + ground rect
+    # above, in this same 1080x1920 coordinate system, ARE the
+    # single atmosphere pass for a scene-graph shot. No second
+    # wash is added on this path (see svg_vector_engine's
+    # ATMOSPHERE_ORDER; the PIL side is stream C's junction).
+    parts.append('<g data-atmosphere-pass="scene_graph:sky_ground"></g>')
 
     return (
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 1920" width="1080" height="1920">'

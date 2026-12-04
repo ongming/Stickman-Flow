@@ -263,7 +263,16 @@ _LIGHTNING_RE = re.compile(
 
 
 def scene_has_lightning_evidence(scene) -> bool:
-    """True when the shot's own text names lightning/thunder."""
+    """True when the shot's own text names lightning/thunder.
+
+    R6-D: this reads bg_description + title + narration (pinned
+    legacy evidence — the until-kit harness pins narration wording
+    as evidence). It is an ABOUT-ness verdict, not drawing truth:
+    the round-6 composer must not treat it as a licence to draw a
+    bolt from narration alone; bolt drawing needs drawing
+    evidence (see drawing_evidence_text) or an explicit spec/plan
+    field. Behaviour unchanged.
+    """
     if not isinstance(scene, dict):
         return False
     text = " ".join(
@@ -562,7 +571,7 @@ OBJECT_VOCABULARY: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("pillar", ("pillar", "pillars", "column", "columns", "cột đá", "trụ đá")),
     ("chimney", ("chimney", "smokestack", "ống khói")),
     ("temple", ("temple", "shrine", "ngôi đền")),
-    ("pedestal", ("pedestal", "bệ đá", "bệ")),
+    ("pedestal", ("pedestal", "plinth", "podium", "dais", "socle", "riser", "bệ đá", "bệ")),
     ("jewel", ("jewel", "gem", "viên ngọc")),
 )
 
@@ -675,7 +684,17 @@ def match_described_object(chunk: str) -> Optional[str]:
 def _shot_text(scene) -> str:
     """The shot's own describing text. Narration is evidence here ONLY
     for what the shot is *about* (an idea, a mosquito): it is never
-    location evidence — that rule lives in theme_family_for_scene."""
+    location evidence — that rule lives in theme_family_for_scene.
+
+    R6-D: this legacy evidence text is PINNED behaviour (the
+    until-kit harness pins lightning wording in narration as
+    evidence, and the pool's idea/ambient/fx rules were built on
+    it). It must NOT be used as drawing truth by the round-6
+    composer: drawing evidence is drawing_evidence_text() below,
+    which excludes narration/title/_topic entirely. Callers that
+    decide what to DRAW must use the strict helpers; callers that
+    decide what a shot is ABOUT keep using this one.
+    """
     if not isinstance(scene, dict):
         return ""
     return " ".join(
@@ -683,6 +702,114 @@ def _shot_text(scene) -> str:
         for k in ("bg_description", "title", "narration",
                   "action_description", "visual_action")
     )
+
+
+# ── Drawing evidence (R6-D, strict) ───────────────────────────────────────
+# The ONLY text a drawing decision may read. Sources, in order:
+#   * bg_description — the environment description (5-layer format);
+#   * action_description / visual_action — choreography directions
+#     (the @action / director-cue family, machine staging);
+#   * director_cue — camera-plan text (explicit plan, R5-E);
+#   * shot_spec objects[] assets + theme family — the validated
+#     machine-readable spec (sole truth for drawing, §1);
+#   * shot_intent subject / hero_prop — structured plan fields;
+#   * world_recipe focal queries — the stored recipe's own objects
+#     (already gate-checked when the recipe was reconciled).
+# NEVER: narration, title, _topic (spoken/about text — a narration
+# may talk about Earth, gold or ghosts while the character stands
+# on a city street). Any helper below that must stay compatible
+# with the pinned legacy pool keeps its old behaviour and says so;
+# NEW drawing code must call these strict helpers.
+
+def drawing_evidence_sources(scene) -> list[str]:
+    """The field texts that count as drawing evidence, in order."""
+    if not isinstance(scene, dict):
+        return []
+    parts: list[str] = [str(scene.get("bg_description") or "")]
+    for key in ("action_description", "visual_action", "director_cue"):
+        parts.append(str(scene.get(key) or ""))
+    spec = scene.get("shot_spec")
+    if isinstance(spec, dict):
+        for entry in (spec.get("objects") or []):
+            if isinstance(entry, dict) and entry.get("asset"):
+                parts.append(str(entry["asset"]))
+        theme = spec.get("theme")
+        if isinstance(theme, dict) and theme.get("family"):
+            parts.append(str(theme["family"]))
+    intent = scene.get("shot_intent")
+    if isinstance(intent, dict):
+        for key in ("subject", "hero_prop"):
+            if intent.get(key):
+                parts.append(str(intent[key]))
+    recipe = scene.get("world_recipe")
+    if isinstance(recipe, dict):
+        for fp in (recipe.get("focal_props") or []):
+            if isinstance(fp, dict) and fp.get("query"):
+                parts.append(str(fp["query"]))
+    return parts
+
+
+def drawing_evidence_text(scene) -> str:
+    """Joined drawing-evidence text. Narration/title/_topic excluded."""
+    return " ".join(drawing_evidence_sources(scene))
+
+
+def scene_has_drawing_evidence(scene, phrases) -> bool:
+    """True when drawing evidence names any of ``phrases`` (substring)."""
+    return _has_phrase_in(drawing_evidence_text(scene), phrases)
+
+
+def spec_object_assets(scene) -> list[str]:
+    """Declared shot_spec objects[] asset ids (normalised, in order)."""
+    if not isinstance(scene, dict):
+        return []
+    spec = scene.get("shot_spec")
+    if not isinstance(spec, dict):
+        return []
+    out: list[str] = []
+    for entry in (spec.get("objects") or []):
+        if isinstance(entry, dict) and str(entry.get("asset") or "").strip():
+            out.append(_norm(str(entry["asset"])))
+    return out
+
+
+def focal_prop_evidenced_strict(scene, query: str) -> bool:
+    """Strict focal evidence: bg/action/plan/spec/recipe ONLY.
+
+    The round-6 composer form of :func:`focal_prop_evidenced`:
+    identical vocabulary/direct matching, but narration is never
+    read — a focal the narration merely talks about is not a
+    focal the shot describes. A focal named in bg_description,
+    action_description / visual_action, director_cue, shot_spec
+    objects[], shot_intent subject/hero, or the stored recipe's
+    own focal list counts as evidenced. The legacy
+    :func:`focal_prop_evidenced` (narration-inclusive, pinned by
+    the pool) is unchanged; new drawing code must call this one.
+    """
+    if not isinstance(scene, dict):
+        return False
+    q = str(query or "").strip()
+    if not q:
+        return False
+    intent = scene.get("shot_intent")
+    if isinstance(intent, dict):
+        if _norm(q) in (_norm(intent.get("subject") or ""),
+                        _norm(intent.get("hero_prop") or "")):
+            return True
+    if _norm(q) in spec_object_assets(scene):
+        return True
+    described = (
+        match_described_objects(str(scene.get("bg_description") or ""))
+        + match_described_objects(str(scene.get("action_description") or ""))
+        + match_described_objects(str(scene.get("visual_action") or ""))
+    )
+    canonical = _canonical_for_query(q)
+    if canonical is not None and canonical in described:
+        return True
+    text = f" {_norm(drawing_evidence_text(scene))} "
+    if f" {_norm(q)} " in text:
+        return True
+    return False
 
 
 def _has_phrase_in(text: str, phrases) -> bool:
@@ -998,3 +1125,132 @@ def pool_filter(scene, items, channel: str = "animated",
         seen.add(key)
         kept.append(item)
     return kept, dropped
+
+
+# ── R6-D gate audit: narration/title -> drawing paths (DATA ONLY) ────────
+# Every remaining path that can turn narration/title/_topic words into
+# something drawn, as read at 7afd4a4 (line numbers are grep-verified
+# for the narration/title reads themselves; re-grep before editing —
+# they drift as files change). "Gated here" means this stream changed
+# the behaviour in its own files; "listed" means the path lives in
+# another file this stream MUST NOT touch (3-file rule) and is handed
+# to the coordinator / owning stream with the exact mechanism.
+# Verdicts:
+#   DRAWING   — the path decides what is drawn (object/layer/theme/
+#               action/light/fx/NPC/container/callout). Must be gated
+#               or replaced by shot_spec/plan evidence by its owner.
+#   STAGING   — storyboard-time field inference; drawing must use the
+#               plan/spec fields it feeds, with plan winning (R5-E).
+#   FLAG-ONLY — contradiction warnings; no drawing field is changed.
+#   PINNED    — deliberately narrow, harness-pinned behaviour kept.
+#   AUDIO     — not drawing; out of scope for this audit.
+# The strict drawing-evidence helpers above (drawing_evidence_text,
+# focal_prop_evidenced_strict) are what NEW drawing code must use;
+# the legacy pool evidence (narration-inclusive) is kept only
+# because the until-kit harness pins it (see _shot_text note).
+NARRATION_DRAWING_AUDIT: tuple[tuple[str, str, str, str], ...] = (
+    # --- Gated in this stream's own files (R6-D) ---
+    ("modules/context_gate.py:scene_has_lightning_evidence/_shot_text/focal_prop_evidenced",
+     "PINNED legacy evidence (narration+title) for pool idea/ambient/fx/bolt rules; strict variants added, legacy behaviour unchanged",
+     "GATED-HERE (strict helpers added; legacy kept by pin)",
+     "context_gate (R6-D)"),
+    ("modules/shot_contract.py:_place_evidence + _check_theme_bg narration fallback",
+     "FLAG-ONLY: weak corroboration can never yield strong/corrected_theme; empty-bg narration contradiction is warning-only, no render-time correction",
+     "GATED-HERE (correction path is bg-strong-only; documented, behaviour kept)",
+     "shot_contract (R6-D)"),
+    ("modules/shot_contract.py:_check_anim_physics/_check_anim_script/_check_hidden_actor",
+     "FLAG-ONLY contradiction checks over _script_text (narration included); no drawing field changed. _has_actor_action_evidence narration verb-cue veto is PINNED + narrow (whole-word _ACTOR_VERB_CUES, shared solver predicate)",
+     "GATED-HERE (kept deliberately; documented)",
+     "shot_contract (R6-D)"),
+    # --- Other files: STAGING (plan/spec must win; R5-E locks exist) ---
+    ("modules/script_gen.py:577 parse_director_cues_from_script",
+     "STAGING: title+director_cue+action+narration -> actor_mode/stickman_anim/facing/shot_type/lighting_mood + _locked_* flags; _plan_locked_* (R5-E) beats narration re-derivation",
+     "LISTED",
+     "script_gen / plan stream (R5-E owner)"),
+    ("modules/script_gen.py:2798 _infer_best_theme",
+     "STAGING: narration+title+bg+topic -> world_theme inference (called by infer_story_staging)",
+     "LISTED",
+     "script_gen / staging stream"),
+    ("modules/script_gen.py:782 auto_direct_cameras",
+     "STAGING: narration+bg read for anim alternation + shot/motion rotation; _plan_locked_anim/_plan_locked_motion respected",
+     "LISTED",
+     "script_gen / staging stream"),
+    ("modules/script_gen.py:2983 infer_story_staging (continuity rules ~3149-3285)",
+     "STAGING: narration read for theme/mood/weather continuity + topic scan (all_txt); sets staging fields, not pixels directly",
+     "LISTED",
+     "script_gen / staging stream"),
+    # --- Other files: DRAWING (must be gated by owner) ---
+    ("modules/script_gen.py:171 _infer_dynamic_scene_props",
+     "DRAWING: narration+bg+title keyword-matched against _PROP_HINT_RULES -> synthesised floating scene props (first match); honours _plan_no_props/_plan_no_gfx only",
+     "LISTED",
+     "script_gen owner (table-only rule bars R6-D edits here)"),
+    ("modules/script_gen.py:3337 sync_project_context (AI + deterministic fallback)",
+     "DRAWING: AI reads topic + all narrations and OVERWRITES world_theme/lighting_mood/fg_container/water_level/liquid_style/visual_callout/stickman_anim (+action_description/facing/rig_attachments/dynamic_prop); fallback inserts animated_assets from narration ('raining <X>', dynamic_prop keyword). No shot_spec/plan validation of the overwrite",
+     "LISTED",
+     "script_gen / sync stream (coordinator decision required)"),
+    ("modules/scene_architect.py:415 think_and_architect_episode + :235 build_offline_custom_scene_graph",
+     "DRAWING (blueprint): narration (+topic) -> scene_graph + stickman x/y/scale + static/moving props; AI branch sends narrations to the LLM for architecture. Blueprint props/x/y/scale are never validated against shot_spec/plan",
+     "LISTED",
+     "scene_architect stream"),
+    ("modules/world_composer.py:2031 _infer_offline_world_recipe_impl",
+     "DRAWING (place geometry): narration+bg+title -> custom recipe selection (ghost-ship/shore rules); shot_intent hero can force a rule. Recipe itself is then reconciled (bg-gated)",
+     "LISTED",
+     "world_composer stream"),
+    ("modules/world_composer.py:1454 reconcile_recipe_with_description",
+     "DRAWING (focal props): existing stored focal props are gated ONLY by object_allowed (spatial family) — focal_prop_evidenced / pool focal rule is never applied, so an undescribed-but-spatially-plausible stored prop survives and is drawn. Diagram outranks recipe; 4-prop cap applies",
+     "LISTED",
+     "world_composer stream"),
+    ("modules/vector_assets.py:1919 infer_animated_assets + :2458 merge_render_assets",
+     "DRAWING: bg+title+narration keyword triggers + theme defaults -> animated assets, through pool_decision (narration-inclusive evidence) + merge caps. Recipe focal_props BYPASS merge_render_assets (svg_vector_engine:1181 comment, :5731-5736: focal_props are dedup tokens only, drawn separately by the recipe compiler) — merge is not the single choke point for recipe fragments",
+     "LISTED",
+     "vector_assets / svg_vector_engine streams"),
+    ("modules/vector_assets.py:90 is_asset_allowed_for_theme",
+     "SUPPRESSION: narration+bg+title+_topic era cues suppress modern assets (airplane) in prehistoric/fantasy contexts — a negative gate, not an object inference",
+     "LISTED",
+     "vector_assets stream"),
+    ("modules/svg_vector_engine.py:97 _detect_lighting_mood",
+     "DRAWING (light): bg+title+narration keywords -> LIGHTING_MOODS; explicit lighting_mood wins. Golden amber lights need LIGHTING_MOODS keys here (stream B/C)",
+     "LISTED",
+     "svg_vector_engine stream (B/C)"),
+    ("modules/svg_vector_engine.py:1370 _resolve_overlay_fx",
+     "DRAWING (fx): narration+title -> burn_ash/green_glow overlay tokens, ungated (pool _FX_EVIDENCE mirrors the same phrases via _shot_text)",
+     "LISTED",
+     "svg_vector_engine stream (B/C)"),
+    ("modules/svg_vector_engine.py:146 _resolve_perspective_mode",
+     "DRAWING (perspective, narrow): narration+action+title desk/table words -> top_desk perspective on OTS indoor shots only",
+     "LISTED",
+     "svg_vector_engine stream"),
+    ("modules/svg_vector_engine.py:4873 rooftop_skyline balcony; :5452 haunted_mansion mirror/crimson",
+     "DRAWING (narrow): single narration words ('balcony'; 'mirror'/'crimson'/'gương') switch layout details",
+     "LISTED",
+     "svg_vector_engine stream"),
+    ("modules/cartoon_engine.py:1038 _extract_context_tags (+ gate_context_tags)",
+     "DRAWING: bg+title+narration -> calendar/food/heart/money/ice/fire/storm/tech tags -> foreground props. gate_context_tags filters only calendar/food/money/heart by family; ice/fire/storm/energy/tech are ungated",
+     "LISTED",
+     "cartoon_engine / foreground streams"),
+    ("modules/cartoon_engine.py:1915 _resolve_scene_vfx",
+     "DRAWING (atmosphere): bg+narration weather/fire/emergency keywords -> rain/snow/fire/danger overlays; explicit scene_vfx wins; indoor guard for rain/snow only",
+     "LISTED",
+     "cartoon_engine stream"),
+    ("modules/cartoon_engine.py:2384 _draw_bg_crowd_npcs",
+     "DRAWING (NPCs): narration+director_cue lonely/crowd keywords gate NPC drawing; shot_intent default-off guard exists (opt-in only with crowd=True or crowd keywords)",
+     "LISTED",
+     "cartoon_engine stream"),
+    ("modules/cartoon_engine.py:3336 render_unified_2d_frame (sc_txt ~3501)",
+     "DRAWING (rig): title+action+narration passed as scene_text to draw_stickman_fn (rig attachments/hand props resolved from text in stickman_rig, incl. a _pseudo-scene pool check)",
+     "LISTED",
+     "cartoon_engine / stickman_rig streams"),
+    ("modules/foreground_rig.py:113 resolve_fg_container; :139 resolve_water_level; :206 resolve_liquid_style",
+     "DRAWING (container/water/liquid): bg+narration keywords decide bathtub/ship-deck/submersion/liquid style; explicit fields and theme/recipe guards come first",
+     "LISTED",
+     "foreground_rig stream"),
+    ("modules/foreground_rig.py:225 resolve_visual_callout; :517 HUD pill",
+     "DRAWING (overlay, narration-only source): title+narration ONLY -> visual callouts (boiling_blood, temp_split, ...) + smart-metric HUD pill; no bg/spec/plan source at all",
+     "LISTED",
+     "foreground_rig stream"),
+    # --- Out of drawing scope ---
+    ("modules/sfx_gen.py:382/579",
+     "AUDIO only (ambience/SFX selection from bg+narration) — not a drawing path; listed for completeness, not gated",
+     "OUT-OF-SCOPE",
+     "sfx stream"),
+)

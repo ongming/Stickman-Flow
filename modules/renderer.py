@@ -243,6 +243,12 @@ def collect_render_review(project: dict) -> list[dict]:
     ``_render_scene_segment``) and returns one explicit entry per
     scene, including clean scenes (``needs_review: False``), so the
     absence of a flag is itself recorded. Pure: never mutates.
+
+    Round 6-C: each entry also carries the render-path provenance
+    (framing / camera / anim / duration / rendered frame count), so
+    a later inspection can verify the video went through the single
+    per-frame compositor (``render_unified_2d_frame``) with the
+    stated shot parameters — the record the animation proof needs.
     """
     review: list[dict] = []
     scenes = project.get("scenes") if isinstance(project, dict) else None
@@ -250,11 +256,17 @@ def collect_render_review(project: dict) -> list[dict]:
         if not isinstance(sc, dict):
             continue
         reasons = sc.get("review_reasons")
+        dur = float(sc.get("duration_s") or 3.5)
         review.append({
             "scene_number": sc.get("scene_number", idx + 1),
             "id": sc.get("id"),
             "needs_review": bool(sc.get("needs_review")),
             "review_reasons": list(reasons) if isinstance(reasons, list) else [],
+            "shot_type": sc.get("shot_type"),
+            "camera_motion": sc.get("camera_motion"),
+            "stickman_anim": sc.get("stickman_anim"),
+            "duration_s": dur,
+            "rendered_frames": max(int(round(dur * FPS)), 15),
         })
     return review
 
@@ -538,6 +550,12 @@ def _render_scene_segment(
     if on_proc:
         on_proc(proc, True)
     try:
+        # Round 6-C single-path invariant: every vector frame goes
+        # through render_unified_2d_frame (raster -> composite ->
+        # ONE crop in compute_crop_window -> FX). This function
+        # adds no second crop: the ffmpeg scale below is a resize
+        # to the output size only. The uploaded_video branch above
+        # is the only other path (a different bg_mode entirely).
         for f_idx in range(frames):
             _check_cancel(cancel_event)
             t_sec = f_idx / float(FPS)

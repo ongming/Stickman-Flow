@@ -8,6 +8,7 @@ Cinematography + Relative SFX Cues:
   - Fast-fails invalid Gemini API keys (HTTP 400/401/403) directly to Pollinations Free
 """
 
+import copy
 import json
 import os
 import re
@@ -89,6 +90,16 @@ WORLD_PHYSICS = (
     "time_freeze",
     "chaos_storm",
     "spotlight_twist",
+    # R6-D (golden enum, validated here only): "violent_impact" is a
+    # first-class physics enum value for shot_spec.physics. It has NO
+    # overlay branch in cartoon_engine._apply_world_physics_overlay
+    # (which branches on time_freeze / spotlight_twist / chaos_storm
+    # / zero_gravity / heavy_crash only) — it is NOT silently
+    # equivalent to heavy_crash, and its on-screen behaviour is
+    # owned by the composer/camera stream (B/C). The plan-text path
+    # keeps its own mapping (violent impact wording -> heavy_crash
+    # world_physics); the two fields must not be conflated.
+    "violent_impact",
 )
 
 SHOT_TYPES = (
@@ -125,6 +136,14 @@ CAMERA_MOTIONS = (
     "double_punch",
     "freeze_punch",
     "handheld_cinematic",
+    # R6-D (golden enum, validated here only): "whip_pan_right" is a
+    # first-class camera movement for shot_spec.camera.movement. It
+    # has NO branch in cartoon_engine.compute_crop_window /
+    # _apply_shot_camera (which branch on the 12 motions above
+    # only) — its on-screen behaviour is the compose recorded in
+    # CAMERA_MOTION_COMPOSITES below, owned by the composer/camera
+    # stream (B/C). It is NOT equivalent to plain "pan_right".
+    "whip_pan_right",
 )
 
 CAMERA_MOTION_LABELS = {
@@ -140,6 +159,19 @@ CAMERA_MOTION_LABELS = {
     "double_punch": "Zoom Bậc Thang 3 Nhịp (Beat Punch)",
     "freeze_punch": "Đóng Băng + Cận Mặt (Freeze Punch)",
     "handheld_cinematic": "Cầm Tay Điện Ảnh (Handheld)",
+    "whip_pan_right": "Lia Vút Phải + Rung (Whip Pan Right)",
+}
+
+# R6-D: composite camera movements — a single movement enum whose
+# on-screen behaviour is defined as a composition of implemented
+# motions. The composer/camera stream (B/C) owns the implementation
+# in cartoon_engine; this table is the recorded decision only
+# (COMPOSER_PLAN §1.5: add as a new validated movement OR compose
+# pan_right + shake with a recorded decision — R6-D does BOTH: the
+# enum exists for validation, and its behaviour is the compose).
+# A movement NOT listed here has no composite definition.
+CAMERA_MOTION_COMPOSITES = {
+    "whip_pan_right": ("pan_right", "shake"),
 }
 
 
@@ -1336,13 +1368,17 @@ def parse_shot_intent(block_text: str, shot_type: Optional[str] = None) -> dict:
 
 
 # ── Golden-shot vocabulary map (R6 §9) ──────────────────────────────
-# The Earth S02 golden example uses TARGET vocabulary that is NOT
-# all present in code enums (R5-B §4: no closed enum for movement /
-# physics / FX in character_director). Each golden value below maps
-# to the existing code value, or is recorded as NEW_ENUM_NEEDED with
-# validation. Golden strings are NEVER treated as valid enums:
-# validate_shot_spec rejects them (pinned in probes/r5E_pins.py).
-# Format: golden value -> (code value or None, status, evidence).
+# The Earth S02 golden example uses TARGET vocabulary. R6-D added
+# the movement / physics / light / fx golden values as validated
+# enums (statuses EXISTS_AS_NEW_* below); the two MAPS_TO values
+# (fly_forward_east, crash_zoom_in) are STILL not enums and are
+# still rejected by validate_shot_spec — they are repaired only
+# through GOLDEN_SHOT_SPEC_REPAIRS (explicit plan/@action repair),
+# never by guessing from narration/prose. A golden string that is
+# now an enum is validated, NOT yet rendered: its implementation
+# status lives in SHOT_SPEC_FX_IMPLEMENTATION / the evidence text
+# of its entry. Format: golden value -> (code value or None,
+# status, evidence).
 GOLDEN_VALUE_MAP = {
     "fly_forward_east": (
         "fly_sky",
@@ -1353,21 +1389,29 @@ GOLDEN_VALUE_MAP = {
         "data, no spec field.",
     ),
     "violent_impact": (
-        "heavy_crash",
-        "MAPS_TO + NEW_ENUM_NEEDED",
-        "WORLD_PHYSICS has heavy_crash (cartoon_engine physics "
-        "branch); violent_impact itself is not a physics enum value.",
+        "violent_impact",
+        "EXISTS_AS_NEW_ENUM",
+        "R6-D: added to WORLD_PHYSICS (script_gen.py) as a validated "
+        "shot_spec.physics value. NOT silently equivalent to "
+        "heavy_crash: cartoon_engine._apply_world_physics_overlay "
+        "has no violent_impact branch, so its on-screen behaviour "
+        "is owned by stream B/C. The plan-text path (violent impact "
+        "wording -> heavy_crash world_physics) is a separate, "
+        "pre-existing mapping and is unchanged.",
     ),
     "whip_pan_right": (
-        "whip_pan_right (transition)",
-        "EXISTS_AS_TRANSITION + NEW_ENUM_NEEDED",
-        "Transition values (tr_rot) include whip_pan_right; it is "
-        "NOT in CAMERA_MOTIONS (12 values, R6-LIB manifest). R6-LIB: "
-        "add as a validated movement OR compose pan_right + shake "
-        "with a recorded decision — not equivalent to plain "
-        "pan_right. Composite decision recorded here: a single "
-        "camera_motion cannot hold whip pan + crash zoom, so the "
-        "golden camera keeps crash_zoom_in and drops whip pan.",
+        "whip_pan_right",
+        "EXISTS_AS_NEW_MOVEMENT",
+        "R6-D: added to CAMERA_MOTIONS (script_gen.py) as a validated "
+        "shot_spec.camera.movement value; it also exists as a "
+        "transition value (tr_rot). Behaviour is the recorded "
+        "compose pan_right + shake (CAMERA_MOTION_COMPOSITES), "
+        "implemented by stream B/C in cartoon_engine — NOT "
+        "equivalent to plain pan_right. The R5-E decision to drop "
+        "whip pan and keep crash_zoom_in for a single camera_motion "
+        "is superseded for shot_spec (which can carry the movement "
+        "enum); the scene-level camera_motion/transition fields "
+        "keep their existing behaviour.",
     ),
     "crash_zoom_in": (
         "zoom_in_fast",
@@ -1375,38 +1419,58 @@ GOLDEN_VALUE_MAP = {
         "CAMERA_MOTIONS value, labelled 'Crash Zoom' "
         "(CAMERA_MOTION_LABELS).",
     ),
-    "amber_panic": ("amber_panic", "EXISTS", "Palette enum value."),
+    "amber_panic": (
+        "amber_panic",
+        "EXISTS_AS_PALETTE + NEW_SPEC_LIGHT",
+        "Palette enum value (SHOT_SPEC_PALETTES). R6-D: also added "
+        "to SHOT_SPEC_LIGHTS as a validated shot_spec.theme.light "
+        "value. It is NOT in LIGHTING_MOODS (svg_vector_engine.py, "
+        "owned by another stream): the render light lookup falls "
+        "back until stream B/C adds it there. NEVER silently "
+        "substituted by red_emergency (red, not amber).",
+    ),
     "amber_warning_strobe": (
-        None,
-        "NEW_ENUM_NEEDED",
-        "Golden LIGHT: 'harsh amber warning strobe from the right'. "
-        "No LIGHTING_MOODS value matches (R6-LIB manifest, "
-        "golden_s02_coverage LIGHT item: GAP enum + FX). Do NOT "
-        "silently substitute red_emergency (red, not amber) or "
-        "golden_sunset: the pipeline fills default day_sunny, "
-        "which is recorded as a default, never as the golden light.",
+        "amber_warning_strobe",
+        "EXISTS_AS_SPEC_LIGHT",
+        "R6-D: added to SHOT_SPEC_LIGHTS as a validated "
+        "shot_spec.theme.light value ('harsh amber warning strobe "
+        "from the right'). It is NOT in LIGHTING_MOODS "
+        "(svg_vector_engine.py, owned by another stream): the "
+        "pipeline's default day_sunny fill is recorded as a "
+        "default, never as the golden light, until stream B/C "
+        "implements the strobe. Do NOT silently substitute "
+        "red_emergency or golden_sunset.",
     ),
     "speed_lines": (
-        "speed_lines (rig fx)",
-        "EXISTS_IN_RIG_FX_ONLY",
-        "stickman_rig fx vocabulary (speed_lines / speed_lines_up / "
-        "speed_lines_fall); absent from camera_fx / shot_spec fx "
-        "enum -> NEW_ENUM_NEEDED for spec fx[]. R6-LIB checked the "
-        "_fx_fragment tokens only (none there); the rig-fx "
-        "vocabulary is separate — R6 must decide which vocabulary "
-        "spec fx[] means.",
+        "speed_lines",
+        "EXISTS_AS_SPEC_FX",
+        "R6-D: added to SHOT_SPEC_FX as a validated shot_spec fx[] "
+        "value. The stickman_rig fx vocabulary already has "
+        "speed_lines / speed_lines_up / speed_lines_fall (rig fx, "
+        "separate vocabulary); the spec-fx fragment implementation "
+        "in svg_vector_engine._fx_fragment is owned by stream B/C "
+        "(see SHOT_SPEC_FX_IMPLEMENTATION). Enum validated, "
+        "fragment pending — never treated as already drawn.",
     ),
     "impact_shake": (
-        None,
-        "NEW_ENUM_NEEDED",
-        "Closest in code: camera_motion 'shake' + camera_fx "
-        "'impact_flash'. No impact_shake fx value exists.",
+        "impact_shake",
+        "EXISTS_AS_SPEC_FX",
+        "R6-D: added to SHOT_SPEC_FX as a validated shot_spec fx[] "
+        "value. Closest in code: camera_motion 'shake' + camera_fx "
+        "'impact_flash' — neither IS impact_shake. The spec-fx "
+        "fragment implementation is owned by stream B/C (see "
+        "SHOT_SPEC_FX_IMPLEMENTATION). Enum validated, fragment "
+        "pending — never treated as already drawn.",
     ),
     "motion_blur_background": (
-        None,
-        "NEW_ENUM_NEEDED",
-        "Only a GaussianBlur implementation detail in cartoon_engine; "
-        "no motion-blur enum value exists.",
+        "motion_blur_background",
+        "EXISTS_AS_SPEC_FX",
+        "R6-D: added to SHOT_SPEC_FX as a validated shot_spec fx[] "
+        "value. Only a GaussianBlur implementation detail exists "
+        "in cartoon_engine; no motion-blur enum value existed. "
+        "The spec-fx implementation is owned by stream B/C (see "
+        "SHOT_SPEC_FX_IMPLEMENTATION). Enum validated, fragment "
+        "pending — never treated as already drawn.",
     ),
     "shocked": (
         "shocked (brow_mode)",
@@ -1428,6 +1492,62 @@ GOLDEN_VALUE_MAP = {
 def golden_value_status(value: str) -> tuple[Optional[str], str, str]:
     """(code value, status, evidence) for one golden vocabulary value."""
     return GOLDEN_VALUE_MAP.get(str(value), (None, "UNKNOWN_GOLDEN_VALUE", "not in the golden map"))
+
+
+# ── Golden -> code repairs for shot_spec (R6-D) ─────────────────────
+# Explicit, table-driven repairs for the golden values that are NOT
+# enums (MAPS_TO in GOLDEN_VALUE_MAP). A repair is applied ONLY by
+# an explicit caller in the plan/@action repair path
+# (repair_golden_shot_spec_values) — validate_shot_spec NEVER
+# rewrites a value; it flags the raw golden string and names the
+# repair in the issue text, so a silent equivalence is impossible.
+# No repair here reads narration, title or prose: the caller must
+# already hold a spec whose values came from the camera plan /
+# @action / LLM JSON. Values that R6-D added as enums
+# (violent_impact, whip_pan_right, amber lights, golden fx) need
+# NO repair and are deliberately absent from this table.
+# Field keys use the dotted shot_spec field names from
+# validate_shot_spec's issue strings.
+GOLDEN_SHOT_SPEC_REPAIRS: dict[str, dict[str, str]] = {
+    "character.action": {"fly_forward_east": "fly_sky"},
+    # crash_zoom_in is a LABEL-level equivalence only
+    # (zoom_in_fast carries the "Crash Zoom" label in
+    # CAMERA_MOTION_LABELS); speed/behaviour parity is a probe
+    # question for stream B/C, not a claim made here.
+    "camera.movement": {"crash_zoom_in": "zoom_in_fast"},
+}
+
+
+def repair_golden_shot_spec_values(spec: dict) -> tuple[dict, list[str]]:
+    """Return (repaired_spec_copy, repair_notes) for one shot_spec.
+
+    Pure: the input dict is never mutated. Only the exact golden
+    strings in GOLDEN_SHOT_SPEC_REPAIRS are replaced, in the exact
+    fields listed there; every other value is copied unchanged.
+    A repair note names field, golden value and code value. An
+    empty note list means nothing was repaired (the spec may
+    still be invalid for other reasons — this function does not
+    validate). Callers in the plan/@action repair path own the
+    decision to use the repaired spec; narration/prose must never
+    be the reason a repair is applied.
+    """
+    if not isinstance(spec, dict):
+        return spec, []
+    out = copy.deepcopy(spec)
+    notes: list[str] = []
+    action_repairs = GOLDEN_SHOT_SPEC_REPAIRS.get("character.action", {})
+    ch = out.get("character")
+    if isinstance(ch, dict) and str(ch.get("action") or "") in action_repairs:
+        golden = str(ch["action"])
+        ch["action"] = action_repairs[golden]
+        notes.append(f"character.action: {golden} -> {ch['action']} (golden repair)")
+    movement_repairs = GOLDEN_SHOT_SPEC_REPAIRS.get("camera.movement", {})
+    cam = out.get("camera")
+    if isinstance(cam, dict) and str(cam.get("movement") or "") in movement_repairs:
+        golden = str(cam["movement"])
+        cam["movement"] = movement_repairs[golden]
+        notes.append(f"camera.movement: {golden} -> {cam['movement']} (golden repair, label-level equivalence)")
+    return out, notes
 
 
 def _extract_action_coords(action_text: str) -> dict:
@@ -1501,12 +1621,47 @@ SHOT_SPEC_EXPRESSIONS = (
 SHOT_SPEC_FX = (
     "impact_flash", "radial_burst", "vignette_focus", "rgb_glitch",
     "cinema_bars", "auto", "none",
+    # R6-D golden fx enums (validated here only). Their fragment
+    # implementations live in svg_vector_engine._fx_fragment
+    # (owned by stream B/C) — see SHOT_SPEC_FX_IMPLEMENTATION.
+    # speed_lines ALSO exists as a separate rig-fx vocabulary in
+    # stickman_rig; spec fx[] means the scene-level fx enum here.
+    "speed_lines", "impact_shake", "motion_blur_background",
 )
+
+# R6-D: implementation status of every SHOT_SPEC_FX value that is
+# not yet drawn by svg_vector_engine._fx_fragment. Status values:
+# "implemented" (fragment token exists), "rig_only" (only the
+# stickman_rig fx vocabulary has it), "compose_exists" (its
+# pieces exist as camera_motion/camera_fx, the combined spec fx
+# does not), "pending" (no implementation anywhere). This table
+# is the anti-silent-equivalence record: a validated fx enum is
+# never evidence that the effect appears on screen. The contract
+# (shot_contract._check_shot_spec_fx_pending) flags pending fx
+# until the composer records them as applied; stream B/C owns
+# the fragments and must update this table when they land.
+SHOT_SPEC_FX_IMPLEMENTATION = {
+    "impact_flash": ("implemented", "svg_vector_engine._fx_fragment via camera_fx"),
+    "radial_burst": ("implemented", "cartoon_engine lens fx"),
+    "vignette_focus": ("implemented", "cartoon_engine lens fx"),
+    "rgb_glitch": ("implemented", "cartoon_engine lens fx"),
+    "cinema_bars": ("implemented", "cartoon_engine lens fx"),
+    "speed_lines": ("rig_only", "stickman_rig fx vocabulary only; _fx_fragment pending (stream B/C)"),
+    "impact_shake": ("compose_exists", "camera_motion shake + camera_fx impact_flash exist; combined spec fx pending (stream B/C)"),
+    "motion_blur_background": ("pending", "only a GaussianBlur detail in cartoon_engine; spec fx pending (stream B/C)"),
+}
 SHOT_SPEC_FACINGS = ("front", "side_right", "side_left", "back_ots", "silhouette", "auto")
 SHOT_SPEC_LIGHTS = (
     "auto", "day_sunny", "morning_sun", "golden_sunset", "starry_night",
     "3am_dark", "backlit_nightmare", "cyber_neon", "storm_overcast",
     "red_emergency",
+    # R6-D golden light enums (validated here only). Neither value
+    # exists in LIGHTING_MOODS (modules/svg_vector_engine.py, owned
+    # by stream B/C): until B/C adds them there, the render light
+    # lookup falls back to its keyword/theme default and the spec
+    # light is NOT what the frame shows. NEVER substitute
+    # red_emergency for amber_panic (red, not amber).
+    "amber_panic", "amber_warning_strobe",
 )
 # Draw-order weights by layer (ordering only; the depth solver in
 # vòng 6 owns real depth scaling).
@@ -1816,7 +1971,15 @@ def validate_shot_spec(spec) -> tuple[Optional[dict], list[str]]:
     act = str(ch.get("action") or "")
     valid_verbs = set(STICKMAN_ANIMS) | {"none"}
     if act and act not in valid_verbs:
-        issues.append(f"shot_spec.character.action: {act!r} not a closed verb enum value")
+        # R6-D: a golden action that is not a verb enum is flagged,
+        # never rewritten here; the explicit repair (if any) is
+        # named so the plan/@action repair path can apply it
+        # audibly via repair_golden_shot_spec_values.
+        _repair = GOLDEN_SHOT_SPEC_REPAIRS.get("character.action", {}).get(act)
+        issues.append(
+            f"shot_spec.character.action: {act!r} not a closed verb enum value"
+            + (f"; golden repair: {act} -> {_repair}" if _repair else "")
+        )
     if not act:
         issues.append("shot_spec.character.action: missing")
     for k in ("start_x", "start_y", "end_x", "end_y"):
@@ -1847,7 +2010,13 @@ def validate_shot_spec(spec) -> tuple[Optional[dict], list[str]]:
         issues.append("shot_spec.camera.framing: missing")
     movement = str(cam.get("movement") or "")
     if movement and movement not in CAMERA_MOTIONS:
-        issues.append(f"shot_spec.camera.movement: {movement!r} not in CAMERA_MOTIONS")
+        # R6-D: same pattern as the action branch — flag, never
+        # rewrite; name the explicit golden repair (if any).
+        _repair = GOLDEN_SHOT_SPEC_REPAIRS.get("camera.movement", {}).get(movement)
+        issues.append(
+            f"shot_spec.camera.movement: {movement!r} not in CAMERA_MOTIONS"
+            + (f"; golden repair: {movement} -> {_repair} (label-level equivalence)" if _repair else "")
+        )
     if not movement:
         issues.append("shot_spec.camera.movement: missing")
     zoom = cam.get("zoom")

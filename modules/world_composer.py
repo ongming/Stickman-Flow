@@ -762,9 +762,188 @@ _LAYER_DEFAULT_XY = {
     "sky": (0.50, 0.20), "background": (0.50, 0.42),
     "midground": (0.50, 0.60), "foreground": (0.50, 0.76),
 }
+# Depth weight per layer (SHOT_SPEC_LAYER_DEPTH in script_gen.py, the
+# same table the shot_spec builder grades scale from). Draw order is
+# far -> near: ascending rank, ascending depth within a layer.
+_LAYER_DEPTH = {"sky": 0.1, "background": 0.3, "midground": 0.6, "foreground": 0.9}
+# R6-A depth scale — the ONE depth->scale grade for a whole shot
+# (COMPOSER_PLAN §3 step 2; SHOT_SPEC_DESIGN §3 step 2). Coefficients
+# pinned: scale = 0.7 + 0.6 * depth, i.e. sky 0.76 / background 0.88 /
+# midground 1.06 / foreground 1.24 — identical to the grade
+# script_gen._shot_spec_objects_from_scene_objects derives, so spec
+# scale and composer scale agree. Grades NEW placements only; a
+# stored prop's scale is never rewritten by this table.
+_DEPTH_SCALE_BY_LAYER = {"sky": 0.76, "background": 0.88, "midground": 1.06, "foreground": 1.24}
+
+
+def depth_scale_for_layer(layer, depth=None) -> float:
+    """Single depth->scale grade for the shot (R6-A, pinned coefficients).
+
+    An explicit numeric ``depth`` wins (scale = 0.7 + 0.6 * depth);
+    otherwise the layer grade above. An unknown layer falls back to
+    midground. Never raises.
+    """
+    if isinstance(depth, (int, float)) and not isinstance(depth, bool):
+        try:
+            return round(0.7 + 0.6 * float(depth), 2)
+        except (TypeError, ValueError):
+            pass
+    return _DEPTH_SCALE_BY_LAYER.get(str(layer or "").strip().lower(), 1.06)
+
+
+def _prop_layer_for_slot(slot, hy: int = 1460) -> str:
+    """Depth layer of a slot, from its resolved centre height.
+
+    Thresholds are the midpoints between the layer-default heights
+    (sky 0.20 / background 0.42 / midground 0.60 / foreground 0.76),
+    so every slot the shared helper resolves lands in exactly one
+    layer. Floor slots resolve to foreground, back-wall slots to
+    background, ceiling slots to sky.
+    """
+    try:
+        _x, y = _resolve_prop_slot_xy(slot, hy)
+    except Exception:
+        y = 0.60
+    if y < 0.31:
+        return "sky"
+    if y < 0.51:
+        return "background"
+    if y < 0.68:
+        return "midground"
+    return "foreground"
+
+
+def _kept_prop_layer(fp: dict, hy: int = 1460) -> str:
+    """Depth layer of a kept focal prop: its stored layer, else its slot."""
+    layer = str((fp or {}).get("layer") or "").strip().lower()
+    if layer in _SCENE_OBJECT_LAYERS:
+        return layer
+    return _prop_layer_for_slot(str((fp or {}).get("slot") or ""), hy)
+
+
+def _kept_prop_depth(fp: dict, hy: int = 1460) -> float:
+    """Depth weight of a kept focal prop: stored depth, else its layer's."""
+    try:
+        d = float((fp or {}).get("depth"))
+        if not isinstance((fp or {}).get("depth"), bool):
+            return d
+    except (TypeError, ValueError, AttributeError):
+        pass
+    return _LAYER_DEPTH[_kept_prop_layer(fp, hy)]
 _SKY_LAYER_CANONICALS = frozenset({"sun", "sunset_sun", "airship", "sky_whale"})
 _SCENE_OBJECT_PARAM_KEYS = ("pose", "variant", "palette", "member", "formation", "count", "glow")
-_SCENE_OBJECT_CAP = 6
+# ── R6-A cap semantics (coordinator decision, COMPOSER_PLAN §2.3) ───────
+# The old total caps are GONE: the kept-list cap 4 (``len(kept) >= 4``,
+# three sites in reconcile) and the diagram ceiling 6
+# (``_SCENE_OBJECT_CAP``) could not satisfy the §1b richness floor
+# (FG >= 3 + MG >= 3 + BG >= 1). The new caps are PER LAYER, counted
+# over cap-counted props only:
+#   foreground <= 4, midground <= 4, background <= 4, sky <= 4, total <= 10
+# Exempt from counting (never dropped by a cap):
+#   * diagram-explicit props (carry width_px/height_px — the diagram
+#     ceiling in normalize_scene_objects already bounded them);
+#   * support props marked ``support_of`` by _mark_support_props whose
+#     supported focal is still kept (provisionally, support-vocabulary
+#     props do not count during construction; the post-marking pass
+#     _enforce_layer_caps_post_marking drops unmarked orphans).
+# When still over cap, only unevidenced template props are dropped,
+# each with a ``scene_object_cap:<query>`` / ``bg_object_cap:<query>``
+# record. Pins that asserted the old cap-4 drops (r5D F1-S01 dome,
+# harness F celestial [:4]) change by design — see r6A_pins.py.
+_SCENE_OBJECT_LAYER_CAPS = {"sky": 4, "background": 4, "midground": 4, "foreground": 4}
+_SCENE_OBJECT_TOTAL_CAP = 10
+
+
+def _cap_counts(kept, hy: int = 1460) -> tuple[dict, int]:
+    """Per-layer + total counts of cap-counted kept props.
+
+    Diagram-explicit props and support-vocabulary props (provisional
+    exemption, validated after marking) never count. Pure.
+    """
+    per_layer = {layer: 0 for layer in _SCENE_OBJECT_LAYERS}
+    total = 0
+    for fp in (kept or []):
+        if not isinstance(fp, dict):
+            continue
+        if fp.get("width_px") is not None or fp.get("height_px") is not None:
+            continue
+        if _is_support_query(str(fp.get("query") or "")):
+            continue
+        per_layer[_kept_prop_layer(fp, hy)] += 1
+        total += 1
+    return per_layer, total
+
+
+def _cap_would_exceed(kept, layer: str, hy: int = 1460) -> bool:
+    """True when adding one more counted prop to ``layer`` breaks a cap."""
+    per_layer, total = _cap_counts(kept, hy)
+    return (per_layer.get(layer, 0) >= _SCENE_OBJECT_LAYER_CAPS.get(layer, 4)
+            or total >= _SCENE_OBJECT_TOTAL_CAP)
+
+
+def _enforce_layer_caps_post_marking(kept: list, scene: dict, reasons: list[str]) -> None:
+    """Drop cap-orphan support props after final marking (R6-A).
+
+    Support-vocabulary props were provisionally cap-exempt during
+    construction; only a prop actually MARKED ``support_of`` (by the
+    marking that just ran, naming a focal still in ``kept``) keeps
+    the exemption. An unmarked support-vocabulary prop counts like
+    any template prop: if counting it pushes a layer/total over cap,
+    drop it (last kept first) with ``scene_object_cap:<query>``.
+    Primary / continuity / intent-named props are never dropped
+    here, and a marked support's target is never a victim (targets
+    are non-support focals, and only orphans are dropped), so no
+    mark is voided by this pass. Mutates ``kept`` in place.
+    """
+    if not kept:
+        return
+    while True:
+        kept_queries = {_focal_norm(str(fp.get("query") or ""))
+                        for fp in kept if isinstance(fp, dict)}
+
+        def _counted(fp) -> bool:
+            if not isinstance(fp, dict):
+                return False
+            if fp.get("width_px") is not None or fp.get("height_px") is not None:
+                return False
+            mark = fp.get("support_of")
+            if mark is not None:
+                tgts = mark if isinstance(mark, (list, tuple)) else [mark]
+                if any(_focal_norm(str(t)) in kept_queries for t in tgts):
+                    return False
+            return True
+
+        per_layer = {layer: 0 for layer in _SCENE_OBJECT_LAYERS}
+        total = 0
+        for fp in kept:
+            if _counted(fp):
+                per_layer[_kept_prop_layer(fp)] += 1
+                total += 1
+        if total <= _SCENE_OBJECT_TOTAL_CAP and all(
+                per_layer[layer] <= _SCENE_OBJECT_LAYER_CAPS[layer]
+                for layer in _SCENE_OBJECT_LAYERS):
+            return
+        victim = None
+        for idx in range(len(kept) - 1, -1, -1):
+            fp = kept[idx]
+            if not isinstance(fp, dict):
+                continue
+            q = str(fp.get("query") or "").strip()
+            if not q or not _is_support_query(q):
+                continue
+            if not _counted(fp):
+                continue
+            if _shot_spec_flags_for_query(scene, q) != (False, False):
+                continue
+            if _intent_names_query(scene, q):
+                continue
+            victim = idx
+            break
+        if victim is None:
+            # Nothing droppable: protected props win over the budget.
+            return
+        reasons.append(f"scene_object_cap:{kept[victim].get('query')}")
+        del kept[victim]
 
 
 def normalize_scene_objects(raw, scene: Optional[dict] = None) -> tuple[list[dict], list[str]]:
@@ -778,12 +957,16 @@ def normalize_scene_objects(raw, scene: Optional[dict] = None) -> tuple[list[dic
     the focal consumers use. Pure: inputs are never mutated.
     Unmapped / duplicate / over-cap entries are dropped WITH a
     ``scene_object_*`` reason — never drawn as a placeholder, never
-    silently lost.
+    silently lost. The cap is per layer (R6-A: foreground / midground
+    / background / sky <= 4 each, total <= 10); entries carrying
+    explicit w/h geometry are decided first, so an explicit
+    placement is the last to fall to the cap.
     """
     from modules.focal_registry import HAND_DRAWN_QUERIES, canonical_query
 
     reasons: list[str] = []
     objects: list[dict] = []
+    candidates: list[tuple[dict, bool]] = []
     if raw is None:
         return objects, reasons
     if not isinstance(raw, list):
@@ -810,9 +993,11 @@ def normalize_scene_objects(raw, scene: Optional[dict] = None) -> tuple[list[dic
             reasons.append(f"scene_object_dup:{canonical}")
             continue
         seen.add(canonical)
-        if len(objects) >= _SCENE_OBJECT_CAP:
-            reasons.append(f"scene_object_cap_diagram:{query}")
-            continue
+        # R6-A: the layer is fixed BEFORE the cap decision (the old
+        # total cap ran before the layer was known). Explicit w/h
+        # geometry is recorded for the cap phase below.
+        _explicit_geom = (item.get("w", item.get("width")) is not None
+                          or item.get("h", item.get("height")) is not None)
         layer = str(item.get("layer") or item.get("depth") or "midground").strip().lower()
         if layer not in _SCENE_OBJECT_LAYERS:
             reasons.append(f"scene_object_layer_fixed:{query}:{layer}->midground")
@@ -878,13 +1063,31 @@ def normalize_scene_objects(raw, scene: Optional[dict] = None) -> tuple[list[dic
                 val = item[key]
                 if isinstance(val, (str, int, float)) and not isinstance(val, bool):
                     params[key] = val
-        objects.append({
+        candidates.append(({
             "query": query, "canonical": canonical, "x": x, "y": y,
             "w": w, "h": h, "layer": layer, "painter_params": params,
             "slot": f"xy:{x:.3f}:{y:.3f}",
             "scale": min(2.6, max(0.5, max(w * 1080.0, h * 1920.0) / 210.0)),
             "width_px": w * 1080.0, "height_px": h * 1920.0,
-        })
+        }, _explicit_geom))
+    # R6-A cap phase: per-layer caps (FG/MG/BG/sky <= 4, total <= 10),
+    # decided explicit-geometry entries first (input order within
+    # each priority class), emitted in the original input order.
+    _cap_per_layer: dict[str, int] = {layer: 0 for layer in _SCENE_OBJECT_LAYERS}
+    _cap_total = 0
+    _keep = [False] * len(candidates)
+    for _ci in sorted(range(len(candidates)),
+                      key=lambda i: (0 if candidates[i][1] else 1, i)):
+        _obj, _exp = candidates[_ci]
+        _layer = _obj["layer"]
+        if (_cap_per_layer[_layer] >= _SCENE_OBJECT_LAYER_CAPS[_layer]
+                or _cap_total >= _SCENE_OBJECT_TOTAL_CAP):
+            reasons.append(f"scene_object_cap_diagram:{_obj['query']}")
+            continue
+        _cap_per_layer[_layer] += 1
+        _cap_total += 1
+        _keep[_ci] = True
+    objects = [candidates[i][0] for i in range(len(candidates)) if _keep[i]]
     return objects, reasons
 
 
@@ -892,11 +1095,13 @@ _CELESTIAL_DIAGRAM_CANONS = frozenset({"sun", "sunset_sun"})
 
 
 def focal_props_have_celestial(props) -> bool:
-    """True when the first 4 drawn focal props include a sun/sunset.
+    """True when the drawn focal props include a sun/sunset.
 
-    The [:4] slice mirrors the draw cap on both sky call sites
-    (compile_world_recipe_to_svg and _bg_object_overlay). Canon via
-    the shared focal registry, so "setting sun" / "red sun" count.
+    R6-A: every kept prop draws (the compile path draws all kept
+    props in depth order; the old [:4] draw cap is gone with the
+    cap-4 semantics), so the check reads ALL props, not the first
+    4. Canon via the shared focal registry, so "setting sun" /
+    "red sun" count.
     """
     if not isinstance(props, list):
         return False
@@ -906,7 +1111,7 @@ def focal_props_have_celestial(props) -> bool:
         return False
     return any(
         _cq(str(fp.get("query") or "")) in _CELESTIAL_DIAGRAM_CANONS
-        for fp in props[:4] if isinstance(fp, dict)
+        for fp in props if isinstance(fp, dict)
     )
 
 
@@ -978,7 +1183,7 @@ def scene_objects_from_bg(bg_description: str) -> list[dict]:
 # focal prop's prominence depends on THIS shot's own evidence.
 #
 # ONE mechanism, applied at the single reconcile point, after the
-# kept list is built (so gating, the diagram, the 4-prop cap and
+# kept list is built (so gating, the diagram, the per-layer cap and
 # rule 3c are untouched): a kept focal prop is DEMOTED — its scale
 # is multiplied by 0.6 (floored at 0.5), slot unchanged, prop kept
 # and drawn — when ALL of these hold:
@@ -1041,12 +1246,59 @@ def _vocab_canonical_for_query(query: str) -> Optional[str]:
     return None
 
 
+def _shot_spec_entries(scene: dict) -> list[dict]:
+    """The scene's shot_spec objects[], or [] (never raises).
+
+    shot_spec is the single machine-readable drawing truth (§1);
+    this reader is tolerant: a missing / malformed spec simply
+    yields no entries, so scenes without a spec behave exactly as
+    before. Narration is never read here.
+    """
+    if not isinstance(scene, dict):
+        return []
+    spec = scene.get("shot_spec")
+    if not isinstance(spec, dict):
+        return []
+    objs = spec.get("objects")
+    if not isinstance(objs, list):
+        return []
+    return [o for o in objs if isinstance(o, dict)]
+
+
+def _shot_spec_flags_for_query(scene: dict, query: str) -> tuple[bool, bool]:
+    """(is_primary, is_continuity) for ``query`` from shot_spec objects[].
+
+    Matches on the object's ``asset`` (or ``query``) by normalized
+    name or shared canonical. ``continuity: true`` is read only when
+    present — no producer writes it yet (COMPOSER_PLAN §3 step 2);
+    absence is simply False, never inferred from prose.
+    """
+    q = _focal_norm(query)
+    if not q:
+        return False, False
+    try:
+        from modules.focal_registry import canonical_query as _cq
+    except Exception:
+        _cq = None
+    qc = _cq(query) if _cq is not None else None
+    for obj in _shot_spec_entries(scene):
+        asset = str(obj.get("asset") or obj.get("query") or obj.get("name") or "")
+        if not asset:
+            continue
+        if _focal_norm(asset) != q and not (qc and _cq is not None and _cq(asset) == qc):
+            continue
+        return bool(obj.get("primary") is True), bool(obj.get("continuity") is True)
+    return False, False
+
+
 def _shot_names_focal(scene: dict, query: str) -> bool:
     """True when THIS shot's own describing text names ``query``.
 
     Evidence fields only: bg_description, action_description,
-    visual_action, plus the shot_intent subject/hero and an explicit
-    scene diagram object. Narration and title are never consulted.
+    visual_action, plus the shot_intent subject/hero, an explicit
+    scene diagram object, and the shot_spec objects[] (R6-A: a spec
+    object naming the asset IS the shot naming it). Narration and
+    title are never consulted.
     """
     if not isinstance(scene, dict):
         return False
@@ -1069,6 +1321,15 @@ def _shot_names_focal(scene: dict, query: str) -> bool:
         if not isinstance(obj, dict):
             continue
         oq = str(obj.get("query") or obj.get("name") or "")
+        if _focal_norm(oq) == q:
+            return True
+        if qc and _cq is not None and _cq(oq) == qc:
+            return True
+    # R6-A: a shot_spec object naming the asset is the shot itself
+    # placing it — without this, every §1b object would read as
+    # unevidenced and be demoted on a repeated shot.
+    for obj in _shot_spec_entries(scene):
+        oq = str(obj.get("asset") or obj.get("query") or obj.get("name") or "")
         if _focal_norm(oq) == q:
             return True
         if qc and _cq is not None and _cq(oq) == qc:
@@ -1145,7 +1406,10 @@ def _episode_repetition_plan(episode_scenes, current_scene, recipe) -> dict:
     episode order (gated-out props do not register: they never
     drew, so they are no visible repetition). Returns
     {signature: {"query","slot","scale","occurrence","demoted_scale"}}
-    for 2nd-or-later, unevidenced, non-celestial occurrences only.
+    for 2nd-or-later, unevidenced, non-celestial occurrences.
+    Primary / continuity candidates are included: reconcile is the
+    enforcement point and refuses them there with a
+    focal_repetition_exempt reason (R6-A).
     """
     if not isinstance(episode_scenes, (list, tuple)) or not episode_scenes:
         return {}
@@ -1210,6 +1474,10 @@ def _episode_repetition_plan(episode_scenes, current_scene, recipe) -> dict:
             continue
         if _shot_names_focal(current_scene, fq):
             continue
+        # R6-A: primary / continuity candidates STAY in the plan:
+        # reconcile (the enforcement point) refuses them with a
+        # focal_repetition_exempt reason. Excluding them here
+        # would make the exemption invisible in the reasons.
         try:
             old_scale = float(fp.get("scale") or 1.15)
         except (TypeError, ValueError):
@@ -1310,7 +1578,7 @@ def _resolve_repetition_plan(recipe, scene, episode_scenes) -> dict:
 # another (the floor hero). The subject/hero exclusion above still
 # reads intent when present; it only ever unmarks, never chooses.
 # Marking runs last, on the kept list only, so gating, the diagram,
-# the 4-prop cap, rule 3c, the demote and the celestial exemption are
+# the per-layer cap, rule 3c, the demote and the celestial exemption are
 # all untouched; a stale ``support_of`` from an earlier reconcile is
 # recomputed, so re-reconciling stays a no-op.
 
@@ -1385,20 +1653,17 @@ def _intent_names_query(scene: dict, query: str) -> bool:
     return False
 
 
-def _mark_support_props(kept: list, scene: dict) -> None:
-    """Add ``support_of`` to kept support props, in place, additively.
+def _support_infos(kept: list) -> list[dict]:
+    """Geometry summaries of kept props for support matching (pure).
 
-    ``kept`` holds reconcile-owned prop dicts; only the ``support_of``
-    key is added (or recomputed away). No scale, slot, position or
-    membership change; no reason is recorded.
+    Shared by marking and by the demote-time preview so both read
+    the SAME adjacency / dwarf conditions; only the marking step
+    mutates props.
     """
-    if not kept:
-        return
     infos = []
     for idx, fp in enumerate(kept):
         if not isinstance(fp, dict):
             continue
-        fp.pop("support_of", None)
         q = str(fp.get("query") or "").strip()
         try:
             sc = float(fp.get("scale") or 1.15)
@@ -1411,6 +1676,59 @@ def _mark_support_props(kept: list, scene: dict) -> None:
             x, y = 0.80, 0.72
         infos.append({"idx": idx, "query": q, "scale": sc, "slot": slot,
                       "x": x, "y": y, "family": _slot_family(slot)})
+    return infos
+
+
+def _best_support_target(info: dict, infos: list[dict]) -> Optional[dict]:
+    """The kept focal ``info`` supports, or None (R5-D conditions).
+
+    Same-slot-family first, then largest scale, then nearest slot;
+    intent-free ranking (see the R5-D block above). The candidate
+    must not dwarf the supported focal (scale <= supported x 1.15).
+    """
+    best = None
+    best_key = None
+    for other in infos:
+        if other is info or not other["query"]:
+            continue
+        if _is_support_query(other["query"]):
+            continue
+        if _is_celestial_focal(other["query"]):
+            continue
+        if _focal_norm(other["query"]) == _focal_norm(info["query"]):
+            continue
+        if info["scale"] > other["scale"] * _SUPPORT_SCALE_TOLERANCE:
+            continue
+        dist = ((info["x"] - other["x"]) ** 2
+                + (info["y"] - other["y"]) ** 2) ** 0.5
+        adjacent = ((info["family"] == other["family"]
+                     and info["family"] != "xy")
+                    or dist <= _SUPPORT_SLOT_MAX_DIST)
+        if not adjacent:
+            continue
+        # Intent-free ranking (see the R5-D block): same slot
+        # family, then largest scale, then nearest slot. Intent
+        # is absent when the stored recipe is inferred, so it
+        # must not be able to flip the stored grouping.
+        key = (0 if info["family"] == other["family"] else 1,
+               -other["scale"], dist, other["idx"])
+        if best_key is None or key < best_key:
+            best_key = key
+            best = other
+    return best
+
+
+def _preview_support_targets(kept: list, scene: dict) -> dict:
+    """Support relations as marking WOULD compute them, without mutating.
+
+    Returns {kept index: supported focal query}. Used by the demote
+    step (which runs before marking) so a support prop can inherit
+    its supported focal's evidence / primary / continuity status.
+    A stale ``support_of`` stored on a prop is never read: the
+    relation is recomputed from the current kept list every time.
+    """
+    infos = _support_infos(kept)
+    targets = {}
     for info in infos:
         if not info["query"] or not _is_support_query(info["query"]):
             continue
@@ -1418,35 +1736,33 @@ def _mark_support_props(kept: list, scene: dict) -> None:
             continue
         if _is_celestial_focal(info["query"]):
             continue
-        best = None
-        best_key = None
-        for other in infos:
-            if other is info or not other["query"]:
-                continue
-            if _is_support_query(other["query"]):
-                continue
-            if _is_celestial_focal(other["query"]):
-                continue
-            if _focal_norm(other["query"]) == _focal_norm(info["query"]):
-                continue
-            if info["scale"] > other["scale"] * _SUPPORT_SCALE_TOLERANCE:
-                continue
-            dist = ((info["x"] - other["x"]) ** 2
-                    + (info["y"] - other["y"]) ** 2) ** 0.5
-            adjacent = ((info["family"] == other["family"]
-                         and info["family"] != "xy")
-                        or dist <= _SUPPORT_SLOT_MAX_DIST)
-            if not adjacent:
-                continue
-            # Intent-free ranking (see the R5-D block): same slot
-            # family, then largest scale, then nearest slot. Intent
-            # is absent when the stored recipe is inferred, so it
-            # must not be able to flip the stored grouping.
-            key = (0 if info["family"] == other["family"] else 1,
-                   -other["scale"], dist, other["idx"])
-            if best_key is None or key < best_key:
-                best_key = key
-                best = other
+        best = _best_support_target(info, infos)
+        if best is not None:
+            targets[info["idx"]] = best["query"]
+    return targets
+
+
+def _mark_support_props(kept: list, scene: dict) -> None:
+    """Add ``support_of`` to kept support props, in place, additively.
+
+    ``kept`` holds reconcile-owned prop dicts; only the ``support_of``
+    key is added (or recomputed away). No scale, slot, position or
+    membership change; no reason is recorded.
+    """
+    if not kept:
+        return
+    for fp in kept:
+        if isinstance(fp, dict):
+            fp.pop("support_of", None)
+    infos = _support_infos(kept)
+    for info in infos:
+        if not info["query"] or not _is_support_query(info["query"]):
+            continue
+        if _intent_names_query(scene, info["query"]):
+            continue
+        if _is_celestial_focal(info["query"]):
+            continue
+        best = _best_support_target(info, infos)
         if best is not None:
             kept[info["idx"]]["support_of"] = best["query"]
 
@@ -1455,7 +1771,7 @@ def reconcile_recipe_with_description(recipe, scene: Optional[dict] = None, epis
     """Add bg_description objects missing from a recipe; gate the rest.
 
     Returns (recipe_copy, reasons). ``reasons`` names every described
-    object that was NOT drawn and why (context-gated, or the 4-prop
+    object that was NOT drawn and why (context-gated, or the per-layer
     cap) — the caller surfaces them instead of drawing silently.
     Existing focal props that the context gate rejects are dropped
     with a reason too. Pure: neither the recipe nor the scene is
@@ -1470,6 +1786,10 @@ def reconcile_recipe_with_description(recipe, scene: Optional[dict] = None, epis
     exactly as before. Support props are additionally marked
     additively (``support_of`` naming the supported kept focal's
     query; see the R5-D block) without any scale/slot change.
+    R6-A: the kept cap is per layer (FG/MG/BG/sky <= 4, total <= 10
+    counted props); diagram-explicit and marked-support props are
+    exempt; primary / continuity shot_spec objects are never
+    demoted, and a support prop inherits its focal's exemption.
     """
     if not isinstance(recipe, dict):
         return {}, []
@@ -1493,7 +1813,7 @@ def reconcile_recipe_with_description(recipe, scene: Optional[dict] = None, epis
     # Stream B (until-clean): the scene diagram OUTRANKS the
     # recipe's existing focal props. Inferred recipes carry preset
     # filler props (e.g. shield/chest) that bg_description never
-    # names; filling the 4-prop cap with those first let explicit,
+    # names; filling the per-layer cap with those first let explicit,
     # per-shot diagram objects be dropped as scene_object_cap. So
     # the gated existing props are collected first, the diagram
     # loop below builds `kept` from the diagram, and the remaining
@@ -1530,7 +1850,7 @@ def reconcile_recipe_with_description(recipe, scene: Optional[dict] = None, epis
     # are exempt from the prose non-focal exclusion (a diagram sun
     # / cliff is explicit evidence, not a painter's sky/ground
     # word), but they still pass the shared context gate, the
-    # combined-part rule and the 4-prop cap, each with a
+    # combined-part rule and the per-layer cap, each with a
     # scene_object_* reason. Runs even with no bg_description: the
     # diagram is the fallback when the prose is thin or absent.
     from modules.focal_registry import canonical_query as _cq_diag
@@ -1576,7 +1896,8 @@ def reconcile_recipe_with_description(recipe, scene: Optional[dict] = None, epis
             _replaced_canons.add(_canon)
             _new_fp = {"query": _obj["query"], "slot": _obj["slot"], "scale": _obj["scale"],
                        "painter_params": _obj["painter_params"],
-                       "width_px": _obj["width_px"], "height_px": _obj["height_px"]}
+                       "width_px": _obj["width_px"], "height_px": _obj["height_px"],
+                       "layer": _obj["layer"], "depth": _LAYER_DEPTH[_obj["layer"]]}
             kept.append(_new_fp)
             _kept_by_canon[_canon] = _new_fp
             continue
@@ -1602,9 +1923,12 @@ def reconcile_recipe_with_description(recipe, scene: Optional[dict] = None, epis
         if _canon in _COMBINED_PARTS:
             _merge_victims = [fp for fp in existing
                               if _cq_diag(str(fp.get("query") or "")) in _COMBINED_PARTS[_canon]]
-        if len(kept) >= 4 and not _merge_victims:
-            reasons.append(f"scene_object_cap:{_obj['query']}")
-            continue
+        # R6-A: NO kept-cap check here. Diagram objects are explicit
+        # per-shot placements: normalize_scene_objects already
+        # bounded them with the per-layer ceiling, and diagram
+        # props (width_px/height_px) are exempt from the kept-cap
+        # count, so a rich diagram is never eaten by the cap that
+        # bounds template/prose additions below.
         _slot = _obj["slot"]
         if _merge_victims:
             _first = _merge_victims[0]
@@ -1617,7 +1941,8 @@ def reconcile_recipe_with_description(recipe, scene: Optional[dict] = None, epis
                 + f"->{_obj['query']}")
         _new_fp = {"query": _obj["query"], "slot": _slot, "scale": _obj["scale"],
                    "painter_params": _obj["painter_params"],
-                   "width_px": _obj["width_px"], "height_px": _obj["height_px"]}
+                   "width_px": _obj["width_px"], "height_px": _obj["height_px"],
+                   "layer": _obj["layer"], "depth": _LAYER_DEPTH[_obj["layer"]]}
         kept.append(_new_fp)
         _kept_by_canon[_canon] = _new_fp
 
@@ -1643,7 +1968,14 @@ def reconcile_recipe_with_description(recipe, scene: Optional[dict] = None, epis
                 reasons.append(f"scene_object_merged:{_fp.get('query')}->{_whole}")
                 _merged_recorded.add(_c)
             continue
-        if len(kept) >= 4:
+        # R6-A: per-layer cap (was a silent total-4 skip). A drop
+        # is now recorded like every other cap drop; support-
+        # vocabulary props are provisionally exempt (the post-
+        # marking pass drops them only if they end up unmarked).
+        _fq = str(_fp.get("query") or "").strip()
+        if (not _is_support_query(_fq)
+                and _cap_would_exceed(kept, _kept_prop_layer(_fp))):
+            reasons.append(f"scene_object_cap:{_fq}")
             continue
         kept.append(_fp)
         if _c:
@@ -1713,17 +2045,18 @@ def reconcile_recipe_with_description(recipe, scene: Optional[dict] = None, epis
                 reasons.append(f"bg_object_gated:{obj['query']}:{reason}")
                 continue
             # A combined object replaces its components instead of
-            # growing the list, so it is exempt from the 4-prop cap
-            # when its components are already present.
+            # growing the list, so it is exempt from the per-layer
+            # cap when its components are already present.
             _merge_victims: list[dict] = []
             if canon in _COMBINED_PARTS:
                 from modules.focal_registry import canonical_query as _cq3
                 _merge_victims = [fp for fp in kept
                                   if _cq3(str(fp.get("query") or "")) in _COMBINED_PARTS[canon]]
-            if len(kept) >= 4 and not _merge_victims:
+            layer = obj["layer"]
+            if (not _merge_victims and not _is_support_query(obj["query"])
+                    and _cap_would_exceed(kept, layer)):
                 reasons.append(f"bg_object_cap:{obj['query']}")
                 continue
-            layer = obj["layer"]
             slot = next((s for s in _slot_prefs.get(layer, _slot_prefs["midground"])
                          if s not in _used_slots), _slot_prefs.get(layer, _slot_prefs["midground"])[0])
             _used_slots.add(slot)
@@ -1735,10 +2068,12 @@ def reconcile_recipe_with_description(recipe, scene: Optional[dict] = None, epis
                 reasons.append(
                     "bg_object_merged:" + ",".join(str(v.get("query")) for v in _merge_victims)
                     + f"->{obj['query']}")
-                kept.append({"query": obj["query"], "slot": slot, "scale": _scale})
+                kept.append({"query": obj["query"], "slot": slot, "scale": _scale,
+                             "layer": layer, "depth": _LAYER_DEPTH[layer]})
                 existing.add(ident)
                 continue
-            kept.append({"query": obj["query"], "slot": slot, "scale": 1.15})
+            kept.append({"query": obj["query"], "slot": slot, "scale": 1.15,
+                         "layer": layer, "depth": _LAYER_DEPTH[layer]})
             existing.add(ident)
     # R4-D: demote template focal props that repeat identically across
     # the episode without this shot naming them. Applied last, on the
@@ -1748,10 +2083,17 @@ def reconcile_recipe_with_description(recipe, scene: Optional[dict] = None, epis
     # per-shot explicit placement and is never demoted; celestial
     # props and evidenced repeats are exempt (the plan already
     # excludes them — re-checked here so a stale carried context
-    # cannot demote them either).
+    # cannot demote them either). R6-A adds primary / continuity
+    # exemptions (shot_spec flags) and support inheritance: a support
+    # prop inherits the exemption status of the focal it supports.
+    # Every R6-A refusal is recorded as
+    # ``focal_repetition_exempt:<query>:primary|continuity|
+    # support_of_evidenced`` — the third suffix is the inheritance
+    # of plain evidence (the supported focal is named by the shot).
     _plan = _resolve_repetition_plan(recipe, scene, episode_scenes)
     if _plan:
-        for _fp in kept:
+        _support_targets = _preview_support_targets(kept, scene)
+        for _idx, _fp in enumerate(kept):
             if not isinstance(_fp, dict):
                 continue
             _q = str(_fp.get("query") or "").strip()
@@ -1763,6 +2105,25 @@ def reconcile_recipe_with_description(recipe, scene: Optional[dict] = None, epis
             if _entry is None:
                 continue
             if _is_celestial_focal(_q) or _shot_names_focal(scene, _q):
+                continue
+            _is_prim, _is_cont = _shot_spec_flags_for_query(scene, _q)
+            _grounds = None
+            if _is_prim:
+                _grounds = "primary"
+            elif _is_cont:
+                _grounds = "continuity"
+            else:
+                _tgt = _support_targets.get(_idx)
+                if _tgt:
+                    _tp, _tc = _shot_spec_flags_for_query(scene, _tgt)
+                    if _tp:
+                        _grounds = "primary"
+                    elif _tc:
+                        _grounds = "continuity"
+                    elif _shot_names_focal(scene, _tgt):
+                        _grounds = "support_of_evidenced"
+            if _grounds is not None:
+                reasons.append(f"focal_repetition_exempt:{_q}:{_grounds}")
                 continue
             try:
                 _old = float(_fp.get("scale") or 1.15)
@@ -1778,6 +2139,11 @@ def reconcile_recipe_with_description(recipe, scene: Optional[dict] = None, epis
     # R5-D: mark support props additively (support_of metadata only;
     # no scale/slot/membership change). Runs last, on the kept list.
     _mark_support_props(kept, scene)
+    # R6-A: post-marking cap enforcement — unmarked support-vocabulary
+    # props lose their provisional cap exemption (see
+    # _enforce_layer_caps_post_marking). Marks are never voided here:
+    # only orphans are dropped, and orphans are never mark targets.
+    _enforce_layer_caps_post_marking(kept, scene, reasons)
     rc["focal_props"] = kept
     return rc, reasons
 
@@ -1809,7 +2175,7 @@ def focal_props_for_description(scene: dict, existing_props=None, episode_scenes
     ``bg_description`` objects never took shape on preset / shot-intent
     backdrops. This runs the shared reconcile over a neutral synthetic
     recipe (no shell/floor/horizon of its own), so the null branch and
-    the recipe branch agree on gating, the 4-prop cap, slots and
+    the recipe branch agree on gating, the per-layer cap, slots and
     reasons. ``existing_props`` (already-deduped props, if any) are
     kept and not duplicated. A scene diagram (``scene_objects``) is
     consumed by the same reconcile first, so the null-recipe branch
@@ -1825,6 +2191,287 @@ def focal_props_for_description(scene: dict, existing_props=None, episode_scenes
     }
     rc, reasons = reconcile_recipe_with_description(synthetic, scene, episode_scenes=episode_scenes)
     return list(rc.get("focal_props") or []), reasons
+
+
+# ── R6-A: depth-layered solver records (consume-all) ─────────────────────
+# The solver's per-object accounting (COMPOSER_PLAN §2.3 / §3 step 5,
+# SHOT_SPEC_DESIGN §1b/§5). ``solve_depth_layers`` runs the single
+# reconcile point — it NEVER reads a stored ``support_of`` from a
+# saved recipe (reconcile recomputes marking from the current kept
+# list) — and returns structured records in which placed / dropped /
+# covered / cropped are DISTINCT buckets (never merged, the round
+# 3–4 lesson):
+#   placed[]  — one entry per kept prop: asset, layer, slot, scale,
+#               depth, primary/continuity flags, demoted?, support_of?
+#   dropped[] — {asset, layer, slot, reason}; reason ∈
+#               {unmapped_category, gated_by_context_gate, cap_exceeded,
+#                spec_diagram_mismatch, ...}. Reserved values this
+#               solver never emits (no such path exists here):
+#               out_of_frame (slot resolution clamps into the frame),
+#               demoted_by_occlusion_budget (the occlusion budget
+#               lives downstream in cartoon_engine/svg_vector_engine;
+#               a repetition-demoted prop is PLACED, smaller),
+#               primary_protection (primary is protected by
+#               exemption, never by dropping another object).
+#   covered[] — described objects another drawing already covers
+#               (painter / arch / horizon / combined prop); they are
+#               not drops and never counted as placed.
+#   cropped[] — always [] HERE: crop classification happens
+#               downstream (R5-A crop_excludes_focal records in the
+#               render path); this solver must not claim crop
+#               knowledge it does not have.
+# "Described" = the deduped union of shot_spec objects[], the scene
+# diagram, and bg_description objects (the §1b consistency set). A
+# shot_spec object no other source names is a mirror mismatch:
+# recorded as dropped with reason spec_diagram_mismatch and
+# needs_review=True (repair belongs to the spec builder, not to
+# this solver inventing a placement). A dropped PRIMARY object
+# also sets needs_review. This function is pure: it never mutates
+# the scene or the recipe, and it never appends to review_reasons
+# (compile_world_recipe_to_svg owns that channel).
+_COVERED_BY_COMBINED_REASON = "covered_by_painter_or_combined"
+
+
+def _described_lookup(scene: dict) -> dict:
+    """Canonical key -> {asset, layer, slot} for every described object.
+
+    Sources in precedence order: shot_spec objects[], scene diagram,
+    bg_description objects. Keys are the shared canonical query, or
+    the normalized name when no canonical exists.
+    """
+    from modules.focal_registry import canonical_query as _cq
+
+    def _key(query: str) -> str:
+        return _cq(query) or _focal_norm(query).replace(" ", "_")
+
+    out: dict[str, dict] = {}
+
+    def _slot_text(slot) -> Optional[str]:
+        if isinstance(slot, dict):
+            try:
+                return f"xy:{float(slot['x']):.3f}:{float(slot['y']):.3f}"
+            except (KeyError, TypeError, ValueError):
+                return None
+        if isinstance(slot, str) and slot.strip():
+            return slot.strip()
+        return None
+
+    for obj in _shot_spec_entries(scene):
+        asset = str(obj.get("asset") or obj.get("query") or "").strip()
+        if not asset:
+            continue
+        layer = str(obj.get("layer") or "midground").strip().lower()
+        if layer not in _SCENE_OBJECT_LAYERS:
+            layer = "midground"
+        out.setdefault(_key(asset), {"asset": asset, "layer": layer,
+                                     "slot": _slot_text(obj.get("slot"))})
+    for obj in (scene.get("scene_objects") or []):
+        if not isinstance(obj, dict):
+            continue
+        query = str(obj.get("query") or obj.get("name") or "").strip()
+        if not query:
+            continue
+        layer = str(obj.get("layer") or obj.get("depth") or "midground").strip().lower()
+        if layer not in _SCENE_OBJECT_LAYERS:
+            layer = "midground"
+        slot = _slot_text(obj.get("slot"))
+        if slot is None and obj.get("x") is not None and obj.get("y") is not None:
+            try:
+                slot = f"xy:{float(obj['x']):.3f}:{float(obj['y']):.3f}"
+            except (TypeError, ValueError):
+                slot = None
+        out.setdefault(_key(query), {"asset": query, "layer": layer, "slot": slot})
+    for obj in extract_bg_objects(str(scene.get("bg_description") or "")):
+        query = str(obj.get("query") or "").strip()
+        if not query:
+            continue
+        layer = str(obj.get("layer") or "midground").strip().lower()
+        if layer not in _SCENE_OBJECT_LAYERS:
+            layer = "midground"
+        out.setdefault(_key(query), {"asset": query, "layer": layer, "slot": None})
+    return out
+
+
+def _reason_query(reason: str) -> str:
+    """The object named by a reconcile reason string (segment 2)."""
+    parts = str(reason or "").split(":")
+    return parts[1] if len(parts) > 1 else ""
+
+
+def solve_depth_layers(scene: dict, recipe=None, episode_scenes=None) -> dict:
+    """Depth-layered placement records for one shot (R6-A).
+
+    Draw order is background -> midground -> foreground by ``depth``
+    (see ``placed`` order); the ground plane is ``ground_y`` from
+    ``resolve_camera_horizon_y`` on the shot's shot_type/shell — the
+    same plane compile_world_recipe_to_svg draws the floor on. No
+    hide decision is made here: there is no hide predicate in this
+    module (the shared predicate lives in shot_contract and is
+    owned by the cartoon/svg solvers); every kept prop is placed.
+    """
+    from modules.focal_registry import canonical_query as _cq
+
+    def _key(query: str) -> str:
+        return _cq(query) or _focal_norm(query).replace(" ", "_")
+
+    if not isinstance(scene, dict):
+        scene = {}
+    if recipe is None:
+        stored = scene.get("world_recipe")
+        recipe = stored if isinstance(stored, dict) else {
+            "shell": "outdoor_open", "floor_mat": "none", "horizon": "none",
+            "arch_modules": [], "focal_props": [],
+        }
+    rc, reasons = reconcile_recipe_with_description(recipe, scene,
+                                                    episode_scenes=episode_scenes)
+    shell = str(rc.get("shell") or "outdoor_open").lower()
+    shot_type = str(scene.get("shot_type") or "medium").lower()
+    ground_y = resolve_camera_horizon_y(shot_type, shell)
+    lookup = _described_lookup(scene)
+    spec_keys = {_key(str(o.get("asset") or o.get("query") or ""))
+                 for o in _shot_spec_entries(scene)
+                 if str(o.get("asset") or o.get("query") or "").strip()}
+    # Keys named by the diagram / bg prose (as opposed to spec-only
+    # keys, which the mirror check below handles as mismatches).
+    _diagram_bg_keys: set[str] = set()
+    for _obj in (scene.get("scene_objects") or []):
+        if isinstance(_obj, dict):
+            _q = str(_obj.get("query") or _obj.get("name") or "").strip()
+            if _q:
+                _diagram_bg_keys.add(_key(_q))
+    for _obj in extract_bg_objects(str(scene.get("bg_description") or "")):
+        _q = str(_obj.get("query") or "").strip()
+        if _q:
+            _diagram_bg_keys.add(_key(_q))
+    primary_asset = None
+    for obj in _shot_spec_entries(scene):
+        if obj.get("primary") is True:
+            primary_asset = str(obj.get("asset") or obj.get("query") or "").strip()
+            break
+
+    demoted_queries = set()
+    for reason in reasons:
+        if reason.startswith("focal_repetition_demoted:"):
+            demoted_queries.add(_reason_query(reason))
+
+    placed: list[dict] = []
+    placed_keys: set[str] = set()
+    for fp in (rc.get("focal_props") or []):
+        if not isinstance(fp, dict):
+            continue
+        query = str(fp.get("query") or "").strip()
+        if not query:
+            continue
+        is_prim, is_cont = _shot_spec_flags_for_query(scene, query)
+        entry = {
+            "asset": query,
+            "layer": _kept_prop_layer(fp, ground_y),
+            "slot": str(fp.get("slot") or ""),
+            "scale": fp.get("scale"),
+            "depth": _kept_prop_depth(fp, ground_y),
+            "primary": is_prim,
+            "continuity": is_cont,
+            "demoted": query in demoted_queries,
+            "explicit": fp.get("width_px") is not None or fp.get("height_px") is not None,
+        }
+        if fp.get("support_of") is not None:
+            entry["support_of"] = fp.get("support_of")
+        placed.append(entry)
+        placed_keys.add(_key(query))
+    placed.sort(key=lambda e: (_LAYER_RANK[e["layer"]], e["depth"]))
+
+    dropped: dict[tuple, dict] = {}
+    covered: dict[tuple, dict] = {}
+
+    def _record(bucket: dict, query: str, reason_enum: str, raw: str) -> None:
+        key = _key(query)
+        info = lookup.get(key) or {"asset": query, "layer": "midground", "slot": None}
+        bucket.setdefault((key, reason_enum), {
+            "asset": info["asset"], "layer": info["layer"],
+            "slot": info["slot"], "reason": reason_enum, "detail": raw,
+        })
+
+    for reason in reasons:
+        if reason.startswith("scene_object_unmapped:") or reason.startswith("focal_undrawable:"):
+            _record(dropped, _reason_query(reason), "unmapped_category", reason)
+        elif reason.startswith(("focal_gated:", "bg_object_gated:", "scene_object_gated:")):
+            _record(dropped, _reason_query(reason), "gated_by_context_gate", reason)
+        elif reason.startswith(("scene_object_cap:", "bg_object_cap:",
+                                "scene_object_cap_diagram:")):
+            _record(dropped, _reason_query(reason), "cap_exceeded", reason)
+        elif reason.startswith(("scene_object_covered:", "bg_object_covered:")):
+            _record(covered, _reason_query(reason), _COVERED_BY_COMBINED_REASON, reason)
+
+    # Synthesis for described objects reconcile never mentioned:
+    # painter/arch/horizon/combined coverage is a COVERED record,
+    # never a silent absence.
+    _covered_canons: set[str] = set()
+    for mod in (rc.get("arch_modules") or []):
+        _covered_canons |= _ARCH_COVERAGE.get(str(mod), set())
+    _covered_canons |= _HORIZON_COVERAGE.get(str(rc.get("horizon") or ""), set())
+    _accounted = placed_keys | {k for (k, _r) in dropped} | {k for (k, _r) in covered}
+    for key, info in lookup.items():
+        if key in _accounted:
+            continue
+        if key in spec_keys and key not in _diagram_bg_keys:
+            # Spec-only: the mirror check below records it as
+            # spec_diagram_mismatch; synthesis must not claim it
+            # as covered or unaccounted first.
+            continue
+        canon = _cq(info["asset"])
+        _combined_cover = False
+        for fp in (rc.get("focal_props") or []):
+            if not isinstance(fp, dict):
+                continue
+            _whole = _cq(str(fp.get("query") or ""))
+            if _whole and canon in _COMBINED_PARTS.get(_whole, ()):
+                _combined_cover = True
+                break
+        if (canon in _NON_FOCAL_CANONICALS or canon in _covered_canons
+                or _combined_cover
+                or (canon == "wall" and shell in _INTERIOR_SHELLS)
+                or info["asset"] in _NON_FOCAL_CANONICALS):
+            covered.setdefault((key, _COVERED_BY_COMBINED_REASON), {
+                "asset": info["asset"], "layer": info["layer"],
+                "slot": info["slot"], "reason": _COVERED_BY_COMBINED_REASON,
+                "detail": "covered_by_painter_or_combined",
+            })
+        else:
+            dropped.setdefault((key, "unaccounted"), {
+                "asset": info["asset"], "layer": info["layer"],
+                "slot": info["slot"], "reason": "unaccounted",
+                "detail": "described_but_never_mentioned_by_reconcile",
+            })
+    dropped_list = list(dropped.values())
+    covered_list = list(covered.values())
+
+    # Spec/diagram mirror check (§1b): a spec object no other source
+    # names is dropped as a mismatch, never silently placed or lost.
+    needs_review = False
+    _seen_keys = placed_keys | {k for (k, _r) in dropped} | {k for (k, _r) in covered}
+    for key in spec_keys:
+        if key in _seen_keys:
+            continue
+        info = lookup.get(key) or {"asset": key, "layer": "midground", "slot": None}
+        dropped_list.append({"asset": info["asset"], "layer": info["layer"],
+                             "slot": info["slot"], "reason": "spec_diagram_mismatch",
+                             "detail": "shot_spec object named by no diagram/bg source"})
+        needs_review = True
+    if primary_asset and _key(primary_asset) not in placed_keys:
+        needs_review = True
+    if any(d["reason"] == "unaccounted" for d in dropped_list):
+        needs_review = True
+    return {
+        "placed": placed,
+        "dropped": dropped_list,
+        "covered": covered_list,
+        "cropped": [],
+        "primary": primary_asset,
+        "needs_review": needs_review,
+        "ground_y": ground_y,
+        "depth_scale": dict(_DEPTH_SCALE_BY_LAYER),
+        "records": list(reasons),
+    }
 
 
 def compile_world_recipe_to_svg(
@@ -1938,7 +2585,21 @@ def compile_world_recipe_to_svg(
     # already uses for reconcile reasons above). Never silent, and
     # no new reason vocabulary or channel is invented here.
     _undrawn: list[str] = []
-    for fp in (rc.get("focal_props") or [])[:4]:
+    # R6-A depth-layered solver: draw ALL kept props (the old [:4]
+    # slice was the cap-4 draw twin — keeping it would re-drop
+    # props 5+ that the per-layer cap just admitted), in depth
+    # order background -> midground -> foreground by (layer rank,
+    # depth). Stable sort: props sharing a layer/depth keep their
+    # reconcile order. The ground plane is hy (the floor rect in
+    # step 2) and every slot resolves against the same hy, so
+    # feet and floor share one plane. No hide decision is made
+    # here: the shared hide predicate (shot_contract) is owned by
+    # the cartoon/svg solvers, not by this composer.
+    _draw_props = sorted(
+        [fp for fp in (rc.get("focal_props") or []) if isinstance(fp, dict)],
+        key=lambda fp: (_LAYER_RANK.get(_kept_prop_layer(fp, hy), 2),
+                        _kept_prop_depth(fp, hy)))
+    for fp in _draw_props:
         if not isinstance(fp, dict):
             continue
         q = str(fp.get("query") or "").strip()
@@ -1950,7 +2611,16 @@ def compile_world_recipe_to_svg(
         slot_name = str(fp.get("slot") or "right_floor")
         if shell in ("outdoor_open", "elevated_deck") and slot_name.strip().lower() in ("ceiling_center", "top_center"):
             if not any(k in q.lower() for k in ("cloud", "bird", "seagull", "sun", "moon", "star", "kite", "airplane")):
+                _from_slot = slot_name.strip().lower()
                 slot_name = "center_back"
+                # R6-A primary protection: a forced relocation of
+                # the primary object is recorded + flagged, never
+                # silent (COMPOSER_PLAN §5.1).
+                _is_prim, _ = _shot_spec_flags_for_query(scene or {}, q)
+                if _is_prim and isinstance(scene, dict) and isinstance(scene.get("review_reasons"), list):
+                    _rel = f"primary_relocated:{q}:{_from_slot}->center_back"
+                    if _rel not in scene["review_reasons"]:
+                        scene["review_reasons"].append(_rel)
         px, py = _resolve_prop_slot_xy(slot_name, hy)
         sc_f = max(0.5, min(2.6, float(fp.get("scale") or 1.15)))
         # Stream B: hand-drawn registry first, Iconify only as fallback.

@@ -457,6 +457,31 @@ def draw_foreground_occlusion(
                 fg_doc = f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 1920" width="1080" height="1920">{fg_frag}</svg>'
                 fg_pil = render_svg_string_to_pil(fg_doc, W, H)
                 base = Image.alpha_composite(base, fg_pil)
+                # Round 6-C: fg_svg is the one post-actor layer drawn
+                # from an AI-authored fragment. If its ink covers
+                # most of the actor core box, record ``covered``
+                # (distinct from cropped/absent) on the existing
+                # review channel only — never move or erase it here.
+                # Water / spotlight / container layers are exempt:
+                # covering the actor is their job.
+                try:
+                    _reasons = scene.get("review_reasons") if isinstance(scene, dict) else None
+                    if isinstance(_reasons, list):
+                        _cs = W / 1080.0 * s_scale
+                        _ccx, _ccy = cx, actor_xy[1] * H
+                        _x0 = max(0, int(_ccx - 160 * _cs))
+                        _y0 = max(0, int(_ccy - 260 * _cs))
+                        _x1 = min(W, int(_ccx + 170 * _cs))
+                        _y1 = min(H, int(_ccy + 215 * _cs))
+                        if _x1 > _x0 and _y1 > _y0:
+                            _alpha = fg_pil.getchannel("A").crop((_x0, _y0, _x1, _y1))
+                            _area = (_x1 - _x0) * (_y1 - _y0)
+                            _ink = sum(1 for _a in _alpha.getdata() if _a > 128)
+                            if _area and _ink / _area > 0.50 and "fg_covers_actor" not in _reasons:
+                                scene["needs_review"] = True
+                                _reasons.append("fg_covers_actor")
+                except Exception:
+                    pass
         except Exception:
             pass
 
@@ -473,6 +498,45 @@ def draw_foreground_occlusion(
         base = Image.alpha_composite(base, sp_ov)
 
     return base
+
+
+def draw_dust_burst(
+    stage: Image.Image,
+    actor_xy: tuple[float, float],
+    s_scale: float,
+    strength: float,
+    direction: float = 1.0,
+) -> Image.Image:
+    """Dust burst at the actor's feet (Round 6-C golden stop beat).
+
+    Pure drawing: a row of soft dust puffs spreading from the feet
+    in ``direction`` (the flight direction), sized by actor scale.
+    ``strength`` in [0, 1] is the beat envelope; 0 draws nothing.
+    Offsets are fixed per puff (no RNG state), so the burst is
+    deterministic frame to frame. Called by
+    ``cartoon_engine.render_unified_2d_frame`` only, after the
+    actor and before the camera crop, on shot_spec impact flights.
+    """
+    if strength <= 0.0:
+        return stage
+    base = stage.convert("RGBA") if stage.mode != "RGBA" else stage
+    W, H = base.size
+    s = W / 1080.0
+    cx = actor_xy[0] * W
+    ground_y = actor_xy[1] * H + 174 * s * s_scale
+    ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(ov)
+    strength = max(0.0, min(1.0, float(strength)))
+    for k in range(7):
+        px = cx + direction * (k - 2) * 30.0 * s * s_scale
+        py = ground_y - (8.0 + (k % 3) * 12.0) * s * s_scale
+        pr = (16.0 + (k % 4) * 7.0) * s * s_scale
+        alpha = int(150 * strength * (1.0 - 0.07 * k))
+        d.ellipse([px - pr, py - pr * 0.62, px + pr, py + pr * 0.62],
+                  fill=(196, 180, 152, alpha))
+        d.ellipse([px - pr * 0.45, py - pr * 0.30, px + pr * 0.45, py + pr * 0.30],
+                  fill=(226, 214, 186, max(0, alpha - 30)))
+    return Image.alpha_composite(base, ov)
 
 
 def extract_smart_metric_hud(text: str) -> Optional[str]:

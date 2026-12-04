@@ -19,7 +19,11 @@ from typing import Optional, Union
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
-from modules.shot_contract import hero_owns_frame_hides_actor, prepare_render_scene
+from modules.shot_contract import (
+    _AIRBORNE_ANIMS,
+    hero_owns_frame_hides_actor,
+    prepare_render_scene,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -92,6 +96,194 @@ def get_scene_actor_scale(theme: str, base_scale: float = 1.05, shot_type: Optio
     return max(0.25, min(3.20, float(base_scale) * factor))
 
 
+# ── Round 6-C: shot_spec beat path, feet-on-ground, single atmosphere ────
+# The beat path and the foot lock below are the PIL-side half of the
+# R6 composer contract (SHOT_SPEC_DESIGN §3 step 4 / §4). The SVG side
+# (svg_vector_engine, stream B) owns the atmosphere order and the
+# vignette stage; this module owns the raster -> composite -> crop
+# order and the actor anchor. Nothing here reads narration: the only
+# trigger for the beat path is a validated ``shot_spec`` dict on the
+# scene (character action + start/end staging), never prose.
+
+_SHOT_SPEC_IMPACT_PHYSICS = frozenset({"heavy_crash", "violent_impact"})
+
+
+def _scene_shot_spec(scene: dict) -> dict:
+    """The scene's validated ``shot_spec`` dict, or {} when absent.
+
+    A scene without a shot_spec renders exactly as before: every
+    R6-C mechanism gated on this helper is inert for it.
+    """
+    spec = scene.get("shot_spec") if isinstance(scene, dict) else None
+    return spec if isinstance(spec, dict) else {}
+
+
+def _smootherstep01(u: float) -> float:
+    """C2 smootherstep on [0, 1], clamped; zero slope at both ends."""
+    if u <= 0.0:
+        return 0.0
+    if u >= 1.0:
+        return 1.0
+    return u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+
+
+def _beat_path_applies(scene: dict, anim: str, start_x: float, start_y: float,
+                       end_x: float, end_y: float) -> bool:
+    """True when the golden 4-beat keyframe path governs this shot.
+
+    Requires a ``shot_spec`` whose character action is the shot's
+    airborne verb (or the same airborne verb family) AND a real
+    start->end staging move. Locomotion/held shots without a spec
+    keep the single-ease path they have always had.
+    """
+    if abs(end_x - start_x) < 0.02 and abs(end_y - start_y) < 0.02:
+        return False
+    char = _scene_shot_spec(scene).get("character")
+    if not isinstance(char, dict):
+        return False
+    action = str(char.get("action") or "").strip().lower()
+    if not action:
+        return False
+    return action == str(anim).lower() or (
+        action in _AIRBORNE_ANIMS and str(anim) in _AIRBORNE_ANIMS)
+
+
+def _beat_path_prog(prog: float) -> float:
+    """Golden S02 4-beat schedule over shot fraction ``prog``.
+
+    t=0.0 walk (hold at start), t=0.2 stop beat (settle only),
+    t=0.3-0.8 airborne traverse (the flight), t=0.9-1.0 landing
+    approach (nearly hold). Value-continuous; the velocity step at
+    the flight onset IS the fling beat, not a pop.
+    """
+    if prog < 0.20:
+        return 0.0
+    if prog < 0.30:
+        return 0.05 * _smootherstep01((prog - 0.20) / 0.10)
+    if prog < 0.80:
+        return 0.05 + 0.90 * _smootherstep01((prog - 0.30) / 0.50)
+    return 0.95 + 0.05 * _smootherstep01((prog - 0.80) / 0.20)
+
+
+def _shot_spec_impact_shake(scene: dict, anim: str) -> bool:
+    """True when the shot_spec physics is an impact physics on an
+    airborne verb: the last beat of the flight shakes on approach.
+    Gated on shot_spec, so no spec-less shot ever shakes this way.
+    """
+    spec = _scene_shot_spec(scene)
+    if not spec or str(anim) not in _AIRBORNE_ANIMS:
+        return False
+    return str(spec.get("physics") or "").strip().lower() in _SHOT_SPEC_IMPACT_PHYSICS
+
+
+def _pil_vignette_applies(scene: dict) -> bool:
+    """Whether the PIL side may add its own vignette bands.
+
+    Junction with stream B (svg_vector_engine): the single
+    atmosphere order (ATMOSPHERE_ORDER, "vignette" stage) bakes the
+    vignette into the SVG raster via ``_svg_wrap``. The PIL
+    "particles" stage therefore carries particles only, and its
+    top/bottom bands stay OFF whenever the raster already carries
+    the vignette. Only a custom scene_graph (whose SVG has no
+    vignette) keeps the PIL bands. One rule, read from the same
+    predicate the SVG side documents — never a second copy.
+    """
+    return not _svg_has_vignette(scene)
+
+
+def _resolved_actor_foot_y(anim: str, t: float, dur: float, action_text,
+                           sx: float, sy: float, s_scale: float,
+                           W: int, H: int, facing: str) -> float:
+    """Screen y of the LOWER foot for the resolved pose at time ``t``.
+
+    Geometry mirrors ``stickman_rig.draw_stickman_on_image`` exactly
+    for the grounded case (leg_rot = rot * 0.16, hip offsets,
+    upper/lower leg lengths): the same ``resolve_anim_pose`` the
+    draw call uses, the same joint chain. The lower foot is the
+    planted one; the other foot may lift during a stride.
+    """
+    from modules.stickman_rig import resolve_anim_pose
+    pose = resolve_anim_pose(anim, t, dur, action_text=action_text)
+    # Mirror draw_stickman_on_image's view/rotation derivation
+    # exactly (lines ~1794-1823): side_dir, is_back, pose_flip,
+    # rot sign, and the full-rotation leg_rot exception. A
+    # mismatch here would lock the foot to the wrong geometry.
+    is_back = (facing == "back_ots")
+    side_dir = 1 if facing == "side_right" else (-1 if facing == "side_left" else 0)
+    pose_flip = -1.0 if (side_dir < 0 and not is_back) else 1.0
+    rot = pose["rot"] * (1.0 if anim in ("backflip_spin", "fall_tumble") else pose_flip)
+    is_full_rot = anim in ("freefall", "fall_tumble", "backflip_spin",
+                           "lie_flat_floor", "faint_flat", "crawl_ground",
+                           "fly_sky") or (anim == "trip_fall" and t >= 0.75)
+    leg_rot = rot if is_full_rot else (rot * 0.16)
+    s = (W / 1080.0) * s_scale
+    hip_x = W * sx + pose["dx"] * pose_flip * s
+    hip_y = H * sy + pose["dy"] * s
+    sx_m, sy_m = pose["sx_mod"], pose["sy_mod"]
+
+    def _rot_pt(x: float, y: float, cx: float, cy: float, ang: float):
+        ca, sa = math.cos(ang), math.sin(ang)
+        return (cx + (x - cx) * ca - (y - cy) * sa,
+                cy + (x - cx) * sa + (y - cy) * ca)
+
+    def _tr_hip(lx: float, ly: float):
+        return _rot_pt(hip_x + lx * sx_m * s, hip_y + ly * sy_m * s,
+                       hip_x, hip_y, leg_rot)
+
+    hip_off = 11.0 if side_dir != 0 else 21.0
+
+    def _foot_y(ox: float, a1: float, a2: float) -> float:
+        mx = ox + math.cos(a1) * 82.0 * pose_flip
+        my = 4.0 + math.sin(a1) * 82.0
+        ex = mx + math.cos(a2) * 80.0 * pose_flip
+        ey = my + math.sin(a2) * 80.0
+        return _tr_hip(ex, ey)[1]
+
+    return max(
+        _foot_y(-hip_off * pose_flip, pose["l_hip"], pose["l_kn"]),
+        _foot_y(hip_off * pose_flip, pose["r_hip"], pose["r_kn"]),
+    )
+
+
+def _apply_foot_lock(scene: dict, anim: str, eff_t: float, dur: float,
+                     action_text, sx: float, sy: float, s_scale: float,
+                     W: int, H: int, facing: str, theme: str,
+                     has_fg_lock: bool, shot_type: str,
+                     start_y: float, end_y: float) -> float:
+    """Keep the planted foot on the ground plane for grounded verbs.
+
+    Returns an adjusted ``sy`` so the lower foot (resolved pose
+    geometry) rests on the stage profile's floor line. Airborne
+    verbs (``_AIRBORNE_ANIMS``), horizontal poses, container-locked
+    actors, framing-driven shots (OTS / silhouette / bird-eye /
+    wide, whose floors are perspective-shifted) and vertical-travel
+    paths (the path itself owns Y) are exempt: the lock never
+    fights a staging decision. The correction is clamped to
+    +/-0.06 of frame height and is ~0 for a pose already grounded,
+    so grounded shots that were already right do not move.
+    """
+    if (
+        has_fg_lock
+        or anim in ("none", "")
+        or anim in _AIRBORNE_ANIMS
+        or anim in _ACTOR_HORIZONTAL_ANIMS
+        or shot_type in ("over_the_shoulder", "silhouette_backlit",
+                         "bird_eye_down", "high_angle", "wide")
+        or abs(end_y - start_y) >= 0.04
+    ):
+        return sy
+    try:
+        foot_y = _resolved_actor_foot_y(anim, eff_t, dur, action_text,
+                                        sx, sy, s_scale, W, H, facing)
+    except Exception:
+        return sy
+    prof = WORLD_STAGE_PROFILES.get(theme)
+    ground_y = (prof["floor_y"] if prof else 0.76) * H
+    corr = (ground_y - foot_y) / H
+    return sy + max(-0.06, min(0.06, corr))
+
+
+
 # ── Stream C: layout-solver geometry ───────────────────────────────────────
 # Actor bbox measured by rasterising the actor alone across anims/facings
 # (see arch_stream_C.md §6): hip-relative offsets in units of
@@ -149,7 +341,7 @@ def design_actor_anchor(scene: dict, sx_raw: float, sy_raw: float) -> tuple[floa
         _s *= 1.16
     elif _shot == "wide" and _mode not in ("giant", "tiny"):
         _s = max(_s * 0.68, 0.58)
-        if not _fg_lock and _anim not in ("freefall", "fly_sky"):
+        if not _fg_lock and _anim not in _AIRBORNE_ANIMS:
             _sy = max(_sy, 0.75)
     elif _shot == "over_the_shoulder" and not _fg_lock:
         if _anim == "slump_desk":
@@ -162,11 +354,11 @@ def design_actor_anchor(scene: dict, sx_raw: float, sy_raw: float) -> tuple[floa
         _s *= 1.32
     elif _shot in ("worm_eye_up", "low_angle") and _mode != "tiny":
         _s *= (1.72 if _shot == "worm_eye_up" else 1.38)
-        if not _fg_lock and _anim not in ("freefall", "fly_sky"):
+        if not _fg_lock and _anim not in _AIRBORNE_ANIMS:
             _sy = max(_sy, 0.82 if _shot == "worm_eye_up" else 0.77)
     elif _shot in ("bird_eye_down", "high_angle") and _mode != "giant":
         _s *= (0.72 if _shot == "bird_eye_down" else 0.80)
-        if not _fg_lock and _anim not in ("freefall", "fall_tumble", "fly_sky", "float_panic"):
+        if not _fg_lock and _anim not in _AIRBORNE_ANIMS:
             _sy = max(0.60, min(0.72, _sy))
     elif _shot == "rule_thirds_left" and not _fg_lock:
         _sx = min(_sx, 0.34)
@@ -2591,7 +2783,7 @@ def render_bg_layer(
             "cellular_micro": (94, 234, 212),
         }.get(theme, (255, 248, 220))
         stage = _draw_particles_and_vignette(stage, eff_t, pcol, 10,
-                                             vignette=not _svg_has_vignette(scene))
+                                             vignette=_pil_vignette_applies(scene))
         if include_animated:
             stage = composite_animated_assets(stage, anim_assets, "front", t, dur, physics, cam_dx_norm=cam_dx_norm, scene=eff_scene)
             stage = _draw_scene_props_layer(stage, scene, "mid", eff_t, cam_dx_norm=cam_dx_norm)
@@ -2864,6 +3056,7 @@ def compute_crop_window(
     transition_out: str = "cut_clean",
     keep_bboxes=None,
     notes: Optional[list] = None,
+    impact_shake: bool = False,
 ) -> tuple[float, float, float, float, float, float, bool, bool, float, Optional[float]]:
     """Pure crop geometry of _apply_shot_camera (Stream C layout solver).
 
@@ -3025,6 +3218,16 @@ def compute_crop_window(
         focus_x += (18 * math.sin(t * 1.9) + 9 * math.sin(t * 4.3)) * s_w
         focus_y += (14 * math.cos(t * 2.3) + 6 * math.sin(t * 5.1)) * s_w
 
+    # Round 6-C impact shake: the last beat of a shot_spec impact
+    # flight shakes on landing approach. Band-limited sines (the
+    # same pair the shake branch uses), ramping in over prog
+    # 0.85-1.0, inside this single crop math — never a second crop
+    # or a post-crop shift. Gated by the caller (shot_spec only).
+    if impact_shake and prog >= 0.85:
+        _shake_amp = 12.0 * s_w * ((prog - 0.85) / 0.15)
+        focus_x += _shake_amp * (0.62 * math.sin(t * 7.3) + 0.38 * math.sin(t * 11.7 + 1.3))
+        focus_y += _shake_amp * (0.62 * math.cos(t * 8.1 + 0.6) + 0.38 * math.cos(t * 12.3))
+
     # 3. Zero-Desync Matched-Momentum & Targeted Anatomical Dive Transitions
     _DIVE_IN_TYPES = ("dive_head", "dive_chest", "dive_stomach", "dive_skin_micro", "zoom_out_reveal")
     _DIVE_OUT_TYPES = ("dive_head", "dive_chest", "dive_stomach", "dive_skin_micro")
@@ -3172,9 +3375,11 @@ def _apply_shot_camera(
     transition_out: str = "cut_clean",
     s_scale: float = 1.0,
     actor_visible: bool = True,
+    impact_shake: bool = False,
 ) -> Image.Image:
     W, H = stage.size
     out_w, out_h = out_size
+    _prog = min(1.0, max(0.0, t / max(dur, 0.25)))
     # Stream C (algorithm round): the crop geometry below used to be a
     # verbatim duplicate of compute_crop_window sections 1-3. There is
     # now ONE implementation: delegate to it. Geometry is identical
@@ -3183,7 +3388,8 @@ def _apply_shot_camera(
     # the stage rotation + crop below remain here, as before.
     _win = compute_crop_window(
         W, H, shot_type, camera_motion, t, dur, actor_xy, face_xy,
-        s_scale, actor_visible, transition_in, transition_out)
+        s_scale, actor_visible, transition_in, transition_out,
+        impact_shake=impact_shake)
     (x1, y1, cw, ch, zoom, tilt_deg, is_snap_moment, glitch_tr,
      flash_tr_alpha, iris_r_frac) = _win
     working = stage
@@ -3333,6 +3539,59 @@ def _joint_focal_keep_bboxes(scene: dict, stage_size: tuple[int, int]) -> list[d
         return []
 
 
+def _actor_core_box_stage(actor_xy: tuple[float, float], s_scale: float,
+                          stage_size: tuple[int, int]) -> tuple[float, float, float, float]:
+    """Actor core box (head + torso, no outstretched arms) in stage pixels."""
+    W, H = stage_size
+    s = (W / 1080.0) * s_scale
+    cx, cy = actor_xy[0] * W, actor_xy[1] * H
+    x0, y0, x1, y1 = _ACTOR_CORE_BOX
+    return (cx + x0 * s, cy + y0 * s, cx + x1 * s, cy + y1 * s)
+
+
+def _record_post_actor_coverage(pre_box, post_stage: Image.Image,
+                                core_box: tuple[float, float, float, float],
+                                scene: dict) -> None:
+    """Record when post-actor layers cover the actor beyond budget.
+
+    ``pre_box`` is the actor core-box crop taken BEFORE the fg
+    props / foreground-occlusion / callout layers; the same box
+    cropped from ``post_stage`` after them measures what those
+    layers painted OVER the actor. Covered / cropped / absent stay
+    distinct: this records ``covered`` only (the crop recorder
+    below records ``cropped``; absence is the solver's record).
+    The reason is stable (no per-frame fraction), so the shared
+    review list cannot grow one entry per frame. Never raises.
+    """
+    try:
+        if pre_box is None or not isinstance(scene, dict):
+            return
+        W, H = post_stage.size
+        x0 = max(0, int(core_box[0]))
+        y0 = max(0, int(core_box[1]))
+        x1 = min(W, int(core_box[2]))
+        y1 = min(H, int(core_box[3]))
+        if x1 <= x0 or y1 <= y0:
+            return
+        post_box = post_stage.crop((x0, y0, x1, y1)).convert("RGB")
+        pre = np.asarray(pre_box.convert("RGB"), dtype=np.float32)
+        post = np.asarray(post_box, dtype=np.float32)
+        if pre.shape != post.shape:
+            return
+        changed = float((np.abs(post - pre).max(axis=2) > 24).mean())
+        intent = scene.get("shot_intent") if isinstance(scene.get("shot_intent"), dict) else {}
+        hero_prop = str(intent.get("hero_prop") or "")
+        try:
+            from modules.svg_vector_engine import _HERO_DISCRETE_OBJECTS
+            budget = 0.20 if hero_prop in _HERO_DISCRETE_OBJECTS else 0.50
+        except Exception:
+            budget = 0.50
+        if changed > budget:
+            _append_joint_review_reason(scene, "fg_covers_actor")
+    except Exception:
+        pass
+
+
 def render_unified_2d_frame(
     scene: dict,
     t: float,
@@ -3372,7 +3631,13 @@ def render_unified_2d_frame(
     s_scale = get_scene_actor_scale(theme, raw_scale, shot_type=shot_type)
 
     prog = min(1.0, max(0.0, t / max(dur, 0.25)))
-    path_prog = _ease_out_cubic(prog)
+    # Round 6-C: a shot_spec-driven airborne shot follows the golden
+    # 4-beat keyframe schedule (hold / stop / flight / landing)
+    # instead of the single ease; every other shot keeps the ease.
+    if _beat_path_applies(scene, anim, start_x, start_y, end_x, end_y):
+        path_prog = _beat_path_prog(prog)
+    else:
+        path_prog = _ease_out_cubic(prog)
     sx = start_x + (end_x - start_x) * path_prog
     sy = start_y + (end_y - start_y) * path_prog
 
@@ -3387,7 +3652,7 @@ def render_unified_2d_frame(
         s_scale *= 1.16
     elif shot_type == "wide" and scene.get("scale_mode") not in ("giant", "tiny"):
         s_scale = max(s_scale * 0.68, 0.58)
-        if not has_fg_lock and anim not in ("freefall", "fly_sky"):
+        if not has_fg_lock and anim not in _AIRBORNE_ANIMS:
             sy = max(sy, 0.75)
     elif shot_type == "over_the_shoulder" and not has_fg_lock:
         if anim == "slump_desk":
@@ -3403,20 +3668,29 @@ def render_unified_2d_frame(
         facing = "silhouette"
     elif shot_type in ("worm_eye_up", "low_angle") and scene.get("scale_mode") != "tiny":
         s_scale *= (1.72 if shot_type == "worm_eye_up" else 1.38)
-        if not has_fg_lock and anim not in ("freefall", "fly_sky"):
+        if not has_fg_lock and anim not in _AIRBORNE_ANIMS:
             sy = max(sy, 0.82 if shot_type == "worm_eye_up" else 0.77)
     elif shot_type in ("bird_eye_down", "high_angle") and scene.get("scale_mode") != "giant":
         s_scale *= (0.72 if shot_type == "bird_eye_down" else 0.80)
-        if not has_fg_lock and anim not in ("freefall", "fall_tumble", "fly_sky", "float_panic"):
+        if not has_fg_lock and anim not in _AIRBORNE_ANIMS:
             # Anchor onto the raised perspective floor (floor_y=0.54 -> feet rest around 0.62-0.74)
             sy = max(0.60, min(0.72, sy))
     elif shot_type == "rule_thirds_left" and not has_fg_lock:
-        sx = min(sx, 0.34)
+        if _beat_path_applies(scene, anim, start_x, start_y, end_x, end_y):
+            # Slot anchors the path START; the traversal delta is
+            # preserved, so a shot_spec flight can cross the frame
+            # instead of being re-clamped to the slot every frame.
+            sx = min(start_x, 0.34) + (sx - start_x)
+        else:
+            sx = min(sx, 0.34)
         s_scale *= 1.18
         if facing == "auto":
             facing = "side_right"
     elif shot_type == "rule_thirds_right" and not has_fg_lock:
-        sx = max(sx, 0.66)
+        if _beat_path_applies(scene, anim, start_x, start_y, end_x, end_y):
+            sx = max(start_x, 0.66) + (sx - start_x)
+        else:
+            sx = max(sx, 0.66)
         s_scale *= 1.18
         if facing == "auto":
             facing = "side_left"
@@ -3446,7 +3720,7 @@ def render_unified_2d_frame(
         stage_prof
         and not has_fg_lock
         and shot_type not in ("over_the_shoulder", "bird_eye_down", "high_angle", "wide")
-        and anim not in ("freefall", "fly_sky", "float_panic", "none")
+        and anim not in _AIRBORNE_ANIMS and anim != "none"
         and abs(end_y - start_y) < 0.04
     ):
         tgt_sy = max(0.56, stage_prof["floor_y"] - 0.16 * s_scale)
@@ -3480,12 +3754,34 @@ def render_unified_2d_frame(
     if actor_mult != 1.0:
         s_scale *= actor_mult
 
+    # Round 6-C feet-on-ground: AFTER the solver above (its
+    # scale multiplier changes the actor's pixel size, so the
+    # lock must see the FINAL s_scale/sx or it locks the foot
+    # for a size the actor is never drawn at — the exact
+    # 1.966->0.885 miss measured on F4 S04). The lock shifts sy
+    # by at most 0.06 of frame height for the resolved pose, so
+    # the foot does not float/sink as dy oscillates through the
+    # keyframe chain. Airborne / horizontal / vertical-travel /
+    # framing-driven shots are exempt inside the helper. The
+    # staging line is read here (never narration), once, so the
+    # lock and the draw call below share it.
+    _action_text_early = scene.get("action_description") or scene.get("visual_action") or None
+    if not isinstance(_action_text_early, str):
+        _action_text_early = None
+    sy = _apply_foot_lock(scene, anim, eff_t, dur, _action_text_early,
+                          sx, sy, s_scale, canvas_size[0], canvas_size[1],
+                          facing, theme, has_fg_lock, shot_type,
+                          start_y, end_y)
+
     stage = render_bg_layer(
         scene, eff_t, dur, canvas_size, bg_image=bg_image, project_dir=project_dir,
         include_animated=True, cam_dx_norm=cam_dx_norm,
     )
 
-    from modules.foreground_rig import draw_back_container, draw_foreground_occlusion, draw_visual_callout
+    from modules.foreground_rig import (
+        draw_back_container, draw_dust_burst, draw_foreground_occlusion,
+        draw_visual_callout,
+    )
 
     stage = draw_back_container(stage, scene, (sx, sy), s_scale)
 
@@ -3538,9 +3834,9 @@ def render_unified_2d_frame(
         # visual_action count — never scene_text/narration (spoken
         # dialogue, not staging). The TypeError fallback below keeps
         # old behaviour when the injected fn predates the parameter.
-        _action_text = scene.get("action_description") or scene.get("visual_action") or None
-        if not isinstance(_action_text, str):
-            _action_text = None
+        # (see the foot-lock above): the lock and this draw call share
+        # the same staging line, read once.
+        _action_text = _action_text_early
         try:
             stage = draw_stickman_fn(stage, anim, eff_t, sx, sy, s_scale, character=eff_char, hand_prop=hand_prop, scene_text=sc_txt, dur=dur, action_text=_action_text)
         except TypeError:
@@ -3557,9 +3853,39 @@ def render_unified_2d_frame(
         s_scale, actor_mode, dive_p_out, tr_out,
         is_horiz_anim=(anim in ("lie_flat_floor", "faint_flat", "crawl_ground")),
     )
+    # Round 6-C single raster/composite/crop order, recorded: the
+    # background raster is already UNDER the actor (it can never
+    # cover him after composite). The three layers below run AFTER
+    # the actor and are the only ones allowed to cover him, within
+    # the occlusion budget. Capture the actor core box before
+    # them; the recorder after them measures the cover fraction.
+    _core_box = _actor_core_box_stage((sx, sy), s_scale, canvas_size)
+    _pre_fg_box = None
+    if show_actor:
+        _bx0 = max(0, int(_core_box[0]))
+        _by0 = max(0, int(_core_box[1]))
+        _bx1 = min(canvas_size[0], int(_core_box[2]))
+        _by1 = min(canvas_size[1], int(_core_box[3]))
+        if _bx1 > _bx0 and _by1 > _by0:
+            _pre_fg_box = stage.crop((_bx0, _by0, _bx1, _by1))
     stage = _draw_scene_props_layer(stage, scene, "fg", eff_t, cam_dx_norm=cam_dx_norm)
     stage = draw_foreground_occlusion(stage, scene, eff_t, (sx, sy), s_scale)
     stage = draw_visual_callout(stage, scene, eff_t, (sx, sy), s_scale)
+    _record_post_actor_coverage(_pre_fg_box, stage, _core_box, scene)
+
+    # Round 6-C golden dust burst: the stop beat of a shot_spec
+    # impact flight kicks dust at the feet the actor just left.
+    # Shot_spec-gated only; spec-less shots never draw it.
+    if (
+        show_actor
+        and _beat_path_applies(scene, anim, start_x, start_y, end_x, end_y)
+        and _shot_spec_impact_shake(scene, anim)
+        and 0.12 <= prog <= 0.38
+    ):
+        _dust_strength = 1.0 - max(0.0, (prog - 0.20) / 0.18)
+        _dust_dir = 1.0 if end_x >= start_x else -1.0
+        stage = draw_dust_burst(stage, (sx, sy), s_scale, _dust_strength,
+                                direction=_dust_dir)
 
     # Round 4-A crop recording: evaluate the SAME window the camera
     # is about to crop against the focal keep bboxes, and record
@@ -3618,10 +3944,32 @@ def render_unified_2d_frame(
     except Exception:
         pass
 
+    # Round 6-C actor-crop record (distinct from focal crop): the
+    # actor core box evaluated against the SAME mid-frame window.
+    # Framing-driven shots (closeups, OTS, silhouette) crop the
+    # actor by design and are exempt; only a severe mid-frame
+    # exclusion (<50% of the core box) on a whole-actor framing
+    # is recorded, as ``crop_excludes_actor`` — never as a focal
+    # reason, never by moving the window.
+    try:
+        if show_actor and shot_type in ("wide", "medium", "tracking",
+                                        "rule_thirds_left", "rule_thirds_right"):
+            _actor_notes: list[str] = []
+            compute_crop_window(canvas_size[0], canvas_size[1], shot_type, cam_motion,
+                                dur * 0.5, dur, (sx, sy), (face_x, face_y), s_scale,
+                                show_actor, tr_in, tr_out,
+                                keep_bboxes=[{"bbox": _core_box, "query": "actor"}],
+                                notes=_actor_notes)
+            if _actor_notes:
+                _append_joint_review_reason(scene, "crop_excludes_actor")
+    except Exception:
+        pass
+
     return _apply_shot_camera(
         stage, shot_type, cam_motion, t, dur, (sx, sy), (face_x, face_y),
         out_size=out_size, camera_fx=cam_fx, transition_in=tr_in, transition_out=tr_out,
         s_scale=s_scale, actor_visible=show_actor,
+        impact_shake=_shot_spec_impact_shake(scene, anim),
     )
 
 

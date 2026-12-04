@@ -117,6 +117,12 @@ _NUMERIC_POSE_KEYS = (
 #   constants. A specific anim is never overridden.
 # Detection is adaptive (measured from the raw pose), never a list of
 # anim names, so it generalises to every topic and every preset.
+# Round 6 (R6-F): the held rescue now sweeps BOTH frozen arms (travel
+# budget split 0.70 + 0.25 rad, inside the R5-B 0.70-1.00 pin), the
+# reach creep is stronger so the hand rises into the OTS crop instead
+# of pushing past its edge, and the point family keeps extending the
+# pointing arm after arrival. See _held_arm_pair and the R6-F notes
+# inside _apply_shot_pose_keyframes / _apply_action_family_pose.
 
 _HELD_TRAVEL_THRESHOLD = 0.35  # rad, summed over the 8 limb joints
 _TREMBLE_ENERGY_THRESHOLD = 0.30  # mean |2nd diff| of raw dx @120 Hz
@@ -127,6 +133,7 @@ _ACTION_FAMILY_CACHE: dict = {}
 _JOINT_KEYS = ("l_sh", "l_el", "r_sh", "r_el", "l_hip", "l_kn", "r_hip", "r_kn")
 
 _HELD_LEAD_ARM_CACHE: dict = {}
+_HELD_ARM_PAIR_CACHE: dict = {}
 
 
 def _held_lead_arm(anim: str, dur: float) -> tuple:
@@ -151,6 +158,56 @@ def _held_lead_arm(anim: str, dur: float) -> tuple:
         _HELD_LEAD_ARM_CACHE.clear()
     _HELD_LEAD_ARM_CACHE[key] = choice
     return choice
+
+
+def _held_arm_pair(anim: str, dur: float) -> tuple:
+    """(lead_key, lead_sign, second_key, second_sign) for a held pose.
+
+    Round 6-F: the R5-B rescue extended ONLY the lead arm, so the
+    other arm stayed joint-frozen in compute_pose and pixel-frozen on
+    screen (R6-C contradiction: one hand sweeps 42.7 px, the other
+    12.9 px, and the mid-shot output mask barely moves). Both arms
+    of a held pose are frozen, so both must carry the shot-phase
+    sweep. The lead arm keeps extending AWAY from idle (R5-B); the
+    second arm relaxes TOWARD the mid-shot idle baseline, shoulder
+    first, elbow as fallback — a coherent "held pose opens" motion
+    that reads in every facing, because in every facing at least one
+    of the two arcs projects horizontally: front (both arms visible),
+    side (arms separate to opposite sides of the torso), back/OTS
+    (arms at opposite torso sides, the back arm no longer the only
+    carrier), silhouette (outline moves on both sides). The pose
+    itself is preserved: the second arm moves toward neutral, never
+    across the body, and the lead arm's gesture direction is kept.
+
+    ``second_sign`` is 0.0 when the second arm already sits at idle
+    (shoulder and elbow both within 0.05 rad): inventing motion
+    there would break a neutral arm. Cached per (anim, dur) like
+    :func:`_held_lead_arm`: re-picking every frame would flip
+    directions as the idle baseline breathes.
+    """
+    key = (anim, round(float(dur), 2))
+    cached = _HELD_ARM_PAIR_CACHE.get(key)
+    if cached is not None:
+        return cached
+    lead_key, lead_sign = _held_lead_arm(anim, dur)
+    second_key = "l_sh" if lead_key == "r_sh" else "r_sh"
+    second_elbow = {"l_sh": "l_el", "r_sh": "r_el"}[second_key]
+    mid = dur * 0.5
+    pose_mid = compute_pose(anim, mid)
+    idle_mid = compute_pose("idle_breathe", mid)
+    d_sh = idle_mid[second_key] - pose_mid[second_key]
+    d_el = idle_mid[second_elbow] - pose_mid[second_elbow]
+    if abs(d_sh) >= 0.05:
+        second_sign = 1.0 if d_sh >= 0.0 else -1.0
+    elif abs(d_el) >= 0.05:
+        second_sign = 1.0 if d_el >= 0.0 else -1.0
+    else:
+        second_sign = 0.0
+    pair = (lead_key, lead_sign, second_key, second_sign)
+    if len(_HELD_ARM_PAIR_CACHE) > 256:
+        _HELD_ARM_PAIR_CACHE.clear()
+    _HELD_ARM_PAIR_CACHE[key] = pair
+    return pair
 
 
 def _smootherstep(u: float) -> float:
@@ -292,16 +349,34 @@ def _apply_shot_pose_keyframes(filtered: dict, anim: str, t: float,
     # held furthest from idle) is chosen ONCE per shot at mid-shot
     # and cached: re-picking it every frame would flip the extension
     # between arms as the idle baseline oscillates.
+    # Round 6 (R6-F): the lead-only extension left the OTHER arm
+    # joint-frozen, so its hand swept only 12.9 px while the lead
+    # hand swept 42.7 px, and the mid-shot output mask barely moved
+    # (R6-C contradiction). The travel budget is therefore SPLIT
+    # between both arms on the same envelope — lead chain 0.70 rad,
+    # second-arm chain 0.25 rad, total 0.95 rad, still inside the
+    # R5-B held-travel pin of 0.70-1.00 rad — instead of adding
+    # travel on top. The lead arm keeps its gesture direction; the
+    # second arm relaxes toward idle (see _held_arm_pair), so the
+    # pose opens instead of one arm flailing. Head/rot/dy terms are
+    # unchanged: the legs are never touched, so feet-on-ground is
+    # preserved exactly as R5-B left it.
     s_main = _smootherstep((u - 0.10) / 0.55)
     s_creep = _smootherstep((u - 0.60) / 0.40)
     out = dict(filtered)
     if s_main > 0.0 or s_creep > 0.0:
-        arm_key, arm_sign = _held_lead_arm(anim, dur)
+        arm_key, arm_sign, second_key, second_sign = _held_arm_pair(anim, dur)
         elbow_key = {"l_sh": "l_el", "r_sh": "r_el"}[arm_key]
         out[arm_key] = (filtered[arm_key]
-                        + arm_sign * (0.38 * s_main + 0.12 * s_creep))
+                        + arm_sign * (0.32 * s_main + 0.10 * s_creep))
         out[elbow_key] = (filtered[elbow_key]
-                          + arm_sign * (0.26 * s_main + 0.09 * s_creep))
+                          + arm_sign * (0.21 * s_main + 0.07 * s_creep))
+        if second_sign != 0.0:
+            second_elbow = {"l_sh": "l_el", "r_sh": "r_el"}[second_key]
+            out[second_key] = (filtered[second_key]
+                               + second_sign * (0.11 * s_main + 0.04 * s_creep))
+            out[second_elbow] = (filtered[second_elbow]
+                                 + second_sign * (0.08 * s_main + 0.02 * s_creep))
         out["head_tilt"] = filtered["head_tilt"] + 0.18 * s_main + 0.06 * s_creep
         out["rot"] = filtered["rot"] + 0.11 * s_main + 0.04 * s_creep
         out["dy"] = filtered["dy"] + 6.0 * s_main + 2.0 * s_creep
@@ -369,6 +444,24 @@ def _apply_action_family_pose(base: dict, anim: str, t: float, u: float,
         if family in ("point", "shield"):
             out["head_tilt"] = out["head_tilt"] + 0.12 * creep
             out["dy"] = out["dy"] + 6.0 * creep
+        if family == "point":
+            # Round 6 (R6-F): a point on a generic idle anim arrived
+            # via the enter blend and then froze — only head/dy
+            # crept, so the pointing hand itself was static for the
+            # last third of the shot. The pointing arm is the FRONT
+            # (right) arm: it carries the index finger in
+            # draw_stickman_on_image and the hand prop. It keeps
+            # extending away from idle after arrival (same
+            # direction the held-pose lead arm uses), while the
+            # other arm relaxes a little toward idle — the same
+            # two-arm opening as the held branch, at smaller
+            # amplitude so the arrived point pose is not destroyed.
+            # Creep is 0 until 60% of the shot, so arrival is
+            # untouched and the motion stays one smooth arc.
+            out["r_sh"] = out["r_sh"] - 0.18 * creep
+            out["r_el"] = out["r_el"] - 0.12 * creep
+            out["l_sh"] = out["l_sh"] + 0.12 * creep
+            out["l_el"] = out["l_el"] + 0.08 * creep
         return out
     if family == "reach":
         tgt_joints = {"l_sh": 0.45, "l_el": 0.55, "r_sh": 0.25, "r_el": 0.35,
@@ -385,10 +478,24 @@ def _apply_action_family_pose(base: dict, anim: str, t: float, u: float,
         # invisible. Elbows straighten in the same direction the
         # reach already moves them (toward the smaller target
         # angles), so the hand keeps travelling forward, not sideways.
-        out["r_sh"] = out["r_sh"] - 0.22 * creep
-        out["l_sh"] = out["l_sh"] - 0.22 * creep
-        out["r_el"] = out["r_el"] - 0.12 * creep
-        out["l_el"] = out["l_el"] - 0.12 * creep
+        # Round 6 (R6-F): the old creep (0.22/0.12 rad) was too
+        # small to survive the OTS crop: the pose-space reach sweeps
+        # ~300 px, but the hands sit at their maximum horizontal
+        # extension (cos near 1, so more shoulder rotation barely
+        # moves them sideways) and the crop/bottom edge swallows the
+        # rest — the output right edge moved only 25 px mid-shot.
+        # The creep is therefore almost doubled (0.40/0.22 rad) and
+        # the enter TARGETS are unchanged, so the reach pose itself
+        # is preserved and only the late-shot arc grows: decreasing
+        # a shoulder angle raises the hand in EVERY facing (the
+        # sin term is flip-invariant), lifting it off the bottom
+        # crop edge in OTS/back views and into the frame in front
+        # and side views, while the hand keeps travelling through
+        # the last third of the shot instead of freezing on arrival.
+        out["r_sh"] = out["r_sh"] - 0.40 * creep
+        out["l_sh"] = out["l_sh"] - 0.40 * creep
+        out["r_el"] = out["r_el"] - 0.22 * creep
+        out["l_el"] = out["l_el"] - 0.22 * creep
         out["head_tilt"] = out["head_tilt"] + 0.10 * creep
         out["rot"] = out["rot"] + 0.03 * creep
         return out
