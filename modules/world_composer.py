@@ -1272,6 +1272,185 @@ def _resolve_repetition_plan(recipe, scene, episode_scenes) -> dict:
     return {}
 
 
+# ── R5-D: support-prop marking ────────────────────────────────────────────
+# A focal prop that IS the stand for another focal — the pedestal under
+# a crystal, the plinth under a statue — is not a competing focal: it
+# is part of the other object's presentation. The round-4 solver
+# treated every kept focal as a competitor, so the F2 pedestal
+# (left_floor) counted against the crystal (right_floor) and the hero
+# shrank. The fix is NOT to move, resize or drop the pedestal here:
+# reconcile only MARKS it, additively, with ``support_of`` naming the
+# supported focal prop's query as stored in the kept list. A
+# downstream solver may read the mark (and ignore the mark when it
+# is absent — old behaviour is unchanged); nothing in this module
+# depends on any other stream's code.
+#
+# The relation is inferred from scene/recipe data only — never from
+# narration, never from a topic or a hardcoded query:
+#   * the candidate's query belongs to the generic support
+#     vocabulary (pedestal / plinth / podium / dais / stand / base /
+#     platform / mount / bracket / riser / socle, as a whole word or
+#     as the canonical registry key of the phrase);
+#   * a supported focal exists in the SAME kept list: not itself a
+#     support prop, not celestial, in an adjacent slot (same slot
+#     family — the two floor slots, the back slots — or within
+#     0.35 of the candidate's slot centre) and at a scale the
+#     candidate does not dwarf (candidate scale <= supported scale
+#     x 1.15);
+#   * the candidate is not itself the shot's subject/hero (a pedestal
+#     the shot is ABOUT is the subject, not a support).
+# Among several supported candidates the choice is INTENT-FREE:
+# same slot family first, then the largest scale, then the nearest
+# slot. Intent must not decide the choice: the offline recipe
+# inference that stores the recipe (infer_story_staging ->
+# infer_offline_world_recipe -> reconcile) runs BEFORE shot_intent
+# exists on the scene (traced: intent None at marking time), while
+# render-time reconciles run WITH intent — an intent-ranked choice
+# would store one grouping (the nearer back-wall prop) and draw
+# another (the floor hero). The subject/hero exclusion above still
+# reads intent when present; it only ever unmarks, never chooses.
+# Marking runs last, on the kept list only, so gating, the diagram,
+# the 4-prop cap, rule 3c, the demote and the celestial exemption are
+# all untouched; a stale ``support_of`` from an earlier reconcile is
+# recomputed, so re-reconciling stays a no-op.
+
+_SUPPORT_QUERY_STEMS = frozenset({
+    "pedestal", "plinth", "podium", "dais", "stand", "base",
+    "platform", "mount", "bracket", "riser", "socle",
+})
+_SUPPORT_SCALE_TOLERANCE = 1.15
+_SUPPORT_SLOT_MAX_DIST = 0.35
+_SLOT_FAMILIES = {
+    "left_floor": "floor", "right_floor": "floor",
+    "center_back": "back", "back_wall_left": "back",
+    "back_wall_right": "back",
+    "ceiling_center": "top", "top_center": "top",
+}
+
+
+def _slot_family(slot) -> str:
+    sl = str(slot or "").strip().lower()
+    if sl.startswith("xy:"):
+        return "xy"
+    return _SLOT_FAMILIES.get(sl, sl)
+
+
+def _is_support_query(query: str) -> bool:
+    """True when a focal query names a support object (generic stems)."""
+    raw = str(query or "")
+    if "bệ" in raw.lower():
+        return True
+    q = _focal_norm(raw)
+    if not q:
+        return False
+    try:
+        from modules.focal_registry import canonical_query as _cq
+        if _cq(raw) in _SUPPORT_QUERY_STEMS:
+            return True
+    except Exception:
+        pass
+    return any(tok in _SUPPORT_QUERY_STEMS for tok in q.split(" "))
+
+
+def _intent_names_query(scene: dict, query: str) -> bool:
+    """True when the shot_intent subject/hero IS ``query``.
+
+    Intent only (subject / hero_prop, exact or canonical match).
+    Narration and bg/action prose are never consulted here.
+    """
+    if not isinstance(scene, dict):
+        return False
+    intent = scene.get("shot_intent")
+    if not isinstance(intent, dict):
+        return False
+    q = _focal_norm(query)
+    if not q:
+        return False
+    try:
+        from modules.focal_registry import canonical_query as _cq
+        qc = _cq(str(query or "")) or ""
+    except Exception:
+        qc = ""
+    for key in ("subject", "hero_prop"):
+        raw = str(intent.get(key) or "")
+        if _focal_norm(raw) == q:
+            return True
+        if qc:
+            try:
+                from modules.focal_registry import canonical_query as _cq2
+                if _cq2(raw) == qc:
+                    return True
+            except Exception:
+                pass
+    return False
+
+
+def _mark_support_props(kept: list, scene: dict) -> None:
+    """Add ``support_of`` to kept support props, in place, additively.
+
+    ``kept`` holds reconcile-owned prop dicts; only the ``support_of``
+    key is added (or recomputed away). No scale, slot, position or
+    membership change; no reason is recorded.
+    """
+    if not kept:
+        return
+    infos = []
+    for idx, fp in enumerate(kept):
+        if not isinstance(fp, dict):
+            continue
+        fp.pop("support_of", None)
+        q = str(fp.get("query") or "").strip()
+        try:
+            sc = float(fp.get("scale") or 1.15)
+        except (TypeError, ValueError):
+            sc = 1.15
+        slot = str(fp.get("slot") or "")
+        try:
+            x, y = _resolve_prop_slot_xy(slot, 1460)
+        except Exception:
+            x, y = 0.80, 0.72
+        infos.append({"idx": idx, "query": q, "scale": sc, "slot": slot,
+                      "x": x, "y": y, "family": _slot_family(slot)})
+    for info in infos:
+        if not info["query"] or not _is_support_query(info["query"]):
+            continue
+        if _intent_names_query(scene, info["query"]):
+            continue
+        if _is_celestial_focal(info["query"]):
+            continue
+        best = None
+        best_key = None
+        for other in infos:
+            if other is info or not other["query"]:
+                continue
+            if _is_support_query(other["query"]):
+                continue
+            if _is_celestial_focal(other["query"]):
+                continue
+            if _focal_norm(other["query"]) == _focal_norm(info["query"]):
+                continue
+            if info["scale"] > other["scale"] * _SUPPORT_SCALE_TOLERANCE:
+                continue
+            dist = ((info["x"] - other["x"]) ** 2
+                    + (info["y"] - other["y"]) ** 2) ** 0.5
+            adjacent = ((info["family"] == other["family"]
+                         and info["family"] != "xy")
+                        or dist <= _SUPPORT_SLOT_MAX_DIST)
+            if not adjacent:
+                continue
+            # Intent-free ranking (see the R5-D block): same slot
+            # family, then largest scale, then nearest slot. Intent
+            # is absent when the stored recipe is inferred, so it
+            # must not be able to flip the stored grouping.
+            key = (0 if info["family"] == other["family"] else 1,
+                   -other["scale"], dist, other["idx"])
+            if best_key is None or key < best_key:
+                best_key = key
+                best = other
+        if best is not None:
+            kept[info["idx"]]["support_of"] = best["query"]
+
+
 def reconcile_recipe_with_description(recipe, scene: Optional[dict] = None, episode_scenes=None) -> tuple[dict, list[str]]:
     """Add bg_description objects missing from a recipe; gate the rest.
 
@@ -1288,7 +1467,9 @@ def reconcile_recipe_with_description(recipe, scene: Optional[dict] = None, epis
     shot's bg/action text is demoted (scale x0.6, kept and recorded
     as ``focal_repetition_demoted:<query>:...:occurrence=<n>``) — see
     the R4-D block above. With no episode context, behaviour is
-    exactly as before.
+    exactly as before. Support props are additionally marked
+    additively (``support_of`` naming the supported kept focal's
+    query; see the R5-D block) without any scale/slot change.
     """
     if not isinstance(recipe, dict):
         return {}, []
@@ -1594,6 +1775,9 @@ def reconcile_recipe_with_description(recipe, scene: Optional[dict] = None, epis
             reasons.append(
                 f"focal_repetition_demoted:{_q}:slot={_entry.get('slot')}:"
                 f"scale={_old:g}->{_new:g}:occurrence={_entry.get('occurrence')}")
+    # R5-D: mark support props additively (support_of metadata only;
+    # no scale/slot/membership change). Runs last, on the kept list.
+    _mark_support_props(kept, scene)
     rc["focal_props"] = kept
     return rc, reasons
 

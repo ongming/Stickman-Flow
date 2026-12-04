@@ -1876,6 +1876,26 @@ def _normalise_joint_occluders(occluders) -> list[dict]:
                 _entry = {"bbox": _box, "label": _label, "kind": _kind,
                           "query": str(_e.get("query") or _label),
                           "canonical": str(_e.get("canonical") or "")}
+                # Round 5-A: the drawn record survives normalisation.
+                # ``drawn`` is False only when the focal has no drawn
+                # fragment at all (never emitted); ``drawn_bbox`` is
+                # the fragment's real ink box when measured, else the
+                # slot box. Absent keys mean "unknown": fail open to
+                # the old behaviour (drawn, slot box). ``support_of``
+                # (Stream D metadata, when present) names the hero a
+                # focal supports; it is read opportunistically and
+                # never required.
+                if "drawn" in _e:
+                    _entry["drawn"] = bool(_e.get("drawn"))
+                if _e.get("drawn_bbox"):
+                    try:
+                        _db = _e.get("drawn_bbox")
+                        _entry["drawn_bbox"] = (float(_db[0]), float(_db[1]),
+                                                float(_db[2]), float(_db[3]))
+                    except (TypeError, ValueError, IndexError):
+                        pass
+                if _e.get("support_of") is not None:
+                    _entry["support_of"] = _e.get("support_of")
                 # Polygon geometry (preset masses) survives
                 # normalisation: bbox cover would overstate a
                 # triangle's empty corners.
@@ -1979,9 +1999,42 @@ def _joint_focal_bboxes(scene: Optional[dict], floor_y: int = 1460,
                     _hw, _hh = 105.0 * _sc, 105.0 * _sc
             else:
                 _hw = _hh = 105.0 * _sc
-            _out.append({"bbox": (_cx - _hw, _cy - _hh, _cx + _hw, _cy + _hh),
-                         "label": _q, "query": _q, "canonical": _canon_q,
-                         "kind": "focal", "slot": _slot, "scale": _sc})
+            _slot_box = (_cx - _hw, _cy - _hh, _cx + _hw, _cy + _hh)
+            _entry = {"bbox": _slot_box,
+                      "label": _q, "query": _q, "canonical": _canon_q,
+                      "kind": "focal", "slot": _slot, "scale": _sc,
+                      "drawn": True, "drawn_bbox": _slot_box}
+            if _fp.get("support_of") is not None:
+                _entry["support_of"] = _fp.get("support_of")
+            # Round 5-A: the drawn record. Resolve the fragment with
+            # the SAME slot/scale/flip/painter parameters the
+            # painters use (Iconify stubbed out, mirroring the
+            # crop-keep path: an Iconify-only query draws nothing
+            # offline, so it must not be reported as covered or
+            # cropped). No fragment -> the focal was never emitted:
+            # ``drawn`` is False and there is no drawn bbox; the
+            # solver records it as absent instead of covered, and
+            # never moves the hero for it. On any resolution error
+            # the entry fails open to the old slot-box behaviour.
+            try:
+                from modules.focal_registry import resolve_focal_fragment as _rff2
+                _frag2, _src2 = _rff2(
+                    _q, _cx / 1080.0, _cy / 1920.0,
+                    size_px=210.0 * _sc,
+                    flip_x=bool(_fp.get("flip_x", False)),
+                    embed_fn=lambda *a, **k: "",
+                    painter_params=_fp.get("painter_params") if isinstance(_fp.get("painter_params"), dict) else None,
+                    width_px=_fp.get("width_px"), height_px=_fp.get("height_px"))
+                if not _frag2:
+                    _entry["drawn"] = False
+                    _entry["drawn_bbox"] = None
+                else:
+                    _db2 = _drawn_fragment_bbox(_frag2)
+                    if _db2 is not None:
+                        _entry["drawn_bbox"] = _db2
+            except Exception:
+                pass
+            _out.append(_entry)
         return _out
     except Exception:
         return []
@@ -2135,24 +2188,72 @@ def solve_hero_placement(hero_prop: str, hero_cx: float, hero_cy: float, hero_s:
         if _o["canonical"] and _o["canonical"] == str(hero_prop):
             return True
         _q = str(_o["query"] or "").lower()
-        return bool(_q and any(_w in _q for _w in _alias_words))
-    _protect = [o for o in _focal_occs if not _is_same_subject(o)]
+        if _q and any(_w in _q for _w in _alias_words):
+            return True
+        # Round 5-A: a focal that supports this hero (Stream D
+        # ``support_of`` metadata, when present — a pedestal, a
+        # nest, a stand) is the hero's own support, not a rival
+        # object: recorded only, never a move target. Absent
+        # metadata changes nothing. The mark's value is the
+        # SUPPORTED focal's query as reconcile wrote it (a string
+        # like "fire crystal", spaces, no underscores), while
+        # ``hero_prop`` is the canonical id ("fire_crystal") — so
+        # the comparison must normalise both sides exactly as
+        # reconcile's ``_focal_norm`` does (lowercase, every
+        # non-alphanumeric run -> one space), or the mark is
+        # silently ignored for every hero with no alias-map entry
+        # (fire_crystal, dino_egg, wind_jewel, ...). The mark is
+        # only ever read from reconcile's fresh output (see
+        # _joint_focal_bboxes, which re-runs reconcile at render
+        # time and pops stale marks first in _mark_support_props):
+        # never from a stored recipe.
+        _sup = _o.get("support_of")
+        if _sup is not None:
+            _sups = _sup if isinstance(_sup, (list, tuple, set)) else (_sup,)
+            _hero_norm = re.sub(r"[^a-z0-9]+", " ", str(hero_prop).lower()).strip()
+            for _s in _sups:
+                _sl = re.sub(r"[^a-z0-9]+", " ", str(_s or "").lower()).strip()
+                if not _sl:
+                    continue
+                if _sl == _hero_norm:
+                    return True
+                if any(_w in _sl for _w in _alias_words):
+                    return True
+        return False
+    # Round 5-A: only DRAWN focals are move targets. A focal with
+    # no drawn fragment was never emitted, so it cannot be covered
+    # and must never shrink or shift the hero; it is recorded as
+    # absent (focal_absent) instead. Entries without a drawn record
+    # (older callers) fail open to drawn.
+    def _cover_bbox(_o: dict) -> tuple[float, float, float, float]:
+        if _o.get("drawn", True) and _o.get("drawn_bbox"):
+            return _o["drawn_bbox"]
+        return _o["bbox"]
+    _protect = [o for o in _focal_occs if not _is_same_subject(o) and o.get("drawn", True)]
+    _absent = [o for o in _focal_occs if not _is_same_subject(o) and not o.get("drawn", True)]
+    _absent_ids = {id(o) for o in _absent}
     _same_subj = [o for o in _focal_occs if _is_same_subject(o)]
 
     def _record_cover(_hb: tuple, _entries: list, _moved_from: Optional[dict] = None) -> None:
         if notes is None:
             return
         for _o in _entries:
-            _frac = _bbox_cover_frac(_o["bbox"], _hb)
+            _label = _o["canonical"] or _o["label"] or _o["query"]
+            if id(_o) in _absent_ids:
+                _reason = f"focal_absent:{_label}"
+                if _reason not in notes:
+                    notes.append(_reason)
+                continue
+            if not _o.get("drawn", True):
+                continue
+            _frac = _bbox_cover_frac(_cover_bbox(_o), _hb)
             if _frac >= 0.50:
-                _label = _o["canonical"] or _o["label"] or _o["query"]
                 _reason = f"hero_covers_focal:{_label}:{_frac:.2f}"
                 if _reason not in notes:
                     notes.append(_reason)
             if _moved_from is not None:
                 _before = _moved_from.get(id(_o))
                 if _before is not None and _before - _frac >= 0.15:
-                    _label = _o["canonical"] or _o["label"] or _o["query"]
                     _reason = f"hero_moved_for_focal:{_label}:{_before:.2f}->{_frac:.2f}"
                     if _reason not in notes:
                         notes.append(_reason)
@@ -2160,21 +2261,37 @@ def solve_hero_placement(hero_prop: str, hero_cx: float, hero_cy: float, hero_s:
     def _refine_for_focal(_cx0: float, _cy0: float, _s_tot: float):
         """Shift/shrink a placed hero so it stops burying focals.
 
-        Candidates are window-edge, window-third, shift-off-centre
-        and focal-clear positions at several scales down to the
-        487px drawn-width floor (0.35x in OTS, mirroring the
-        discrete solver); they are deliberately not clamped into
-        the window — the visibility gate below (at least 80% inside
-        the MID-SHOT window, see _mid_shot_design_window) decides
-        how far out a hero may hang. A candidate wins only if it
-        keeps every protectable focal at most half covered and
-        improves cover by > 0.10; among winners the one covering
-        the actor least, then the largest scale, then the smallest
-        shift wins. Cy never moves.
+        Round 5-A prominence-preserving refinement: cover is
+        measured against each focal's DRAWN bbox (real fragment
+        ink, see _joint_focal_bboxes), never the slot box. Scale
+        is a primary cost, not a tie-break: scales are tried
+        largest-first and the FIRST scale whose best shift keeps
+        every protectable focal at most half covered (and improves
+        cover by > 0.10) wins, so the hero is never shrunk further
+        than the largest clearing scale. The old
+        (max-cover, actor-cover, -scale) key let the actor-cover
+        tie-break drive the hero to its floor even when a
+        shift-only move at full scale cleared the focals (the OTS
+        regressions: pearl/egg/crystal shrunk to 0.35x). Actor
+        separation is the runtime solver's job and no longer
+        influences this choice. For SUBJECT heroes (discrete
+        objects, or OTS framing — the hero IS the shot's subject)
+        shrinking is budget-capped at 0.70x the incoming scale:
+        beyond that, only a shift-only move may win, and residual
+        cover is recorded honestly instead of destroying the
+        subject to save a supporting prop. Backdrop heroes keep
+        the old floor (487px drawn width / 0.35x in OTS) but gain
+        the same largest-clearing-scale rule. Candidates are
+        deliberately not clamped into the window — the visibility
+        gate below (at least 80% inside the MID-SHOT window, see
+        _mid_shot_design_window) decides how far out a hero may
+        hang. Cy never moves.
         """
         if not _protect:
             if _same_subj:
                 _record_cover(_hero_bbox(hero_prop, _cx0, _cy0, _s_tot), _same_subj)
+            if _absent:
+                _record_cover(_hero_bbox(hero_prop, _cx0, _cy0, _s_tot), _absent)
             return _cx0, _cy0, _s_tot
         # Visibility is judged against the MID-SHOT window (see
         # _mid_shot_design_window): the max-zoom window includes
@@ -2189,30 +2306,24 @@ def solve_hero_placement(hero_prop: str, hero_cx: float, hero_cy: float, hero_s:
                 _win_left, _win_right = 0.0, 1080.0
         _win_w = max(1.0, _win_right - _win_left)
         _hb0 = _hero_bbox(hero_prop, _cx0, _cy0, _s_tot)
-        _covers0 = {id(_o): _bbox_cover_frac(_o["bbox"], _hb0) for _o in _protect}
+        _covers0 = {id(_o): _bbox_cover_frac(_cover_bbox(_o), _hb0) for _o in _protect}
         _max0 = max(_covers0.values()) if _covers0 else 0.0
         if _max0 <= 0.50:
-            _record_cover(_hb0, _protect + _same_subj)
+            _record_cover(_hb0, _protect + _same_subj + _absent)
             return _cx0, _cy0, _s_tot
-        # Actor core box (design coords) as a tie-breaker only: the
-        # runtime actor solver owns actor/hero separation; the hero
-        # must not trade a buried focal for a buried actor.
-        _actor_box = None
-        try:
-            from modules.cartoon_engine import actor_box_from_xy, design_actor_anchor
-            _sc = scene if isinstance(scene, dict) else {}
-            _sx0 = float(_sc.get("stickman_x", 0.5)); _sy0 = float(_sc.get("stickman_y", 0.67))
-            _ax, _ay, _ss = design_actor_anchor(_sc, _sx0, _sy0)
-            _actor_box = actor_box_from_xy(_ax * 1080.0, _ay * 1920.0, _ss,
-                                           str(_sc.get("stickman_anim") or ""), core=True)
-        except Exception:
-            _actor_box = None
         _nominal = float(_HERO_NOMINAL_W.get(hero_prop, 620))
         # Floor on the TOTAL scale, mirroring the discrete solver:
         # 487px drawn width (or 0.4x builder scale), 0.35x in OTS.
         _builder_floor = (0.35 * hero_s) if _fr == "ots" else max(
             0.4 * hero_s, 487.0 / max(1.0, _nominal))
         _floor_rel = max(0.35, min(1.0, _builder_floor / max(0.05, _s_tot)))
+        # Subject heroes (discrete objects / OTS framing) may not
+        # shrink below 70% of the incoming scale to uncover focals:
+        # the subject's readability outranks a supporting prop's
+        # full visibility. Backdrop heroes keep _floor_rel.
+        _is_subject_hero = (hero_prop in _HERO_DISCRETE_OBJECTS
+                            or _fr in ("ots", "over_the_shoulder"))
+        _shrink_floor_rel = 0.70 if _is_subject_hero else _floor_rel
         # Scale grid NEVER goes below the drawn-width floor: the
         # fixed steps are kept only when they stay >= _floor_rel
         # (a 0.55x candidate on a hero whose floor is 0.70x would
@@ -2224,11 +2335,16 @@ def solve_hero_placement(hero_prop: str, hero_cx: float, hero_cy: float, hero_s:
                 continue
             if all(abs(_m - _x) > 1e-6 for _x in _mults):
                 _mults.append(_m)
-        _best80 = None
-        for _m in _mults:
+
+        def _best_shift(_m: float):
+            """Best (key, cx, hb, maxc, vis) at one scale, or None.
+
+            Within a scale the shift minimising the worst drawn
+            cover wins, then the smallest shift; the actor box is
+            deliberately not a factor (runtime solver's job).
+            """
             _dx0 = _hero_bbox(hero_prop, _cx0, _cy0, _s_tot * _m)[0] - _cx0
             _dx1 = _hero_bbox(hero_prop, _cx0, _cy0, _s_tot * _m)[2] - _cx0
-            _hw = _dx1 - _dx0
             _lo = _win_left - _dx0 + 8.0
             _hi = _win_right - _dx1 - 8.0
             # Candidate centres: the current position, the
@@ -2247,16 +2363,15 @@ def solve_hero_placement(hero_prop: str, hero_cx: float, hero_cy: float, hero_s:
             for _shift in (_win_w / 4.0, _win_w / 3.0, _win_w / 2.0):
                 _cxs.add(_cx0 - _shift); _cxs.add(_cx0 + _shift)
             for _o in _protect:
-                _fb = _o["bbox"]
+                _fb = _cover_bbox(_o)
                 _cxs.add(_fb[0] - 12.0 - _dx1)
                 _cxs.add(_fb[2] + 12.0 - _dx0)
+            _best = None
             for _cx in sorted(_cxs):
                 _hb = _hero_bbox(hero_prop, _cx, _cy0, _s_tot * _m)
-                _maxc = max((_bbox_cover_frac(_o["bbox"], _hb) for _o in _protect), default=0.0)
+                _maxc = max((_bbox_cover_frac(_cover_bbox(_o), _hb) for _o in _protect), default=0.0)
                 _vis_w = max(0.0, min(_hb[2], _win_right) - max(_hb[0], _win_left))
                 _vis = _vis_w / max(1.0, _hb[2] - _hb[0])
-                _acov = _bbox_cover_frac(_actor_box, _hb) if _actor_box else 0.0
-                _key = (_maxc, _acov, -_m, abs(_cx - _cx0))
                 # Single visibility tier: a candidate counts only
                 # when at least 80% of its width stays inside the
                 # design window. A 70% tier let heroes hang far
@@ -2264,16 +2379,39 @@ def solve_hero_placement(hero_prop: str, hero_cx: float, hero_cy: float, hero_s:
                 # (phase7/8 hero markers), so it is gone: when no
                 # 80% candidate uncovers the focals, the hero stays
                 # and the cover is recorded instead.
-                if _vis >= 0.80 and (_best80 is None or _key < _best80[0]):
-                    _best80 = (_key, _cx, _m, _hb, _maxc, _vis)
-        _chosen = _best80
-        if _chosen is not None:
-            (_key, _cx_b, _m_b, _hb_b, _maxc_b, _vis_b) = _chosen
-            if _maxc_b <= 0.50 and _maxc_b < _max0 - 0.10 and _vis_b >= 0.80:
-                _record_cover(_hb_b, _same_subj)
-                _record_cover(_hb_b, _protect, _covers0)
-                return _cx_b, _cy0, _s_tot * _m_b
-        _record_cover(_hb0, _protect + _same_subj)
+                if _vis >= 0.80:
+                    _key = (_maxc, abs(_cx - _cx0))
+                    if _best is None or _key < _best[0]:
+                        _best = (_key, _cx, _hb, _maxc, _vis)
+            return _best
+
+        # Largest-first: the first scale (at or above the shrink
+        # floor) whose best shift clears the focals wins. For
+        # subject heroes the shrink floor is the 0.70x prominence
+        # budget, so a scale below it is never even tried.
+        for _m in _mults:
+            if _m + 1e-9 < _shrink_floor_rel:
+                continue
+            _cand = _best_shift(_m)
+            if _cand is not None:
+                (_key, _cx_b, _hb_b, _maxc_b, _vis_b) = _cand
+                if _maxc_b <= 0.50 and _maxc_b < _max0 - 0.10:
+                    _record_cover(_hb_b, _same_subj + _absent)
+                    _record_cover(_hb_b, _protect, _covers0)
+                    return _cx_b, _cy0, _s_tot * _m
+        if _is_subject_hero:
+            # No in-budget scale clears the focals: fall back to
+            # the best shift-only move if it improves cover
+            # meaningfully, and record the residual cover instead
+            # of shrinking past the budget.
+            _cand1 = _best_shift(1.0)
+            if _cand1 is not None:
+                (_key1, _cx1, _hb1, _maxc1, _vis1) = _cand1
+                if _maxc1 < _max0 - 0.10:
+                    _record_cover(_hb1, _same_subj + _absent)
+                    _record_cover(_hb1, _protect, _covers0)
+                    return _cx1, _cy0, _s_tot
+        _record_cover(_hb0, _protect + _same_subj + _absent)
         return _cx0, _cy0, _s_tot
 
     # Old-behaviour scope (Round 3/4): closeup/macro/top_down/low_angle
@@ -2286,7 +2424,7 @@ def solve_hero_placement(hero_prop: str, hero_cx: float, hero_cy: float, hero_s:
     if _fr in ("closeup", "macro", "top_down", "low_angle") or hero_prop in _HERO_USES_ACTOR_ANCHOR:
         if _focal_occs:
             _record_cover(_hero_bbox(hero_prop, hero_cx, hero_cy, hero_s),
-                          _protect + _same_subj)
+                          _protect + _same_subj + _absent)
         return hero_cx, hero_cy, hero_s
     if hero_prop not in _HERO_DISCRETE_OBJECTS:
         # Backdrop heroes kept the builder placement before Stream C.
@@ -3403,6 +3541,110 @@ def _plan_ground(family: str, theme: str, is_dark: bool, bot_s: str,
     return parts
 
 
+def _drawn_fragment_bbox(fragment: str) -> Optional[tuple[float, float, float, float]]:
+    """Transform-aware drawn bbox of one focal fragment string.
+
+    The fragment is a ``<g transform="translate rotate scale
+    translate(-100,-100)">`` wrapper (see focal_registry._wrap)
+    around 200x200 local shapes; the box is measured in the
+    fragment's absolute coordinates by composing the transforms
+    along the tree, using the same shape approximation as
+    :func:`_svg_fragment_bbox` (path control points only). Returns
+    None when the fragment cannot be parsed or carries no shapes,
+    so callers fall back to the slot box. Never raises.
+    """
+    import xml.etree.ElementTree as _ET
+    try:
+        _root = _ET.fromstring(
+            '<svg xmlns="http://www.w3.org/2000/svg">' + fragment + "</svg>")
+    except Exception:
+        return None
+    try:
+        def _mat_mul(_a, _b):
+            return (_a[0] * _b[0] + _a[1] * _b[2],
+                    _a[0] * _b[1] + _a[1] * _b[3],
+                    _a[2] * _b[0] + _a[3] * _b[2],
+                    _a[2] * _b[1] + _a[3] * _b[3],
+                    _a[0] * _b[4] + _a[1] * _b[5] + _a[4],
+                    _a[2] * _b[4] + _a[3] * _b[5] + _a[5])
+
+        def _parse_transform(_s: str):
+            _m = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+            for _name, _args in re.findall(
+                    r"(translate|scale|rotate|matrix)\s*\(([^)]*)\)", _s or ""):
+                _v = [float(_x) for _x in re.split(r"[,\s]+", _args.strip()) if _x]
+                if _name == "translate":
+                    _t = (1, 0, 0, 1, _v[0], _v[1] if len(_v) > 1 else 0.0)
+                elif _name == "scale":
+                    _t = (_v[0], 0, 0, _v[1] if len(_v) > 1 else _v[0], 0, 0)
+                elif _name == "rotate":
+                    _a = math.radians(_v[0])
+                    _c, _sn = math.cos(_a), math.sin(_a)
+                    if len(_v) >= 3:
+                        _cx, _cy = _v[1], _v[2]
+                        _t = _mat_mul((1, 0, 0, 1, _cx, _cy),
+                                      _mat_mul((_c, -_sn, _sn, _c, 0, 0),
+                                               (1, 0, 0, 1, -_cx, -_cy)))
+                    else:
+                        _t = (_c, -_sn, _sn, _c, 0, 0)
+                else:
+                    _t = tuple(_v[:6])
+                _m = _mat_mul(_m, _t)
+            return _m
+
+        def _pts(_el):
+            _tag = _el.tag.rsplit("}", 1)[-1]
+            try:
+                if _tag == "rect":
+                    _x, _y = float(_el.get("x", 0)), float(_el.get("y", 0))
+                    _w, _h = float(_el.get("width", 0)), float(_el.get("height", 0))
+                    return [(_x, _y), (_x + _w, _y + _h)]
+                if _tag == "circle":
+                    _cx, _cy, _r = (float(_el.get("cx", 0)), float(_el.get("cy", 0)),
+                                    float(_el.get("r", 0)))
+                    return [(_cx - _r, _cy - _r), (_cx + _r, _cy + _r)]
+                if _tag == "ellipse":
+                    _cx, _cy = float(_el.get("cx", 0)), float(_el.get("cy", 0))
+                    return [(_cx - float(_el.get("rx", 0)), _cy - float(_el.get("ry", 0))),
+                            (_cx + float(_el.get("rx", 0)), _cy + float(_el.get("ry", 0)))]
+                if _tag in ("polygon", "polyline"):
+                    _nums = [float(_v) for _v in re.split(
+                        r"[,\s]+", (_el.get("points") or "").strip()) if _v]
+                    return [(_nums[i], _nums[i + 1]) for i in range(0, len(_nums) - 1, 2)]
+                if _tag == "line":
+                    return [(float(_el.get("x1", 0)), float(_el.get("y1", 0))),
+                            (float(_el.get("x2", 0)), float(_el.get("y2", 0)))]
+                if _tag == "path":
+                    _nums = [float(_v) for _v in re.findall(
+                        r"-?\d*\.?\d+(?:e-?\d+)?", _el.get("d") or "")]
+                    return [(_nums[i], _nums[i + 1]) for i in range(0, len(_nums) - 1, 2)]
+            except (TypeError, ValueError):
+                return []
+            return []
+
+        _acc: list = [None]
+
+        def _walk(_el, _m):
+            _m2 = _mat_mul(_m, _parse_transform(_el.get("transform") or ""))
+            for _x, _y in _pts(_el):
+                _px = _m2[0] * _x + _m2[1] * _y + _m2[4]
+                _py = _m2[2] * _x + _m2[3] * _y + _m2[5]
+                if _acc[0] is None:
+                    _acc[0] = [_px, _py, _px, _py]
+                else:
+                    _acc[0][0] = min(_acc[0][0], _px)
+                    _acc[0][1] = min(_acc[0][1], _py)
+                    _acc[0][2] = max(_acc[0][2], _px)
+                    _acc[0][3] = max(_acc[0][3], _py)
+            for _ch in _el:
+                _walk(_ch, _m2)
+
+        _walk(_root, (1.0, 0.0, 0.0, 1.0, 0.0, 0.0))
+        return tuple(_acc[0]) if _acc[0] else None
+    except Exception:
+        return None
+
+
 def _svg_fragment_bbox(fragment: str) -> Optional[tuple[float, float, float, float]]:
     """Approximate drawn bbox of one SVG fragment string (absolute coords).
 
@@ -3495,13 +3737,23 @@ def _build_plan_view_svg(scene: dict, theme: str, mood: str, rng: random.Random)
             parts.append(_frag)
             # Round 4-A: the glyph slot box (200-box scaled by
             # (210*scale)/200) for the hero-cover record below.
+            # Round 5-A: prefer the glyph's real drawn bbox when
+            # measurable, so the cover record measures ink, not
+            # the slot (same helper as the side-view solver).
             _half = 100.0 * (210.0 * _sc) / 200.0
             _gcx, _gcy = _px_n * 1080.0, _py_n * 1920.0
+            _gbox = (_gcx - _half, _gcy - _half,
+                     _gcx + _half, _gcy + _half)
+            try:
+                _gdb = _drawn_fragment_bbox(_frag)
+                if _gdb is not None:
+                    _gbox = _gdb
+            except Exception:
+                pass
             try:
                 from modules.focal_registry import canonical_query as _canon_q
                 _emitted_canonicals.add(_canon_q(_q))
-                _plan_glyph_boxes.append((_canon_q(_q), (_gcx - _half, _gcy - _half,
-                                                         _gcx + _half, _gcy + _half)))
+                _plan_glyph_boxes.append((_canon_q(_q), _gbox))
             except Exception:
                 pass
         elif str(_src).startswith("dropped:"):
@@ -3581,9 +3833,16 @@ def _build_plan_view_svg(scene: dict, theme: str, mood: str, rng: random.Random)
                     elif _frag2:
                         parts.append(_frag2)
                         _half2 = 105.0 * _sm
+                        _gbox2 = (_cx - _half2, _cy - _half2,
+                                  _cx + _half2, _cy + _half2)
+                        try:
+                            _gdb2 = _drawn_fragment_bbox(_frag2)
+                            if _gdb2 is not None:
+                                _gbox2 = _gdb2
+                        except Exception:
+                            pass
                         _plan_glyph_boxes.append((_dup_canon or str(_it.get("plan_key") or ""),
-                                                  (_cx - _half2, _cy - _half2,
-                                                   _cx + _half2, _cy + _half2)))
+                                                  _gbox2))
                     elif str(_src2).startswith("dropped:"):
                         plan_notes.append(f"plan_view_{_src2}:{_it.get('plan_key')}")
         except Exception:

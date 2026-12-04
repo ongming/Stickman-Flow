@@ -265,21 +265,46 @@ def _apply_shot_pose_keyframes(filtered: dict, anim: str, t: float,
     if abs(mid_pose["rot"]) > 0.6 or abs(mid_pose["dy"]) > 60.0:
         return filtered
 
-    # Held pose: slow monotonic lean, pose(start) -> pose(end).
-    # s stays 0 for the first 10% of the shot, so the opening frame is
-    # the exact old pose (render-level pins sample t=0), then eases
-    # with zero end-slope, so consecutive frames never pop. The lead
-    # arm (the arm held furthest from idle) is chosen ONCE per shot
-    # at mid-shot and cached: re-picking it every frame would flip
-    # the extension between arms as the idle baseline oscillates.
-    s = _smootherstep((u - 0.10) / 0.80)
+    # Held pose: slow progressive extension, pose(start) -> pose(end).
+    # Round 4 moved ONE shoulder joint by 0.24 rad on a single
+    # smootherstep over 80% of the shot: by limb geometry that is
+    # ~37 px of hand travel over the whole shot at scale 2.45 (less
+    # than the ~61 px limb width), and the first/last 0.5 s intervals
+    # moved 0.037 rad in total, so the eye read the pose as frozen
+    # (F4 S04: pointing arm static from frame one). Round 5 (R5-B)
+    # keeps the same mechanism and the same safety shape — one
+    # smootherstep envelope, zero slope at both ends, no second
+    # smoothing pass — but extends the LEAD ARM as a chain (shoulder
+    # + elbow, same rotational direction, so the hand sweeps an arc
+    # instead of pivoting on a fixed elbow) and splits the envelope
+    # into a main rise plus a late-shot creep, so every 0.5 s
+    # interval of the shot carries visible travel. Amplitudes are
+    # capped so the steepest frame-to-frame joint step stays under
+    # the round-4 pin of 0.05 rad (measured, see probes/r5B_pins.py);
+    # total joint travel (0.85 rad) exceeds the round-4 travel pin
+    # (0.60) by design — that pin encoded the too-subtle amplitude.
+    # The dy sink is kept small (8 units): a larger sink would cancel
+    # the hand's upward arc and the finger would stay glued to the
+    # same spot on the target.
+    # The envelope stays 0 for the first 10% of the shot, so the
+    # opening frame is the exact old pose (render-level pins sample
+    # t=0) and t=0 == t=0.05 joint-for-joint. The lead arm (the arm
+    # held furthest from idle) is chosen ONCE per shot at mid-shot
+    # and cached: re-picking it every frame would flip the extension
+    # between arms as the idle baseline oscillates.
+    s_main = _smootherstep((u - 0.10) / 0.55)
+    s_creep = _smootherstep((u - 0.60) / 0.40)
     out = dict(filtered)
-    if s > 0.0:
+    if s_main > 0.0 or s_creep > 0.0:
         arm_key, arm_sign = _held_lead_arm(anim, dur)
-        out[arm_key] = filtered[arm_key] + 0.24 * arm_sign * s
-        out["head_tilt"] = filtered["head_tilt"] + 0.15 * s
-        out["rot"] = filtered["rot"] + 0.08 * s
-        out["dy"] = filtered["dy"] + 8.0 * s
+        elbow_key = {"l_sh": "l_el", "r_sh": "r_el"}[arm_key]
+        out[arm_key] = (filtered[arm_key]
+                        + arm_sign * (0.38 * s_main + 0.12 * s_creep))
+        out[elbow_key] = (filtered[elbow_key]
+                          + arm_sign * (0.26 * s_main + 0.09 * s_creep))
+        out["head_tilt"] = filtered["head_tilt"] + 0.18 * s_main + 0.06 * s_creep
+        out["rot"] = filtered["rot"] + 0.11 * s_main + 0.04 * s_creep
+        out["dy"] = filtered["dy"] + 6.0 * s_main + 2.0 * s_creep
     if _shot_has_aliased_tremble(anim):
         # Band-limited tremble, post-filter, ramped in/out over the
         # shot edges so a cut never starts mid-tremble.
@@ -300,11 +325,22 @@ def _apply_action_family_pose(base: dict, anim: str, t: float, u: float,
     the existing compute_pose presets at the same t, so at full blend
     the pose IS that preset, continuous in t. Parametric targets
     (reach/wave/look) are bounded constants. The enter envelope is a
-    smootherstep over the first 65% of the shot: with the target
-    itself filtered (the same 9-tap stage, via resolve_anim_pose),
-    the blend slope can never step a joint by a visible pop.
+    smootherstep: over the first 65% of the shot for locomotion/swim
+    (their preset targets already move continuously), over the first
+    80% for the hold-style gestures (reach/wave/point/shield/look).
+    Round 4 completed every gesture by 65% of the shot, so the last
+    third was nearly static (F3 S10 "wave" = one raised arm held
+    still; F4/F3 S09 reach complete by the second 2fps sample). With
+    the target itself filtered (the same 9-tap stage, via
+    resolve_anim_pose), the blend slope can never step a joint by a
+    visible pop; the late-shot creep below keeps the gesture
+    travelling after the enter completes instead of freezing.
     """
-    enter = _smootherstep(u / 0.65)
+    # Hold-style gestures arrive progressively across most of the
+    # shot; locomotion presets carry their own continuous motion.
+    _enter_span = 0.80 if family in ("reach", "wave", "point", "shield",
+                                     "look_up", "look_down") else 0.65
+    enter = _smootherstep(u / _enter_span)
     # Late-shot creep: the pose keeps travelling a little after the
     # enter completes, so the last sampled frames still differ.
     creep = _smootherstep((u - 0.60) / 0.40)
@@ -331,8 +367,8 @@ def _apply_action_family_pose(base: dict, anim: str, t: float, u: float,
             for key in ("eye_mode", "brow_mode", "mouth_mode", "fx"):
                 out[key] = tgt[key]
         if family in ("point", "shield"):
-            out["head_tilt"] = out["head_tilt"] + 0.06 * creep
-            out["dy"] = out["dy"] + 3.0 * creep
+            out["head_tilt"] = out["head_tilt"] + 0.12 * creep
+            out["dy"] = out["dy"] + 6.0 * creep
         return out
     if family == "reach":
         tgt_joints = {"l_sh": 0.45, "l_el": 0.55, "r_sh": 0.25, "r_el": 0.35,
@@ -343,25 +379,44 @@ def _apply_action_family_pose(base: dict, anim: str, t: float, u: float,
         out["rot"] = base["rot"] + (0.08 - base["rot"]) * enter
         out["dy"] = base["dy"] + (6.0 - base["dy"]) * enter
         # Sustain: keep reaching a little further as the shot runs.
-        out["r_sh"] = out["r_sh"] - 0.10 * creep
-        out["l_sh"] = out["l_sh"] - 0.10 * creep
-        out["head_tilt"] = out["head_tilt"] + 0.06 * creep
+        # The visible (front) arm carries the late travel: in
+        # over-the-shoulder views the back arm is occluded by the
+        # torso, so a creep confined to the back arm would be
+        # invisible. Elbows straighten in the same direction the
+        # reach already moves them (toward the smaller target
+        # angles), so the hand keeps travelling forward, not sideways.
+        out["r_sh"] = out["r_sh"] - 0.22 * creep
+        out["l_sh"] = out["l_sh"] - 0.22 * creep
+        out["r_el"] = out["r_el"] - 0.12 * creep
+        out["l_el"] = out["l_el"] - 0.12 * creep
+        out["head_tilt"] = out["head_tilt"] + 0.10 * creep
+        out["rot"] = out["rot"] + 0.03 * creep
         return out
     if family == "wave":
         for key, val in (("r_sh", -1.00), ("r_el", -1.40),
                          ("l_sh", 2.08), ("l_el", 2.35)):
             out[key] = base[key] + (val - base[key]) * enter
         # Band-limited wave rock once the arm is up (6 rad/s samples
-        # cleanly at 30 fps; the rock rides the enter envelope).
-        rock = 0.30 * math.sin(t * 6.0) * enter
+        # cleanly at 30 fps; the rock rides the enter envelope, so it
+        # persists to the end of the shot instead of settling into a
+        # held arm). Round 4 rocked 0.30 rad on the shoulder: at 2fps
+        # sampling the arm read as raised-and-still. 0.42 rad swings
+        # the hand ~1.4x further per rock while the steepest
+        # frame-to-frame step stays far below the family pin (0.45).
+        rock = 0.42 * math.sin(t * 6.0) * enter
         out["r_sh"] = out["r_sh"] + rock
-        out["r_el"] = out["r_el"] + 0.25 * math.sin(t * 6.0) * enter
+        out["r_el"] = out["r_el"] + 0.34 * math.sin(t * 6.0) * enter
         return out
     if family in ("look_up", "look_down"):
         head = -0.15 if family == "look_up" else 0.15
         dy = -4.0 if family == "look_up" else 6.0
         out["head_tilt"] = base["head_tilt"] + (head - base["head_tilt"]) * enter
         out["dy"] = base["dy"] + (dy - base["dy"]) * enter
+        # The gaze keeps drifting a little after arrival, so the
+        # last third of the shot is not a held stare.
+        drift = 0.06 if family == "look_up" else -0.06
+        out["head_tilt"] = out["head_tilt"] - drift * creep
+        out["dy"] = out["dy"] + (-3.0 if family == "look_up" else 3.0) * creep
         return out
     return out
 

@@ -1909,6 +1909,12 @@ def infer_animated_assets(scene: dict) -> list[dict]:
     strictly enforcing Anchor Rules (never floating clocks outdoors, never toy cars indoors).
     """
     theme = str(scene.get("world_theme") or "city_street").strip().lower()
+    # R5-E: a camera plan that says prop:none / gfx:none suppresses
+    # every inferred animated asset for this shot. The flag is set
+    # by apply_camera_plan_to_scenes and honoured here, in
+    # merge_render_assets, and in _normalize_scene_v2's fill path.
+    if scene.get("_plan_no_props") or scene.get("_plan_no_gfx"):
+        return []
     topic_ctx = str(scene.get("_topic") or "").lower()
     text = f"{scene.get('bg_description', '')} {scene.get('title', '')} {scene.get('narration', '')}".lower()
     seed = int(scene.get("bg_seed") or scene.get("scene_number") or 1)
@@ -2478,6 +2484,20 @@ def merge_render_assets(
 
     def _record(asset_id: str, reason: str) -> None:
         dropped.append({"keyword": asset_id, "mapped_to": None, "reason": reason})
+
+    # R5-E: prop:none / gfx:none from a camera plan suppresses the
+    # whole merged list (hero included — a hero asset is a GFX
+    # overlay). Drops were already recorded at apply time by
+    # apply_camera_plan_to_scenes; writing scene state here would
+    # mutate the input during rendering (phase8 no-mutation pin).
+    # Golden #3 (a GFX overlay pasted over the shot): no GFX/overlay
+    # field exists to check (R5-C) — this suppression branch IS the
+    # enforcement. The round-6 composer must record the source of
+    # every overlay it pastes; insertion point (proposed name, does
+    # not exist yet): record_overlay_source(...) in the composer.
+    # Do not invent an overlay field here.
+    if scene.get("_plan_no_props") or scene.get("_plan_no_gfx"):
+        return []
 
     # Focal-prop dedup tokens: normalized query + the slot zone it occupies.
     focal_tokens: set[str] = set()

@@ -27,7 +27,11 @@ from PIL import Image, ImageOps
 
 from modules.cartoon_engine import render_unified_2d_frame
 from modules.context_gate import pool_decision, scene_has_lightning_evidence
-from modules.shot_contract import flag_scene_with_contract
+from modules.shot_contract import (
+    _EXCESS_REPEAT_KEY,
+    attach_excess_repeat_context,
+    flag_scene_with_contract,
+)
 from modules.sfx_gen import ensure_sfx_library, premix_audio_bed_wav, resolve_scene_ambience
 from modules.stickman_rig import draw_stickman_on_image
 from modules.voice_sync import build_capcut_ass, get_media_duration
@@ -406,6 +410,14 @@ def _render_scene_segment(
     # below adds nothing new; each segment owns a distinct scene
     # dict, so this is safe under the ThreadPoolExecutor in
     # render_project_video.
+    # R5-C: the repeat check (j) needs episode context, which this
+    # per-scene call does not have — so render_project_video
+    # attaches the scene-carried ``_excess_repeat`` context to the
+    # project scenes before the pool starts (and removes what it
+    # attached once the segments finish, so the episode artifact
+    # gains no new keys). This call reads that carried context;
+    # callers with an explicit episode list pass it directly to
+    # flag_scene_with_contract instead (see shot_contract).
     flag_scene_with_contract(scene)
     audio_rel = scene.get("audio_file")
     audio_path = (project_dir / audio_rel) if audio_rel else None
@@ -649,6 +661,23 @@ def _collect_global_sfx_cues(scenes: list[dict], project: dict) -> tuple[list[di
     return global_cues, max(t_cursor, 1.0)
 
 
+def _detach_excess_repeat_context(scenes: list, had_key: list[bool]) -> None:
+    """Remove scene-carried (j) context this render attached.
+
+    Only scenes that did not carry ``_excess_repeat`` before the
+    render lose the key; a pre-existing carried context (attached
+    by the storyboard choke point) is left exactly as it was, so
+    the episode artifact gains no new keys from rendering.
+    Best effort: never raises.
+    """
+    try:
+        for sc, had in zip(scenes, had_key):
+            if isinstance(sc, dict) and not had:
+                sc.pop(_EXCESS_REPEAT_KEY, None)
+    except Exception:
+        pass
+
+
 def render_project_video(
     project: dict,
     project_dir: Path,
@@ -694,6 +723,16 @@ def render_project_video(
         completed = 0
 
         _report(5, f"Đang dựng song song {total} cảnh ({max_workers} luồng)…")
+        # R5-C: attach the scene-carried repeat context for check
+        # (j) before the segment pool starts (see
+        # _render_scene_segment): each segment thread then reads
+        # only its own scene's entries, with no shared episode
+        # list and no global state. Detached again once the
+        # segments finish, so the artifact gains no new keys.
+        _excess_repeat_had_key = [
+            isinstance(sc, dict) and _EXCESS_REPEAT_KEY in sc for sc in scenes
+        ]
+        attach_excess_repeat_context(scenes)
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             future_map = {
                 executor.submit(
@@ -728,6 +767,7 @@ def render_project_video(
             except Exception:
                 for pending_fut in future_map:
                     pending_fut.cancel()
+                _detach_excess_repeat_context(scenes, _excess_repeat_had_key)
                 raise
 
         _check_cancel(cancel_event)
@@ -739,6 +779,8 @@ def render_project_video(
             seg_path, dur = res
             seg_paths.append(seg_path)
             sc["duration_s"] = dur
+
+        _detach_excess_repeat_context(scenes, _excess_repeat_had_key)
 
         # Stream C (until-done): persist the contract review now that
         # every segment has flagged its scene dict in place, so the

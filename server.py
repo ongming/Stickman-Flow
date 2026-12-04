@@ -189,6 +189,44 @@ def _normalize_scene_v2(sc: dict) -> dict:
 
     if "animated_assets" not in sc or sc.get("animated_assets") is None:
         sc["animated_assets"] = infer_animated_assets(sc)
+
+    # R6 §1b/§2 + R5-C correction: the SERVER enforces the shot_spec
+    # richness floor itself — it must not rely on contract check (k),
+    # which is absolutely silent when a scene carries no shot_spec.
+    # Absolutely silent here too when the scene carries no shot_spec
+    # dict (legacy scenes stay unflagged). Flag-only: validate the
+    # enums + the floor counts on declared objects[] + (l)
+    # LIGHT/PALETTE; never rewrite a field, never guess a value.
+    # Issues go to _shot_spec_issues + needs_review (never
+    # review_reasons: rendering appends to an existing review_reasons
+    # list, so creating it here would make rendering mutate its
+    # input scene). No prose chunk counting, no asset-naming checks
+    # (both rejected by R5-C). Runs on every normalize path (load,
+    # build, update), so a spec saved through any API route is
+    # checked here even if it bypassed generate_storyboard.
+    if isinstance(sc.get("shot_spec"), dict):
+        try:
+            from modules.script_gen import richness_issues, validate_shot_spec
+
+            _validated, _spec_issues = validate_shot_spec(sc["shot_spec"])
+            _spec_issues.extend(
+                richness_issues(
+                    _validated,
+                    str(sc.get("bg_description") or ""),
+                    skip_object_checks=bool(sc.get("_plan_no_props") or sc.get("_plan_no_gfx")),
+                )
+            )
+            if _spec_issues:
+                sc["needs_review"] = True
+                _existing = sc.get("_shot_spec_issues")
+                if not isinstance(_existing, list):
+                    _existing = []
+                    sc["_shot_spec_issues"] = _existing
+                for _iss in _spec_issues:
+                    if _iss not in _existing:
+                        _existing.append(_iss)
+        except Exception:
+            pass  # normalize must never break project load on a bad spec
     return sc
 
 

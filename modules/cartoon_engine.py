@@ -2886,7 +2886,11 @@ def compute_crop_window(
     changes is silence — a focal left less than half inside the
     window is recorded as ``crop_excludes_focal:<label>:<frac>``
     instead of vanishing unnoticed. Without ``keep_bboxes``/``notes``
-    the return value is exactly the pre-Round-4-A one.
+    the return value is exactly the pre-Round-4-A one. This
+    recording is per-frame truth: the render recorder
+    (render_unified_2d_frame) re-evaluates at prog 0.5 and
+    classifies edge-only exclusions separately
+    (``crop_excludes_focal_edge``).
     """
     prog = min(1.0, max(0.0, t / max(dur, 0.25)))
     s_w = W / 1080.0
@@ -3251,6 +3255,12 @@ def _append_joint_review_reason(scene: dict, reason: str) -> None:
 _JOINT_KEEP_CACHE: dict = {}
 
 
+# Round 5-A: once-per-shot mid-frame crop labels (see the recorder
+# in render_unified_2d_frame): fingerprint -> frozenset of labels
+# excluded at prog 0.5. Same eviction pattern as the keep cache.
+_CROP_MID_CACHE: dict = {}
+
+
 def _joint_focal_keep_bboxes(scene: dict, stage_size: tuple[int, int]) -> list[dict]:
     """Focal drawn bboxes in STAGE coordinates for the crop recorder.
 
@@ -3281,12 +3291,27 @@ def _joint_focal_keep_bboxes(scene: dict, stage_size: tuple[int, int]) -> list[d
         from modules.svg_vector_engine import _joint_focal_bboxes, render_time_deduped_scene
         from modules.focal_registry import resolve_focal_fragment as _rff
         _eff = render_time_deduped_scene(scene)
-        _entries = _joint_focal_bboxes(_eff, 1460)
+        # Round 5-A: on the no-recipe path the painter itself
+        # suppresses hero-duplicate focals (the overlay's dedup
+        # decision), so the keep list must too — otherwise a
+        # never-drawn duplicate (e.g. a pearl focal under a pearl
+        # hero) is reported as crop-excluded. On the recipe path
+        # reconcile is authoritative (it re-adds prose-described
+        # props the compiler also draws), so no second suppression.
+        _rc_eff = _eff.get("world_recipe") if isinstance(_eff, dict) else None
+        _has_recipe = isinstance(_rc_eff, dict) and bool(
+            _rc_eff.get("shell") or _rc_eff.get("arch_modules"))
+        _entries = _joint_focal_bboxes(_eff, 1460, apply_dedup=not _has_recipe)
         _kx, _ky = stage_scale(stage_size)
         _out: list[dict] = []
         for _e in _entries:
             _canon = str(_e.get("canonical") or "")
             if not _canon:
+                continue
+            # Round 5-A: a focal with no drawn fragment was never
+            # emitted — it must never be reported as
+            # crop-excluded. (The solver records it as absent.)
+            if not _e.get("drawn", True):
                 continue
             try:
                 _frag, _src = _rff(str(_e.get("query") or ""), 0.5, 0.5,
@@ -3295,7 +3320,9 @@ def _joint_focal_keep_bboxes(scene: dict, stage_size: tuple[int, int]) -> list[d
                 _frag = ""
             if not _frag:
                 continue
-            _b = _e["bbox"]
+            # Round 5-A: measure the crop against the drawn ink
+            # box when known, not the slot box.
+            _b = _e.get("drawn_bbox") or _e["bbox"]
             _out.append({"bbox": (_b[0] * _kx, _b[1] * _ky, _b[2] * _kx, _b[3] * _ky),
                          "query": _canon, "label": _canon, "canonical": _canon})
         if len(_JOINT_KEEP_CACHE) > 32:
@@ -3540,6 +3567,25 @@ def render_unified_2d_frame(
     # never moved (see compute_crop_window). Scene reasons are
     # stable per focal (no per-frame frac/zoom) so the shared list
     # cannot grow one entry per frame.
+    # Round 5-A: a focal excluded only at a shot edge (a pan's
+    # first/last frames, a zoom's tight start) is NOT excluded
+    # from the shot: it is fully visible at the representative
+    # mid frame (prog 0.5). Recording it as
+    # ``crop_excludes_focal`` claims the whole shot lost it —
+    # the exact false flags seen on F3 S07 (shield/dragon fully
+    # visible mid-frame), F4 S07 and F5 S10 (gear). So the same
+    # evaluation is repeated at prog 0.5 with this frame's actor
+    # state: excluded at mid -> ``crop_excludes_focal`` (shot
+    # level, as before); excluded only at the current frame ->
+    # ``crop_excludes_focal_edge`` (edge-only, pan/zoom
+    # transient). A macro focal excluded at mid keeps the old
+    # reason. compute_crop_window itself is unchanged: it still
+    # reports the single frame it is asked about. The mid-frame
+    # labels are decided ONCE per shot (the first frame's actor
+    # state + prog-0.5 camera) and cached by shot fingerprint:
+    # re-evaluating them with every frame's actor state would let
+    # a late-frame solver glide reclassify an edge transient as
+    # a shot-level exclusion.
     try:
         _keep = _joint_focal_keep_bboxes(scene, canvas_size)
         if _keep:
@@ -3547,11 +3593,28 @@ def render_unified_2d_frame(
             compute_crop_window(canvas_size[0], canvas_size[1], shot_type, cam_motion,
                                 t, dur, (sx, sy), (face_x, face_y), s_scale, show_actor,
                                 tr_in, tr_out, keep_bboxes=_keep, notes=_crop_notes)
-            for _n in _crop_notes:
-                _parts_n = str(_n).split(":")
-                _lbl = _parts_n[1] if len(_parts_n) > 1 else ""
-                if _lbl:
-                    _append_joint_review_reason(scene, f"crop_excludes_focal:{_lbl}")
+
+            def _crop_label(_reason: str) -> str:
+                _parts = str(_reason).split(":")
+                return _parts[1] if len(_parts) > 1 else ""
+
+            _mid_key = (_solver_fingerprint(scene, dur, canvas_size[0], canvas_size[1]),
+                        tuple(_k["bbox"] for _k in _keep))
+            _mid_labels = _CROP_MID_CACHE.get(_mid_key)
+            if _mid_labels is None:
+                _mid_notes: list[str] = []
+                compute_crop_window(canvas_size[0], canvas_size[1], shot_type, cam_motion,
+                                    dur * 0.5, dur, (sx, sy), (face_x, face_y), s_scale, show_actor,
+                                    tr_in, tr_out, keep_bboxes=_keep, notes=_mid_notes)
+                _mid_labels = frozenset(_crop_label(_n) for _n in _mid_notes) - {""}
+                if len(_CROP_MID_CACHE) > 32:
+                    _CROP_MID_CACHE.clear()
+                _CROP_MID_CACHE[_mid_key] = _mid_labels
+            _cur_labels = {_crop_label(_n) for _n in _crop_notes} - {""}
+            for _lbl in sorted(_mid_labels):
+                _append_joint_review_reason(scene, f"crop_excludes_focal:{_lbl}")
+            for _lbl in sorted(_cur_labels - set(_mid_labels)):
+                _append_joint_review_reason(scene, f"crop_excludes_focal_edge:{_lbl}")
     except Exception:
         pass
 

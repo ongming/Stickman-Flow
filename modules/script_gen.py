@@ -158,6 +158,8 @@ _PROP_HINT_RULES = [
 
 def _infer_dynamic_scene_props(scene: dict) -> list[dict]:
     """Synthesize contextual floating/depth props only when physically coherent (never in organs/barren closeups)."""
+    if scene.get("_plan_no_props") or scene.get("_plan_no_gfx"):
+        return []
     if isinstance(scene.get("scene_props"), list) and len(scene["scene_props"]) > 0:
         return scene["scene_props"]
     theme = str(scene.get("world_theme") or "").lower()
@@ -207,7 +209,180 @@ def _is_actor_flight(text_low: str) -> bool:
         return False
     return has_kw(low, ("fly up", "soar", "levitate", "superman fly", "bay vút",
                         "bay lên trời", "đang bay", "bay lên", "bay qua",
-                        "bay lượn", "cất cánh", "flying", "take off"))
+                        "bay lượn", "cất cánh", "flying", "take off",
+                        "take flight", "gliding"))
+
+
+# Plan-apply (R5-E): phrases that explicitly hide the actor in a camera-plan
+# block or a director cue. Shared by parse_director_cues_from_script and
+# apply_camera_plan_to_scenes so both paths agree. Deliberately NOT
+# including bare "không người" (it also appears in "xe không người lái",
+# driverless vehicles, where the actor must stay visible).
+_ACTOR_HIDE_PHRASES = (
+    "ẩn nhân vật", "hide character", "no character", "trống rỗng không có người",
+    "no actor", "không nhân vật", "không có nhân vật", "without character",
+    "without any character", "hide actor", "actor absent", "no stickman",
+    "không chèn nhân vật", "ẩn người", "character hidden",
+    "no person in frame", "empty of people", "không chèn người",
+)
+
+# Plan-apply (R5-E): environment vocabulary for camera-plan blocks only
+# (VI + EN, most specific first). A plan block is the newest explicit
+# intent, so a match here beats any narration-derived theme lock.
+# Ordered so a more specific location wins over a generic backdrop:
+# dive/space/water/forest/desert/rooms first, street/sky last.
+_PLAN_ENV_RULES = (
+    ("outer_space", ("outer space", "in space", "ngoài không gian", "in orbit", "vũ trụ bao la")),
+    ("underwater_ocean", ("underwater", "dưới nước", "đáy biển", "under the water",
+                          "beneath the water", "dưới mặt nước", "đáy hồ", "under the sea",
+                          "beneath the sea", "ocean depths", "deep ocean", "seabed",
+                          "dưới đáy biển", "dưới đáy hồ")),
+    ("forest_jungle", ("forest", "jungle", "rừng rậm", "rừng", "rainforest")),
+    ("desert_heat", ("desert", "sa mạc", "sand dunes", "đụn cát", "cactus desert")),
+    ("nature_park", ("nature park", "công viên", "green park", "public park",
+                     "nature reserve", "meadow", "đồng cỏ")),
+    ("work_office", ("work office", "office", "văn phòng", "workplace", "bàn làm việc",
+                     "computer desk", "boardroom")),
+    ("science_lab", ("science lab", "laboratory", "phòng thí nghiệm", "microscope lab")),
+    ("hospital_room", ("hospital", "bệnh viện", "emergency room", "clinic")),
+    ("school_classroom", ("classroom", "lớp học", "school", "trường học", "chalkboard")),
+    ("bedroom_night", ("bedroom", "phòng ngủ", "bedroom night")),
+    ("living_room", ("living room", "phòng khách")),
+    ("kitchen_fridge", ("kitchen", "nhà bếp", "fridge")),
+    ("dining_room", ("dining room", "phòng ăn", "dinner table")),
+    ("gym_fitness", ("gym", "phòng tập", "workout room")),
+    ("subway_train", ("subway", "tàu điện ngầm", "metro station", "train station")),
+    ("rooftop_skyline", ("rooftop", "sân thượng", "skyscraper roof")),
+    ("volcano_lava", ("volcano", "núi lửa", "lava", "dung nham", "magma")),
+    ("arctic_snow", ("arctic", "bắc cực", "glacier", "blizzard", "bão tuyết", "ice field")),
+    ("ancient_ruins", ("ancient ruins", "pyramid", "kim tự tháp", "ancient temple",
+                       "castle", "lâu đài", "medieval")),
+    ("steampunk_city", ("steampunk", "thành phố hơi nước", "steam city")),
+    ("cyberpunk_alley", ("cyberpunk", "neon alley", "hẻm neon")),
+    ("underground_bunker", ("underground bunker", "bunker", "hầm trú ẩn", "underground tunnel",
+                            "tunnel", "đường hầm", "cave", "hang động")),
+    ("bank_vault", ("bank vault", "két sắt", "bank")),
+    ("courtroom_trial", ("courtroom", "tòa án", "court trial")),
+    ("airplane_cabin", ("airplane cabin", "khoang máy bay", "passenger cabin")),
+    ("server_datacenter", ("data center", "server room", "trung tâm dữ liệu")),
+    ("haunted_mansion", ("haunted mansion", "mansion", "biệt thự ma", "haunted house")),
+    ("bathroom_mirror", ("bathroom", "phòng tắm", "nhà vệ sinh")),
+    ("bathroom_bathtub", ("bathtub", "bồn tắm")),
+    ("swimming_pool", ("swimming pool", "hồ bơi", "bể bơi")),
+    ("flooded_room", ("flooded room", "phòng ngập", "flooded house")),
+    ("elevator_cabin", ("elevator", "thang máy")),
+    ("supermarket_pizza", ("supermarket", "siêu thị", "grocery store")),
+    ("city_street", ("city street", "street", "downtown", "đường phố", "thành phố",
+                     "sidewalk", "urban street", "con phố", "ngoài phố", "trên phố",
+                     "city road", "rubble street")),
+    ("sky_clouds", ("sky clouds", "in the sky", "among the clouds", "trên bầu trời",
+                    "giữa mây", "bầu trời", "clouds", "cloudy sky", "open sky")),
+)
+
+_PLAN_DIVE_CUES = (
+    "zoom xuyên", "dive_head", "dive_chest", "dive_stomach", "dive_skin_micro",
+    "dive into", "into the brain", "into the chest", "into the stomach",
+    "microscopic", "vi mô", "pull_out_body", "lùi ra ngoài cơ thể",
+)
+
+# Framing / motion cue words used only to detect that a plan block
+# explicitly stated a shot or a camera motion (so the plan value can be
+# locked even when it happens to equal the stale value).
+_PLAN_FRAMING_CUES = (
+    "siêu cận", "extreme close", "macro eye", "đôi mắt", "qua vai", "sau lưng",
+    "over-the-shoulder", "over the shoulder", "ots", "ngược sáng", "bóng đen",
+    "silhouette", "backlit", "lệch trái", "bên trái 1/3", "left 1/3",
+    "rule_thirds_left", "thirds left", "lệch phải", "bên phải 1/3", "right 1/3",
+    "rule_thirds_right", "thirds right", "sát đất", "worm", "dưới đất ngước",
+    "góc thấp", "ngước lên", "low angle", "low-angle", "tít trên cao", "bird",
+    "overhead", "top-down", "từ trên cao", "góc cao", "nhìn xuống", "high angle",
+    "high-angle", "bám theo", "bám ngang", "tracking", "di chuyển a->b", "follows",
+    "nghiêng kịch tính", "dutch", "cận mặt", "cận cảnh", "close-up", "closeup",
+    "toàn cảnh", "wide", "mở rộng bối cảnh", "establishing", "trung cảnh",
+    "medium", "waist-up", "aerial", "bird-eye", "bird's-eye", "birdseye",
+)
+_PLAN_MOTION_CUES = (
+    "giật cận mặt", "snap zoom", "face_snap", "crash zoom", "phóng nhanh",
+    "zoom_in_fast", "whip zoom", "lùi gấp", "zoom_out_fast", "kéo lùi",
+    "pull-out", "zoom out", "mở rộng", "2 nhịp", "double punch", "stepped",
+    "đứng hình", "freeze", "rung chấn", "shake", "rung mạnh", "lia máy",
+    "lia trái", "pan left", "lia phải", "pan right", "cầm tay", "handheld",
+    "zoom mượt", "push-in", "zoom in", "slow zoom", "zoom chậm",
+)
+
+# Plan-apply (R5-E): explicit no-prop / no-graphics spellings in a plan
+# block, plus `prop:` / `gfx:` value forms. "none"/"no"/"off" values
+# suppress; any other value is recorded as a request for downstream
+# stages (it is NOT silently invented into an asset here).
+_PLAN_NO_PROP_PHRASES = (
+    "prop:none", "props:none", "prop: none", "props: none", "prop:no", "gfx:none",
+    "gfx: none", "graphics:none", "graphics: none", "no props", "no gfx",
+    "no graphics", "without props", "without gfx", "không đạo cụ",
+    "không có đạo cụ", "không hiệu ứng", "no prop", "prop: off", "gfx: off",
+    "props: no", "gfx: no",
+)
+
+
+def _extract_plan_action(raw_block: str) -> Optional[str]:
+    """Extract the @action line of one camera-plan block, if any.
+
+    The @action line is the shot's explicit staging direction; it must
+    never stay mixed into the director cue / narration. Returns the
+    action text in the block's original casing, or None.
+    """
+    if not raw_block:
+        return None
+    m = re.search(r"@action\s*:\s*([^\n]+)", str(raw_block), flags=re.IGNORECASE)
+    if not m:
+        m = re.search(r"(?:^|\n)\s*action\s*:\s*([^\n]+)", str(raw_block), flags=re.IGNORECASE)
+    if not m:
+        m = re.search(r"(?:^|\n)\s*hành động\s*:\s*([^\n]+)", str(raw_block), flags=re.IGNORECASE)
+    if not m:
+        return None
+    txt = m.group(1).strip()
+    return txt or None
+
+
+def _parse_plan_env(block_low: str) -> Optional[str]:
+    """Map one lowercased plan block to a world_theme, or None when the
+    block names no environment (the existing theme is then kept)."""
+    from modules.foreground_rig import has_kw
+
+    if not block_low:
+        return None
+    if any(k in block_low for k in _PLAN_DIVE_CUES):
+        return None
+    for theme, kws in _PLAN_ENV_RULES:
+        if has_kw(block_low, kws):
+            return theme
+    return None
+
+
+def _parse_plan_prop_gfx(block_low: str) -> tuple[bool, bool, list[str]]:
+    """Parse prop:/gfx: directives in one lowercased plan block.
+
+    Returns (no_props, no_gfx, requests). A `prop:`/`gfx:` value of
+    none/no/off (or a "no props"/"no gfx" phrase) suppresses scene
+    props/GFX; any other value is returned as a request string.
+    """
+    if not block_low:
+        return False, False, []
+    _gfx_phrases = ("gfx", "graphics", "hiệu ứng")
+    no_props = any(p in block_low for p in _PLAN_NO_PROP_PHRASES if not any(g in p for g in _gfx_phrases))
+    no_gfx = any(p in block_low for p in _PLAN_NO_PROP_PHRASES if any(g in p for g in _gfx_phrases))
+    requests: list[str] = []
+    for m in re.finditer(r"\b(?:prop|props|gfx|graphics)\s*:\s*([a-z0-9_][a-z0-9_ \-/]{0,30})", block_low):
+        val = m.group(1).strip().strip(",;")
+        if val in ("none", "no", "off", "empty", "nil"):
+            if m.group(0).startswith(("gfx", "graphics")):
+                no_gfx = True
+            else:
+                no_props = True
+        elif val:
+            requests.append(val)
+    return no_props, no_gfx, requests
+
+
 
 
 _ACTION_CHOREOGRAPHY_RULES = (
@@ -220,22 +395,22 @@ _ACTION_CHOREOGRAPHY_RULES = (
     ("walk_stagger", ("stagger", "stumble", "lảo đảo", "loạng choạng", "chao đảo", "bước đi lảo đảo")),
     ("walk_sneak", ("tiptoe", "sneak", "sneaking", "creep", "stealth", "rón rén", "lén lút", "lom khom", "bước khẽ")),
     ("walk_casual", ("walk", "walking", "stroll", "stride", "footstep", "step forward", "đi bộ", "dạo bước", "bước đi", "tản bộ")),
-    ("run_fast", ("sprint", "running", "dash", "chase", "chasing", "flee", "chạy nước rút", "chạy thục mạng", "chạy trốn", "đang chạy", "phi như bay")),
+    ("run_fast", ("sprint", "running", "run", "runs", "ran", "run fast", "running fast", "dash", "chase", "chasing", "flee", "chạy nước rút", "chạy thục mạng", "chạy trốn", "đang chạy", "phi như bay")),
     ("pose_arms_crossed", ("arms crossed", "cross arms", "cool pose", "khoanh tay", "tạo dáng ngầu", "tư thế tự tin")),
     ("pose_victory_v", ("victory pose", "peace sign", "strike a pose", "tạo dáng chữ v", "giơ tay chữ v", "pose ăn mừng", "chữ v")),
     ("jump_leap", ("leap", "jump over", "vault", "high jump", "nhảy vọt", "nhảy qua", "bật nhảy cao", "nhảy lên")),
     ("celebrate_jump", ("celebrate", "victory jump", "ăn mừng", "nhảy cẫng", "sung sướng")),
-    ("shock_jump", ("startle", "shock jump", "fright", "giật mình", "giật nảy", "hốt hoảng nhảy dựng", "giật mình ôm đầu")),
+    ("shock_jump", ("startle", "startled", "shocked", "shock jump", "fright", "giật mình", "giật nảy", "hốt hoảng nhảy dựng", "giật mình ôm đầu")),
     ("climb_ladder", ("climb", "climbing", "scale the wall", "leo trèo", "leo lên", "bám vách", "leo cầu thang")),
     ("crawl_ground", ("crawl", "crawling", "bò trườn", "bò sát đất", "bò lết", "lết trên sàn", "lết trên nền", "đang bò")),
-    ("slump_desk", ("slump", "face down on desk", "gục mặt xuống bàn", "gục lên bàn", "gục đầu trên bàn")),
+    ("slump_desk", ("slump", "slumped", "slumped over", "slump over", "face down on desk", "gục mặt xuống bàn", "gục lên bàn", "gục đầu trên bàn", "gục đầu", "gục xuống", "gục mặt", "ngồi gục", "ngồi gục đầu", "ngồi gục xuống", "sit slumped", "slumped sitting")),
     ("lie_flat_floor", ("lie motionless", "lying on the floor", "nằm bất động", "nằm dưới sàn", "nằm gục dưới sàn", "nằm bệt", "hơi thở cuối")),
     ("kneel_plead", ("kneel", "on knees", "plead", "begging", "quỳ gối", "quỳ sụp", "quỳ xuống", "van xin", "khuỵu xuống van")),
     ("sit_think", ("sit down", "sitting", "think", "ponder", "chin rest", "ngồi xuống", "đang ngồi", "ngồi suy tư", "ngồi chống cằm", "suy nghĩ", "ngồi", "seated")),
     ("dodge_lean", ("dodge", "matrix", "lean back", "evade", "né đòn", "ngả người né", "né tránh")),
     ("kick_attack", ("kick", "high kick", "karate", "martial", "tung cú đá", "đá vung chân", "đá bay")),
     ("punch_combo", ("punch", "boxing", "fight", "combo", "tung cú đấm", "đấm liên hoàn", "ra đòn đấm")),
-    ("fly_sky", ("fly up", "soar", "levitate", "superman fly", "bay vút", "bay lên trời", "đang bay", "bay lên", "bay qua", "bay lượn", "cất cánh", "flying", "take off")),
+    ("fly_sky", ("fly up", "soar", "levitate", "superman fly", "bay vút", "bay lên trời", "đang bay", "bay lên", "bay qua", "bay lượn", "cất cánh", "flying", "take off", "take flight", "gliding")),
     ("float_panic", ("zero gravity", "weightless", "floating panic", "lơ lửng", "không trọng lực")),
     ("swim_tread", ("swim", "drowning", "treading water", "đang bơi", "đạp nước", "vùng vẫy dưới nước", "bơi", "swimming")),
     ("faint_flat", ("faint", "pass out", "collapse flat", "ngất xỉu", "xỉu ngang", "bất tỉnh", "ngã quỵ")),
@@ -281,14 +456,27 @@ def resolve_action_from_description(
     """
     from modules.foreground_rig import has_kw
 
-    def _first_match(text_low: str) -> Optional[str]:
+    def _first_match(text_low: str, actor_centric: bool = False) -> Optional[str]:
         for anim_key, kws in _ACTION_CHOREOGRAPHY_RULES:
             # Fidelity: debris/object flight ("flying rocks", "đất đá bay
             # tứ tung", "hòn đảo bay lên trời") must not become fly_sky for
             # the actor; later rules (e.g. shield_duck) then win the shot.
             # Likewise, hovering objects must not become float_panic.
-            if anim_key == "fly_sky" and not _is_actor_flight(text_low):
-                continue
+            if anim_key == "fly_sky":
+                # An @action line IS an actor direction, so bare actor
+                # verbs ("fly", "glide", bare "bay") count there — the
+                # debris / machine exclusions still apply. In free
+                # prose the strict _is_actor_flight gate stays.
+                if actor_centric:
+                    if _DEBRIS_FLIGHT_RE.search(text_low) or _OBJECT_HOVER_RE.search(text_low):
+                        continue
+                    if has_kw(text_low, ("máy bay", "airplane", "tàu bay", "butterfly", "firefly")):
+                        continue
+                    if has_kw(text_low, kws + ("fly", "glide", "bay", "soar")):
+                        return anim_key
+                    continue
+                if not _is_actor_flight(text_low):
+                    continue
             if anim_key == "float_panic" and _OBJECT_HOVER_RE.search(text_low):
                 continue
             if has_kw(text_low, kws):
@@ -301,7 +489,7 @@ def resolve_action_from_description(
     matched_anim = None
     act_low = str(action_text or "").strip().lower()
     if act_low:
-        matched_anim = _first_match(act_low)
+        matched_anim = _first_match(act_low, actor_centric=True)
     if matched_anim is None:
         matched_anim = _first_match(low)
     if matched_anim is None:
@@ -370,7 +558,7 @@ def parse_director_cues_from_script(scene: dict, index: int = 0) -> dict:
     low = txt.lower()
 
     # 1. Explicit actor hide / silhouette / facing
-    if has_kw(low, ("ẩn nhân vật", "hide character", "no character", "trống rỗng không có người")):
+    if has_kw(low, _ACTOR_HIDE_PHRASES):
         scene["actor_mode"] = "hidden"
         scene["stickman_anim"] = "none"
         scene["_locked_actor"] = True
@@ -381,8 +569,13 @@ def parse_director_cues_from_script(scene: dict, index: int = 0) -> dict:
         scene["_locked_mood"] = True
         scene["lighting_mood"] = "backlit_nightmare"
 
-    # 2. Explicit world_theme cues (indoor rooms vs organs)
-    if has_kw(low, ("zoom xuyên đầu", "vào não", "bộ não", "tế bào thần kinh", "nơ-ron", "dopamine", "inside brain")):
+    # 2. Explicit world_theme cues (indoor rooms vs organs).
+    # Plan-apply (R5-E): a theme locked by an explicit camera plan
+    # (_plan_locked_theme) is the newest intent — narration-derived
+    # cues must never re-derive it on a later pass.
+    if scene.get("_plan_locked_theme"):
+        pass
+    elif has_kw(low, ("zoom xuyên đầu", "vào não", "bộ não", "tế bào thần kinh", "nơ-ron", "dopamine", "inside brain")):
         scene["world_theme"] = "inside_brain"
         scene["_locked_theme"] = True
         scene.setdefault("actor_mode", "hidden")
@@ -415,6 +608,23 @@ def parse_director_cues_from_script(scene: dict, index: int = 0) -> dict:
         scene["_locked_theme"] = True
     elif has_kw(low, ("sa mạc", "nứt nẻ", "desert", "cái nắng gắt")):
         scene["world_theme"] = "desert_heat"
+        scene["_locked_theme"] = True
+    # Plan-apply (R5-E): explicit environment cues the fixed set above
+    # missed — underwater, a park, and open sky. Compound phrases only,
+    # so a passing mention ("cloudy" weather over a street) does not
+    # lock the theme on its own; the camera-plan path re-asserts its
+    # own parse after this function anyway.
+    elif has_kw(low, ("underwater", "dưới nước", "đáy biển", "under the water", "beneath the water", "dưới mặt nước", "đáy hồ", "dưới đáy biển")):
+        # No lock here, deliberately (P5 guard): a dive scene must
+        # stay underwater even when the narration mentions the shore,
+        # and the coastal branch below must not lock it either. The
+        # camera-plan path locks its own parse separately.
+        scene["world_theme"] = "underwater_ocean"
+    elif has_kw(low, ("nature park", "công viên", "green park", "public park", "nature reserve")):
+        scene["world_theme"] = "nature_park"
+        scene["_locked_theme"] = True
+    elif has_kw(low, ("sky clouds", "in the sky", "among the clouds", "trên bầu trời", "giữa mây", "bầu trời")):
+        scene["world_theme"] = "sky_clouds"
         scene["_locked_theme"] = True
     # Coastal: lock ONLY on explicit shore/island/cliff phrases (a vague "sea"
     # or "sand" mention must not lock), and never for underwater scenes —
@@ -498,15 +708,20 @@ def parse_director_cues_from_script(scene: dict, index: int = 0) -> dict:
         scene["transition_in"] = "pull_out_body"
         scene["camera_motion"] = "zoom_out_fast"
 
-    if has_kw(low, ("quay vòng chóng mặt", "quay vòng")):
-        scene["camera_motion"] = "handheld_cinematic"
-    elif has_kw(low, ("zoom chậm", "slow zoom")):
-        scene["camera_motion"] = "zoom_in"
-    elif has_kw(low, ("rung nhẹ", "nhịp thở nặng nề", "nhịp thở yếu", "hơi thở cuối")):
-        scene["camera_motion"] = "shake"
+    # Plan-apply (R5-E): a camera motion locked by an explicit plan is
+    # not re-derived from narration cues.
+    if not scene.get("_plan_locked_motion"):
+        if has_kw(low, ("quay vòng chóng mặt", "quay vòng")):
+            scene["camera_motion"] = "handheld_cinematic"
+        elif has_kw(low, ("zoom chậm", "slow zoom")):
+            scene["camera_motion"] = "zoom_in"
+        elif has_kw(low, ("rung nhẹ", "nhịp thở nặng nề", "nhịp thở yếu", "hơi thở cuối")):
+            scene["camera_motion"] = "shake"
 
     # 6. Action / Pose matching (when actor is visible)
-    if not scene.get("_locked_actor") and scene.get("stickman_anim") != "none":
+    # Plan-apply (R5-E): a choreography locked by an explicit @action
+    # is not re-derived from the narration on a later pass.
+    if not scene.get("_plan_locked_anim") and not scene.get("_locked_actor") and scene.get("stickman_anim") != "none":
         choreo = resolve_action_from_description(txt, current_anim=scene.get("stickman_anim"), index=index, action_text=act_desc)
         if choreo.get("stickman_anim") and choreo["stickman_anim"] != "idle_breathe":
             scene["stickman_anim"] = choreo["stickman_anim"]
@@ -552,7 +767,7 @@ def auto_direct_cameras(scenes: list[dict]) -> list[dict]:
         bg_desc = str(sc.get("bg_description") or "")
         full_txt = f"{narr} {bg_desc}"
         anim = str(sc.get("stickman_anim") or "")
-        if i > 0 and anim and anim != "none" and anim == scenes[i - 1].get("stickman_anim"):
+        if i > 0 and anim and anim != "none" and anim == scenes[i - 1].get("stickman_anim") and not sc.get("_plan_locked_anim"):
             _ANIM_ALTS = {
                 "shock_jump": ("shiver_freeze", "dodge_lean", "panic_wave", "shield_duck", "mind_blown"),
                 "panic_wave": ("shock_jump", "dodge_lean", "shiver_freeze", "shield_duck"),
@@ -570,7 +785,7 @@ def auto_direct_cameras(scenes: list[dict]) -> list[dict]:
             if i > 0 and cand_shot == scenes[i - 1].get("shot_type"):
                 cand_shot = shot_rot[(i + 1) % len(shot_rot)]
             sc["shot_type"] = cand_shot
-        if not sc.get("camera_motion") or sc.get("camera_motion") == "auto" or (i > 0 and sc.get("camera_motion") == scenes[i - 1].get("camera_motion")):
+        if not sc.get("_plan_locked_motion") and (not sc.get("camera_motion") or sc.get("camera_motion") == "auto" or (i > 0 and sc.get("camera_motion") == scenes[i - 1].get("camera_motion"))):
             cand_mot = mot_rot[i % len(mot_rot)] if i > 0 else "face_snap_zoom"
             if i > 0 and cand_mot == scenes[i - 1].get("camera_motion"):
                 cand_mot = mot_rot[(i + 1) % len(mot_rot)]
@@ -601,7 +816,7 @@ def auto_direct_cameras(scenes: list[dict]) -> list[dict]:
                     matched_organ, matched_dive = org_theme, dive_tr
                     break
 
-        if matched_organ:
+        if matched_organ and not sc.get("_plan_locked_theme"):
             sc["world_theme"] = matched_organ
             sc["actor_mode"] = "hidden" if str(sc.get("actor_mode") or "auto") == "auto" else sc.get("actor_mode")
             sc["transition_in"] = matched_dive
@@ -1120,32 +1335,822 @@ def parse_shot_intent(block_text: str, shot_type: Optional[str] = None) -> dict:
     return {"subject": subject, "framing": framing, "mood": mood, "hero_prop": hero_prop, "fx": fx}
 
 
+# ── Golden-shot vocabulary map (R6 §9) ──────────────────────────────
+# The Earth S02 golden example uses TARGET vocabulary that is NOT
+# all present in code enums (R5-B §4: no closed enum for movement /
+# physics / FX in character_director). Each golden value below maps
+# to the existing code value, or is recorded as NEW_ENUM_NEEDED with
+# validation. Golden strings are NEVER treated as valid enums:
+# validate_shot_spec rejects them (pinned in probes/r5E_pins.py).
+# Format: golden value -> (code value or None, status, evidence).
+GOLDEN_VALUE_MAP = {
+    "fly_forward_east": (
+        "fly_sky",
+        "MAPS_TO",
+        "ANIM_PRESETS preset; pose family locomotion_fast in "
+        "character_director._ACTION_POSE_FAMILIES; eastward = facing "
+        "side_right + x 0.30->0.85; horizontal body is rig keyframe "
+        "data, no spec field.",
+    ),
+    "violent_impact": (
+        "heavy_crash",
+        "MAPS_TO + NEW_ENUM_NEEDED",
+        "WORLD_PHYSICS has heavy_crash (cartoon_engine physics "
+        "branch); violent_impact itself is not a physics enum value.",
+    ),
+    "whip_pan_right": (
+        "whip_pan_right (transition)",
+        "EXISTS_AS_TRANSITION + NEW_ENUM_NEEDED",
+        "Transition values (tr_rot) include whip_pan_right; it is "
+        "NOT in CAMERA_MOTIONS (12 values, R6-LIB manifest). R6-LIB: "
+        "add as a validated movement OR compose pan_right + shake "
+        "with a recorded decision — not equivalent to plain "
+        "pan_right. Composite decision recorded here: a single "
+        "camera_motion cannot hold whip pan + crash zoom, so the "
+        "golden camera keeps crash_zoom_in and drops whip pan.",
+    ),
+    "crash_zoom_in": (
+        "zoom_in_fast",
+        "MAPS_TO",
+        "CAMERA_MOTIONS value, labelled 'Crash Zoom' "
+        "(CAMERA_MOTION_LABELS).",
+    ),
+    "amber_panic": ("amber_panic", "EXISTS", "Palette enum value."),
+    "amber_warning_strobe": (
+        None,
+        "NEW_ENUM_NEEDED",
+        "Golden LIGHT: 'harsh amber warning strobe from the right'. "
+        "No LIGHTING_MOODS value matches (R6-LIB manifest, "
+        "golden_s02_coverage LIGHT item: GAP enum + FX). Do NOT "
+        "silently substitute red_emergency (red, not amber) or "
+        "golden_sunset: the pipeline fills default day_sunny, "
+        "which is recorded as a default, never as the golden light.",
+    ),
+    "speed_lines": (
+        "speed_lines (rig fx)",
+        "EXISTS_IN_RIG_FX_ONLY",
+        "stickman_rig fx vocabulary (speed_lines / speed_lines_up / "
+        "speed_lines_fall); absent from camera_fx / shot_spec fx "
+        "enum -> NEW_ENUM_NEEDED for spec fx[]. R6-LIB checked the "
+        "_fx_fragment tokens only (none there); the rig-fx "
+        "vocabulary is separate — R6 must decide which vocabulary "
+        "spec fx[] means.",
+    ),
+    "impact_shake": (
+        None,
+        "NEW_ENUM_NEEDED",
+        "Closest in code: camera_motion 'shake' + camera_fx "
+        "'impact_flash'. No impact_shake fx value exists.",
+    ),
+    "motion_blur_background": (
+        None,
+        "NEW_ENUM_NEEDED",
+        "Only a GaussianBlur implementation detail in cartoon_engine; "
+        "no motion-blur enum value exists.",
+    ),
+    "shocked": (
+        "shocked (brow_mode)",
+        "EXISTS_AS_BROW_MODE",
+        "stickman_rig brow_mode set: neutral|shocked|worried|angry|"
+        "happy. Spec expression enum candidate; R6 to confirm.",
+    ),
+    "rule_thirds_left": ("rule_thirds_left", "EXISTS", "SHOT_TYPES value."),
+    "prop_none_golden": (
+        "no rig attachment / hand_dynamic",
+        "MAPS_TO (different sense)",
+        "Golden 'prop: none' means NO HELD PROP (debris stays as "
+        "scene objects). It is NOT the R5-E bare 'prop:none' "
+        "directive (S01), which suppresses overlays/GFX.",
+    ),
+}
+
+
+def golden_value_status(value: str) -> tuple[Optional[str], str, str]:
+    """(code value, status, evidence) for one golden vocabulary value."""
+    return GOLDEN_VALUE_MAP.get(str(value), (None, "UNKNOWN_GOLDEN_VALUE", "not in the golden map"))
+
+
+def _extract_action_coords(action_text: str) -> dict:
+    """Explicit x/y numbers written in an @action line.
+
+    The storyboard prompt's choreography rule already writes
+    positions as 'from x 0.22 to x 0.78' / 'y 0.26->0.76' style.
+    First x -> stickman_x, second x -> stickman_end_x; same for y.
+    Clamped to the 0.15-0.85 field contract. Explicit numbers win
+    over choreography defaults (they are the plan's own numbers).
+    """
+    out: dict = {}
+    xs = [float(m.group(1)) for m in re.finditer(r"\bx\s*[=: ]\s*(0\.\d+|1\.0)\b", str(action_text or ""), flags=re.IGNORECASE)]
+    ys = [float(m.group(1)) for m in re.finditer(r"\by\s*[=: ]\s*(0\.\d+|1\.0)\b", str(action_text or ""), flags=re.IGNORECASE)]
+    if xs:
+        out["stickman_x"] = max(0.15, min(0.85, xs[0]))
+    if len(xs) > 1:
+        out["stickman_end_x"] = max(0.15, min(0.85, xs[1]))
+    if ys:
+        out["stickman_y"] = max(0.15, min(0.85, ys[0]))
+    if len(ys) > 1:
+        out["stickman_end_y"] = max(0.15, min(0.85, ys[1]))
+    return out
+
+
+# Machine-readable per-shot spec: the ONLY source of truth for drawing.
+# `narration` is spoken-only and is NEVER read here. Every enum below
+# is copied from existing code — nothing invented. Values with no
+# counterpart in code are recorded as "chưa có" (see validate notes):
+#  - character.action verb enum: ANIM_PRESETS keys in
+#    modules/stickman_rig.py (via STICKMAN_ANIMS + "none"), 50 values.
+#  - camera.framing: SHOT_TYPES; camera.movement: CAMERA_MOTIONS;
+#    theme.family: WORLD_THEMES; physics: WORLD_PHYSICS (all above).
+#  - theme.light keys: LIGHTING_MOODS in modules/svg_vector_engine.py.
+#  - theme.palette: color_palette values in the storyboard prompt /
+#    cinema_arc in _apply_continuity_rules (cyber_magenta: arc only).
+#  - fx: camera_fx values in auto_direct_cameras / generate_storyboard
+#    plus "none" (the code-wide no-value token).
+#  - character.facing: facing values validated in generate_storyboard
+#    ("auto" = unset, as in code).
+#  - objects.layer: scene_objects layer values in the storyboard
+#    prompt (foreground/midground/background/sky).
+#  - objects.slot: focal-prop slots in generate_storyboard, or an
+#    {"x","y"} normalised-coordinate dict (solver system in code).
+#  - character.expression: CHƯA CÓ enum riêng trong code — only
+#    eye_state values ("bloodshot", "eye_bags", "closed_tight") set in
+#    parse_director_cues_from_script. Any other expression value is
+#    flagged and stripped, never guessed.
+#  - camera.zoom (number): CHƯA CÓ field số riêng trong code (zoom
+#    only lives inside solver metrics). None is always accepted and
+#    never flagged; a supplied number is accepted as-is.
+SHOT_SPEC_LAYERS = ("foreground", "midground", "background", "sky")
+SHOT_SPEC_SLOTS = (
+    "left_floor", "right_floor", "center_back",
+    "back_wall_left", "back_wall_right", "ceiling_center",
+)
+SHOT_SPEC_PALETTES = (
+    "midnight_indigo", "crimson_noir", "frost_cyan", "shadow_violet",
+    "amber_panic", "pitch_black_red", "emerald_toxic", "golden_cinema",
+    "cyber_magenta",
+)
+SHOT_SPEC_EXPRESSIONS = (
+    # eye_state values set in parse_director_cues_from_script, plus
+    # the brow_mode vocabulary in modules/stickman_rig.py
+    # ("neutral | shocked | worried | angry | happy"). No dedicated
+    # expression enum exists in code (R5-B §4); R6 must confirm
+    # which vocabulary the spec field means.
+    "bloodshot", "eye_bags", "closed_tight",
+    "neutral", "shocked", "worried", "angry", "happy",
+)
+SHOT_SPEC_FX = (
+    "impact_flash", "radial_burst", "vignette_focus", "rgb_glitch",
+    "cinema_bars", "auto", "none",
+)
+SHOT_SPEC_FACINGS = ("front", "side_right", "side_left", "back_ots", "silhouette", "auto")
+SHOT_SPEC_LIGHTS = (
+    "auto", "day_sunny", "morning_sun", "golden_sunset", "starry_night",
+    "3am_dark", "backlit_nightmare", "cyber_neon", "storm_overcast",
+    "red_emergency",
+)
+# Draw-order weights by layer (ordering only; the depth solver in
+# vòng 6 owns real depth scaling).
+SHOT_SPEC_LAYER_DEPTH = {"sky": 0.1, "background": 0.3, "midground": 0.6, "foreground": 0.9}
+
+# §1b richness floor (chốt, theo cấu trúc 5 lớp đã quan sát live):
+# foreground ≥3, midground ≥3 vật cụ thể có slot + scale; background
+# ≥1 vật có depth; LIGHT + PALETTE phải đủ. Không hạ sàn nếu chưa có
+# bằng chứng. The floor locks the CURRENT rich format: it only runs
+# on structured descriptions carrying FOREGROUND:/MIDGROUND:/
+# BACKGROUND: markers. Unstructured legacy prose is not judged here
+# (R6 composer scope) — and no default object is ever invented to
+# pad a thin description.
+RICHNESS_FLOOR = {"foreground": 3, "midground": 3, "background": 1}
+
+
+def _norm_bg_name(text: str) -> str:
+    """Normalise a bg chunk / asset name for segment-text matching."""
+    t = str(text or "").lower().replace("_", " ").replace("-", " ")
+    t = re.sub(r"[^a-z0-9à-ỹ ]", " ", t)
+    t = re.sub(r"^(a|an|the)\s+", "", t.strip())
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _parse_bg_segments(bg_description: str) -> dict[str, str]:
+    """Split a structured bg_description into its 5 segment texts.
+
+    Same markers the storyboard prompt mandates
+    (FOREGROUND:/MIDGROUND:/BACKGROUND:/LIGHT:/PALETTE:). Returns
+    {} when no marker is present (unstructured prose).
+    """
+    text = str(bg_description or "")
+    markers = [(m.group(1).lower(), m.start(), m.end())
+               for m in re.finditer(r"(FOREGROUND|MIDGROUND|BACKGROUND|LIGHT|PALETTE)\s*:", text, flags=re.IGNORECASE)]
+    if not markers:
+        return {}
+    segs: dict[str, str] = {}
+    for i, (name, _s, e) in enumerate(markers):
+        end = markers[i + 1][1] if i + 1 < len(markers) else len(text)
+        segs[name] = text[e:end].strip(" .,\n")
+    return segs
+
+
+def _bg_segment_chunks(segment_text: str) -> list[str]:
+    """Comma/and-separated object chunks of one segment."""
+    out: list[str] = []
+    for chunk in re.split(r"[,;]", str(segment_text or "")):
+        for sub in re.split(r"\s+and\s+", chunk, flags=re.IGNORECASE):
+            cleaned = _norm_bg_name(sub)
+            if len(cleaned) >= 3:
+                out.append(cleaned)
+    return out
+
+
+def richness_issues(spec: dict, bg_description: str, *, skip_object_checks: bool = False) -> list[str]:
+    """§1b richness floor, as corrected by the R5-C note (§1b addendum).
+
+    The floor lives ONLY on the declared ``objects[]`` of the spec
+    (contract check (k) semantics): per-layer counts of concrete
+    objects (slot + scale present) vs RICHNESS_FLOOR. Prose is
+    NEVER counted: measuring the floor on bg_description chunks
+    (extract_bg_objects) scored 0/50, including 8/8 MATCH shots
+    (R5-C) — chunk counting and the "asset not named in prose"
+    check are REJECTED and must not be implemented here (theme
+    ambient assets are legitimately unnamed in prose). The only
+    prose-side check is (l): LIGHT/PALETTE segments present and
+    non-generic, plus the spec theme's palette/light filled — and
+    (l) runs ONLY when the description states all three spatial
+    layers. Returns issue strings; [] when the description is
+    unstructured (no segment markers) or the floor is met. Repair
+    is NOT done here: a camera plan cannot supply missing
+    background objects, so thin specs are flagged for needs_review
+    by the caller — never padded with default objects.
+    """
+    issues: list[str] = []
+    if not isinstance(spec, dict):
+        return ["shot_spec: not an object (richness unchecked)"]
+    segs = _parse_bg_segments(bg_description)
+    if not segs:
+        return []
+    # (l) LIGHT/PALETTE — only when all three spatial layers stated.
+    if all(layer in segs for layer in ("foreground", "midground", "background")):
+        light_txt = _norm_bg_name(segs.get("light", ""))
+        if "light" not in segs or not light_txt or light_txt in ("none", "auto", "default", "generic"):
+            issues.append("bg_description.light: missing or generic")
+        pal_txt = _norm_bg_name(segs.get("palette", ""))
+        pal_items = [p.strip() for p in str(segs.get("palette", "")).split(",") if p.strip()]
+        if "palette" not in segs or (len(pal_items) < 2 and len(pal_txt.split()) < 3) or pal_txt in ("none", "auto", "default", "generic"):
+            issues.append("bg_description.palette: missing or generic")
+        theme = spec.get("theme") if isinstance(spec.get("theme"), dict) else {}
+        if theme.get("palette") is None:
+            issues.append("shot_spec.theme.palette: missing (LIGHT/PALETTE must be filled)")
+        if theme.get("light") is None:
+            issues.append("shot_spec.theme.light: missing (LIGHT/PALETTE must be filled)")
+    if skip_object_checks:
+        return issues
+    # (k) floor on declared objects[] only. No prose chunk counts,
+    # no asset-naming checks (R5-C rejected).
+    objs = spec.get("objects") if isinstance(spec.get("objects"), list) else []
+    by_layer: dict[str, list[dict]] = {}
+    for o in objs:
+        if isinstance(o, dict):
+            by_layer.setdefault(str(o.get("layer") or "midground"), []).append(o)
+    for layer, floor in RICHNESS_FLOOR.items():
+        placed = [o for o in by_layer.get(layer, [])
+                  if o.get("slot") is not None and isinstance(o.get("scale"), (int, float))]
+        if len(placed) < floor:
+            issues.append(f"shot_spec.objects[{layer}]: only {len(placed)} concrete object(s) with slot+scale, floor is {floor}")
+    return issues
+
+
+# ── Cinematic scale (§10, user chốt 21:18) ──────────────────────────
+# "Đủ vật" (§1b) is the floor, not the goal. A shot carries the four
+# cinematic qualities of the golden S02 — depth, motion, light,
+# scale — only when the SPEC FIELDS say so. This checker is
+# field-only (no prose, no narration): it flags, never repairs,
+# except that the plan-path builder assigns depth-graded scales
+# (see _shot_spec_objects_from_scene_objects). Proof of the
+# qualities on screen is render + eye scoring only (§8b/§10);
+# this gate only guarantees the spec carries them.
+def cinematic_issues(spec: dict, *, skip_object_checks: bool = False) -> list[str]:
+    """Field-level cinematic-quality gate (§10). Returns issue strings.
+
+    Depth: foreground/midground/background all present, depths
+    ordered by layer. Motion: character displacement, a camera
+    movement, or fx — at least one, from fields only. Light: an
+    explicit LIGHTING_MOODS value (never auto/missing). Scale: the
+    primary object is the largest, and non-primary scales grow
+    with depth. Object checks are skipped when a plan cleared the
+    objects (prop:none/gfx:none) — depth/scale cannot be carried
+    by objects that must not exist.
+    """
+    issues: list[str] = []
+    if not isinstance(spec, dict):
+        return ["cinematic: shot_spec missing"]
+    objs = [o for o in (spec.get("objects") or []) if isinstance(o, dict)]
+    if objs and not skip_object_checks:
+        tiers = {}
+        for o in objs:
+            tiers.setdefault(str(o.get("layer")), []).append(o)
+        present = [t for t in ("foreground", "midground", "background") if t in tiers]
+        if len(present) < 3:
+            issues.append(f"cinematic: depth: only {len(present)} of foreground/midground/background layers present ({','.join(present) or 'none'})")
+        else:
+            depths = {t: [float(o.get("depth")) for o in tiers[t] if isinstance(o.get("depth"), (int, float))] for t in present}
+            if depths.get("background") and depths.get("midground") and max(depths["background"]) >= min(depths["midground"]):
+                issues.append("cinematic: depth: background depth not behind midground depth")
+            if depths.get("midground") and depths.get("foreground") and max(depths["midground"]) >= min(depths["foreground"]):
+                issues.append("cinematic: depth: midground depth not behind foreground depth")
+        primaries = [o for o in objs if o.get("primary") is True]
+        if len(primaries) == 1:
+            scales = [(float(o.get("scale")), o) for o in objs if isinstance(o.get("scale"), (int, float))]
+            if scales and float(primaries[0].get("scale") or 0) < max(s for s, _ in scales):
+                issues.append("cinematic: scale: primary object is not the largest object")
+            rest = sorted(
+                ((float(o.get("depth")), float(o.get("scale"))) for o in objs
+                 if o.get("primary") is not True and isinstance(o.get("depth"), (int, float)) and isinstance(o.get("scale"), (int, float))),
+            )
+            for (d0, s0), (d1, s1) in zip(rest, rest[1:]):
+                if d1 > d0 + 1e-9 and s1 + 1e-9 < s0:
+                    issues.append("cinematic: scale: scale does not grow with depth")
+                    break
+    ch = spec.get("character") if isinstance(spec.get("character"), dict) else {}
+    cam = spec.get("camera") if isinstance(spec.get("camera"), dict) else {}
+    displaced = all(isinstance(ch.get(k), (int, float)) for k in ("start_x", "start_y", "end_x", "end_y")) and (
+        (ch.get("start_x"), ch.get("start_y")) != (ch.get("end_x"), ch.get("end_y")))
+    has_movement = str(cam.get("movement") or "") in CAMERA_MOTIONS
+    has_fx = bool(spec.get("fx"))
+    if not (displaced or has_movement or has_fx):
+        issues.append("cinematic: motion: no motion evidence (character displacement, camera movement, or fx)")
+    theme = spec.get("theme") if isinstance(spec.get("theme"), dict) else {}
+    light = theme.get("light")
+    if light is None or str(light) == "auto":
+        issues.append("cinematic: light: no explicit LIGHT value (auto/missing)")
+    return issues
+
+
+def _match_primary_from_plan_hero(objs: list[dict], hero_prop: str) -> None:
+    """§8 repair (preserve, never invent): if no object carries
+    `primary` yet, the plan block's parsed hero prop (shot_intent,
+    itself parsed from the plan block — never narration) may name
+    exactly one of the objects; that object becomes primary.
+    With no hero match, primary stays unset and validation flags
+    the shot for needs_review."""
+    if not objs or any(o.get("primary") is True for o in objs if isinstance(o, dict)):
+        return
+    hero = _norm_bg_name(hero_prop)
+    if not hero:
+        return
+    matches = [o for o in objs if isinstance(o, dict) and _norm_bg_name(o.get("asset") or "") == hero]
+    if len(matches) == 1:
+        matches[0]["primary"] = True
+
+
+def _shot_spec_flag(scene: dict, issues: list[str]) -> None:
+    """Record unrepairable shot_spec issues without rewriting scene fields.
+
+    Issues live in ``scene["_shot_spec_issues"]`` (deduped, ordered) and
+    set ``needs_review``. They are NEVER written to ``review_reasons``
+    here: build_scene_svg appends gate/drop reasons to an EXISTING
+    review_reasons list during rendering, so creating that list
+    mid-pipeline would make rendering mutate its input scene (phase8
+    no-mutation pin). _materialize_shot_spec_flags — called once, at
+    the flagging choke point at the end of generate_storyboard —
+    is the sole writer of these issues into review_reasons.
+    """
+    if not issues:
+        return
+    scene["needs_review"] = True
+    existing = scene.get("_shot_spec_issues")
+    if not isinstance(existing, list):
+        existing = []
+        scene["_shot_spec_issues"] = existing
+    for iss in issues:
+        if iss not in existing:
+            existing.append(iss)
+
+
+def _materialize_shot_spec_flags(scenes: list[dict]) -> None:
+    """Copy collected _shot_spec_issues into review_reasons (once).
+
+    Called at the end of generate_storyboard, right before the shot
+    contract pass. Idempotent: re-running appends nothing twice.
+    _shot_spec_issues stays in place as the audit trail.
+    """
+    for scene in scenes:
+        issues = scene.get("_shot_spec_issues")
+        if not issues:
+            continue
+        scene["needs_review"] = True
+        reasons = scene.get("review_reasons")
+        if not isinstance(reasons, list):
+            reasons = []
+            scene["review_reasons"] = reasons
+        for iss in issues:
+            if iss not in reasons:
+                reasons.append(iss)
+
+
+def validate_shot_spec(spec) -> tuple[Optional[dict], list[str]]:
+    """Validate one shot_spec dict against enums copied from code.
+
+    Returns (spec, issues). Invalid enum values are KEPT (never
+    silently guessed) and named in `issues`; the only sanitisation
+    is an unknown `character.expression`, which is stripped because
+    no expression enum exists in code. A non-dict spec returns
+    (None, [issue]). Prose fields (narration/title/bg_description)
+    are never read here.
+    """
+    issues: list[str] = []
+    if not isinstance(spec, dict):
+        return None, ["shot_spec: not an object"]
+    out = dict(spec)
+
+    # objects[]
+    objs = spec.get("objects")
+    if objs is None:
+        out["objects"] = []
+        issues.append("shot_spec.objects: missing")
+    elif not isinstance(objs, list):
+        out["objects"] = []
+        issues.append("shot_spec.objects: not a list")
+    else:
+        kept = []
+        for i, o in enumerate(objs):
+            if not isinstance(o, dict) or not str(o.get("asset") or "").strip():
+                issues.append(f"shot_spec.objects[{i}].asset: missing")
+                continue
+            layer = str(o.get("layer") or "")
+            if layer not in SHOT_SPEC_LAYERS:
+                issues.append(f"shot_spec.objects[{i}].layer: {layer!r} not in {SHOT_SPEC_LAYERS}")
+            slot = o.get("slot")
+            if isinstance(slot, dict):
+                if not all(isinstance(slot.get(k), (int, float)) for k in ("x", "y")):
+                    issues.append(f"shot_spec.objects[{i}].slot: coordinate slot needs numeric x/y")
+            elif slot is not None and str(slot) not in SHOT_SPEC_SLOTS:
+                issues.append(f"shot_spec.objects[{i}].slot: {str(slot)!r} not a known slot")
+            sc_val = o.get("scale")
+            if sc_val is not None and (not isinstance(sc_val, (int, float)) or isinstance(sc_val, bool) or sc_val <= 0):
+                issues.append(f"shot_spec.objects[{i}].scale: not a positive number")
+            dep = o.get("depth")
+            if dep is not None and (not isinstance(dep, (int, float)) or isinstance(dep, bool)):
+                issues.append(f"shot_spec.objects[{i}].depth: not a number")
+            # §8: the primary flag encodes the shot's main idea. It is
+            # returned by the AI in JSON and validated here — it is
+            # NEVER inferred from narration at draw time.
+            if "primary" in o and not isinstance(o.get("primary"), bool):
+                issues.append(f"shot_spec.objects[{i}].primary: not a boolean")
+                o = dict(o)
+                o["primary"] = False
+            kept.append(dict(o))
+        out["objects"] = kept
+        if kept:
+            n_primary = sum(1 for o in kept if o.get("primary") is True)
+            if n_primary != 1:
+                issues.append(f"shot_spec.objects: expected exactly 1 primary object, got {n_primary}")
+
+    # character
+    ch = spec.get("character")
+    if not isinstance(ch, dict):
+        out["character"] = {}
+        issues.append("shot_spec.character: missing")
+        ch = {}
+    else:
+        ch = dict(ch)
+        out["character"] = ch
+    act = str(ch.get("action") or "")
+    valid_verbs = set(STICKMAN_ANIMS) | {"none"}
+    if act and act not in valid_verbs:
+        issues.append(f"shot_spec.character.action: {act!r} not a closed verb enum value")
+    if not act:
+        issues.append("shot_spec.character.action: missing")
+    for k in ("start_x", "start_y", "end_x", "end_y"):
+        v = ch.get(k)
+        if v is not None and (not isinstance(v, (int, float)) or isinstance(v, bool) or not 0.0 <= v <= 1.0):
+            issues.append(f"shot_spec.character.{k}: not in 0..1")
+    facing = ch.get("facing")
+    if facing is not None and str(facing) not in SHOT_SPEC_FACINGS:
+        issues.append(f"shot_spec.character.facing: {str(facing)!r} not in {SHOT_SPEC_FACINGS}")
+    expr = ch.get("expression")
+    if expr is not None and str(expr) not in SHOT_SPEC_EXPRESSIONS:
+        issues.append(f"shot_spec.character.expression: {str(expr)!r} has no enum in code (chưa có) — stripped")
+        ch.pop("expression", None)
+
+    # camera
+    cam = spec.get("camera")
+    if not isinstance(cam, dict):
+        out["camera"] = {}
+        issues.append("shot_spec.camera: missing")
+        cam = {}
+    else:
+        cam = dict(cam)
+        out["camera"] = cam
+    framing = str(cam.get("framing") or "")
+    if framing and framing not in SHOT_TYPES:
+        issues.append(f"shot_spec.camera.framing: {framing!r} not in SHOT_TYPES")
+    if not framing:
+        issues.append("shot_spec.camera.framing: missing")
+    movement = str(cam.get("movement") or "")
+    if movement and movement not in CAMERA_MOTIONS:
+        issues.append(f"shot_spec.camera.movement: {movement!r} not in CAMERA_MOTIONS")
+    if not movement:
+        issues.append("shot_spec.camera.movement: missing")
+    zoom = cam.get("zoom")
+    if zoom is not None and (not isinstance(zoom, (int, float)) or isinstance(zoom, bool)):
+        issues.append("shot_spec.camera.zoom: not a number (zoom numeric: chưa có trong code)")
+
+    # theme
+    th = spec.get("theme")
+    if not isinstance(th, dict):
+        out["theme"] = {}
+        issues.append("shot_spec.theme: missing")
+        th = {}
+    else:
+        th = dict(th)
+        out["theme"] = th
+    fam = str(th.get("family") or "")
+    if fam and fam not in WORLD_THEMES:
+        issues.append(f"shot_spec.theme.family: {fam!r} not in WORLD_THEMES")
+    if not fam:
+        issues.append("shot_spec.theme.family: missing")
+    pal = th.get("palette")
+    if pal is not None and str(pal) not in SHOT_SPEC_PALETTES:
+        issues.append(f"shot_spec.theme.palette: {str(pal)!r} not in palette enum")
+    light = th.get("light")
+    if light is not None and str(light) not in SHOT_SPEC_LIGHTS:
+        issues.append(f"shot_spec.theme.light: {str(light)!r} not in LIGHTING_MOODS keys")
+
+    # physics / fx
+    phys = str(spec.get("physics") or "")
+    if phys and phys not in WORLD_PHYSICS:
+        issues.append(f"shot_spec.physics: {phys!r} not in WORLD_PHYSICS")
+    if not phys:
+        issues.append("shot_spec.physics: missing")
+    fx = spec.get("fx")
+    if fx is None:
+        out["fx"] = []
+        issues.append("shot_spec.fx: missing")
+    elif not isinstance(fx, list):
+        out["fx"] = []
+        issues.append("shot_spec.fx: not a list")
+    else:
+        for i, f in enumerate(fx):
+            if str(f) not in SHOT_SPEC_FX:
+                issues.append(f"shot_spec.fx[{i}]: {str(f)!r} not in fx enum")
+        out["fx"] = list(fx)
+    return out, issues
+
+
+def _shot_spec_objects_from_scene_objects(sc: dict) -> list[dict]:
+    """Map the scene's existing scene_objects diagram to spec objects.
+
+    Slot is the object's own normalised coordinates (solver system);
+    depth is the layer draw-order weight; scale is GRADED BY DEPTH
+    (§10: nearer layers read larger — foreground 1.24, midground
+    1.06, background 0.88, sky 0.76), never a flat 1.0, so depth
+    survives in the spec fields even before any composer runs.
+    scene_objects carry w/h fractions, not a scale factor, so the
+    grade is derived from the layer weight alone.
+    """
+    out: list[dict] = []
+    for o in (sc.get("scene_objects") or []):
+        if not isinstance(o, dict):
+            continue
+        q = str(o.get("query") or "").strip()
+        if not q:
+            continue
+        layer = str(o.get("layer") or "midground")
+        if layer not in SHOT_SPEC_LAYERS:
+            layer = "midground"
+        slot: object = {"x": o.get("x"), "y": o.get("y")} if isinstance(o.get("x"), (int, float)) and isinstance(o.get("y"), (int, float)) else "center_back"
+        depth = SHOT_SPEC_LAYER_DEPTH[layer]
+        out.append({
+            "asset": q,
+            "layer": layer,
+            "slot": slot,
+            "scale": round(0.7 + 0.6 * depth, 2),
+            "depth": depth,
+        })
+    return out
+
+
+def _apply_plan_to_shot_spec(sc: dict, block_low: str, plan_theme, plan_shot, plan_motion, plan_action, plan_hidden) -> None:
+    """Build/repair sc["shot_spec"] from this plan block (R6 §2, step 1).
+
+    Repair sources, in order: the plan block (@action + env/shot/
+    motion parse) and the scene's own structured fields. Narration,
+    title and bg_description are NEVER read. Plan values win over an
+    LLM-supplied spec. Fields with no plan source and no valid
+    existing value are left missing and flagged via needs_review —
+    never guessed. prop:/gfx: none clears objects/fx.
+    """
+    existing = sc.get("shot_spec") if isinstance(sc.get("shot_spec"), dict) else {}
+    no_gfx = bool(sc.get("_plan_no_props") or sc.get("_plan_no_gfx"))
+
+    # objects: keep a valid LLM list, else map the scene diagram,
+    # else empty. A no-prop/no-gfx plan clears them outright.
+    # Copies are used so the caller's spec dicts are never mutated.
+    objs = existing.get("objects") if isinstance(existing.get("objects"), list) else None
+    if no_gfx:
+        objs = []
+    elif objs is None:
+        objs = _shot_spec_objects_from_scene_objects(sc)
+    else:
+        objs = [dict(o) if isinstance(o, dict) else o for o in objs]
+    # §8: preserve the AI-supplied primary; only a plan hero match
+    # may supply one when none is present (never narration).
+    if objs:
+        intent = sc.get("shot_intent") if isinstance(sc.get("shot_intent"), dict) else {}
+        _match_primary_from_plan_hero(objs, str(intent.get("hero_prop") or ""))
+        # §8/§10 prominence repair (plan path only): the primary
+        # object is the largest and most eye-leading element, so its
+        # scale is boosted above every other object (capped at 2.0).
+        # The boost applies to a preserved LLM list too — prominence
+        # is a property of the shot, not of who supplied the list.
+        primaries = [o for o in objs if isinstance(o, dict) and o.get("primary") is True]
+        if len(primaries) == 1 and isinstance(primaries[0].get("scale"), (int, float)):
+            others = [float(o["scale"]) for o in objs if isinstance(o, dict) and o is not primaries[0] and isinstance(o.get("scale"), (int, float))]
+            top = max(others) if others else 0.0
+            primaries[0]["scale"] = round(min(2.0, max(float(primaries[0]["scale"]) * 1.25, top + 0.01)), 2)
+
+    # character: verb from the final stickman_anim (already plan
+    # re-asserted above); positions from the scene's own fields.
+    ch_existing = existing.get("character") if isinstance(existing.get("character"), dict) else {}
+    anim = str(sc.get("stickman_anim") or "none")
+    if anim not in (set(STICKMAN_ANIMS) | {"none"}):
+        anim = "none"
+    facing = str(sc.get("facing") or "auto")
+    if facing not in SHOT_SPEC_FACINGS:
+        facing = "auto"
+    character: dict = {
+        "action": anim,
+        "start_x": sc.get("stickman_x"),
+        "start_y": sc.get("stickman_y"),
+        "end_x": sc.get("stickman_end_x", sc.get("stickman_x")),
+        "end_y": sc.get("stickman_end_y", sc.get("stickman_y")),
+        "facing": facing,
+    }
+    expr = ch_existing.get("expression") or sc.get("eye_state")
+    if expr is not None and str(expr) in SHOT_SPEC_EXPRESSIONS:
+        character["expression"] = str(expr)
+    # Drop unset coordinates rather than inventing positions.
+    character = {k: v for k, v in character.items() if v is not None or k in ("action", "facing")}
+
+    cam_existing = existing.get("camera") if isinstance(existing.get("camera"), dict) else {}
+    framing = str(plan_shot or sc.get("shot_type") or "")
+    movement = str(plan_motion or sc.get("camera_motion") or "")
+    camera: dict = {
+        "framing": framing if framing in SHOT_TYPES else (str(sc.get("shot_type") or "") or None),
+        "movement": movement if movement in CAMERA_MOTIONS else (str(sc.get("camera_motion") or "") or None),
+        "zoom": cam_existing.get("zoom"),
+    }
+    camera = {k: v for k, v in camera.items() if v is not None}
+
+    hints = sc.get("bg_detail_hints") if isinstance(sc.get("bg_detail_hints"), dict) else {}
+    palette = hints.get("color_palette")
+    if palette is not None and str(palette) not in SHOT_SPEC_PALETTES:
+        palette = None
+    light = sc.get("lighting_mood")
+    if light is not None and str(light) not in SHOT_SPEC_LIGHTS:
+        light = None
+    theme: dict = {
+        "family": str(plan_theme or sc.get("world_theme") or ""),
+        "palette": palette,
+        "light": light,
+    }
+
+    phys = str(sc.get("world_physics") or "normal")
+    if phys not in WORLD_PHYSICS:
+        phys = "normal"
+    fx_list: list[str] = []
+    if not no_gfx:
+        cfx = str(sc.get("camera_fx") or "")
+        if cfx in SHOT_SPEC_FX and cfx not in ("auto", "none"):
+            fx_list = [cfx]
+        elif isinstance(existing.get("fx"), list):
+            fx_list = [str(f) for f in existing["fx"] if str(f) in SHOT_SPEC_FX and str(f) not in ("auto", "none")]
+
+    spec = {
+        "objects": objs,
+        "character": character,
+        "camera": camera,
+        "theme": theme,
+        "physics": phys,
+        "fx": fx_list,
+    }
+    validated, issues = validate_shot_spec(spec)
+    sc["shot_spec"] = validated
+    sc["_shot_spec_source"] = "camera_plan"
+    # §1b richness floor (objects[]-only per the R5-C correction) +
+    # (l) LIGHT/PALETTE. No prose chunk counting, no asset-naming
+    # checks (both rejected by R5-C).
+    # A no-prop/no-gfx plan intentionally empties objects, so only
+    # LIGHT/PALETTE are checked there.
+    issues.extend(richness_issues(validated, str(sc.get("bg_description") or ""), skip_object_checks=no_gfx))
+    # §10 cinematic gate (field-only; flags, never pads). A
+    # no-prop/no-gfx plan intentionally empties objects, so only
+    # motion/light are checked there.
+    issues.extend(cinematic_issues(validated, skip_object_checks=no_gfx))
+    # The plan rebuild re-validates the FINAL spec from scratch, so
+    # it supersedes the earlier LLM-spec validation pass in
+    # generate_storyboard: stale issues from the superseded spec
+    # must not survive (e.g. a light the pipeline default-fills
+    # only after the first pass).
+    sc["_shot_spec_issues"] = []
+    _shot_spec_flag(sc, issues)
+
+
 def apply_camera_plan_to_scenes(plan_text: str, scenes: list[dict]) -> list[dict]:
     """Parse natural-language [S01]..[S10] Camera & Motion descriptions (VI or EN) onto scene dicts."""
     if not plan_text or not scenes:
         return scenes
     blocks: dict[int, str] = {}
+    raw_blocks: dict[int, str] = {}
     for m in re.finditer(r"\[S(\d+)\]\s*([\s\S]*?)(?=\n+\s*\[S\d+\]|$)", str(plan_text), flags=re.IGNORECASE):
         idx = int(m.group(1)) - 1
         if idx >= 0:
+            raw_blocks[idx] = m.group(2).strip()
             blocks[idx] = m.group(2).strip().lower()
     if not blocks:
-        raw_lines = [ln.strip().lower() for ln in str(plan_text).splitlines() if ln.strip()]
+        raw_lines = [ln.strip() for ln in str(plan_text).splitlines() if ln.strip()]
         for i, ln in enumerate(raw_lines[:len(scenes)]):
-            blocks[i] = ln
+            raw_blocks[i] = ln
+            blocks[i] = ln.lower()
+
+    from modules.foreground_rig import has_kw
 
     for idx, sc in enumerate(scenes):
         b = blocks.get(idx)
         if not b:
             continue
         sc["director_cue"] = b
-        # 1. Parse shot_type
-        if any(k in b for k in ("siêu cận", "extreme close", "macro eye", "đôi mắt")):
+        shot_before = sc.get("shot_type")
+        motion_before = sc.get("camera_motion")
+        # R5-E: split the @action line out of the plan block FIRST. It is
+        # the shot's explicit staging direction: it becomes
+        # action_description (never narration — narration is never
+        # written here) and the choreography source below. The raw
+        # block keeps the @action line for shot_intent parsing, exactly
+        # as before.
+        plan_action = _extract_plan_action(raw_blocks.get(idx, b))
+        plan_action_is_none = bool(plan_action) and plan_action.strip().lower() in ("none", "no action", "không có", "không hành động")
+        if plan_action and not plan_action_is_none:
+            sc["action_description"] = plan_action
+            if "visual_action" in sc:
+                sc["visual_action"] = plan_action
+        # R5-E: prop:/gfx: directives. Suppression flags are recorded
+        # on the scene so every later stage (asset inference, merge,
+        # dynamic props) must respect them; already-inferred assets
+        # are cleared now because infer_story_staging ran before apply.
+        no_props, no_gfx, prop_requests = _parse_plan_prop_gfx(b)
+        if prop_requests:
+            sc["_plan_prop_requests"] = prop_requests
+        if no_props:
+            sc["_plan_no_props"] = True
+        if no_gfx:
+            sc["_plan_no_gfx"] = True
+        if no_props or no_gfx:
+            # Drops are recorded HERE (apply time, where mutation is
+            # expected), never in merge_render_assets at render time:
+            # build_scene_svg must not mutate its input scene (phase8
+            # no-mutation pin). Reason matches the merge-time reason.
+            _drop_reason = "plan_no_gfx" if no_gfx else "plan_no_props"
+            _dropped = []
+            for _src in (sc.get("animated_assets"), sc.get("scene_props")):
+                for _raw in (_src or []):
+                    if isinstance(_raw, dict) and _raw.get("asset"):
+                        _dropped.append({"keyword": str(_raw["asset"]), "mapped_to": None, "reason": _drop_reason})
+            if sc.get("dynamic_prop"):
+                _dropped.append({"keyword": str(sc["dynamic_prop"]), "mapped_to": None, "reason": _drop_reason})
+            if _dropped:
+                _existing = sc.get("_dropped_assets")
+                if not isinstance(_existing, list):
+                    _existing = []
+                    sc["_dropped_assets"] = _existing
+                _seen = {(str(d.get("keyword")), str(d.get("reason"))) for d in _existing if isinstance(d, dict)}
+                for _d in _dropped:
+                    if (_d["keyword"], _d["reason"]) not in _seen:
+                        _existing.append(_d)
+                        _seen.add((_d["keyword"], _d["reason"]))
+            sc["animated_assets"] = []
+            sc["scene_props"] = []
+            sc.pop("dynamic_prop", None)
+        # R5-E: explicit actor-hide phrases in the plan block win over
+        # any narration-derived visibility.
+        plan_hidden = has_kw(b, _ACTOR_HIDE_PHRASES)
+        if plan_hidden:
+            sc["actor_mode"] = "hidden"
+            sc["stickman_anim"] = "none"
+            sc["_locked_actor"] = True
+            sc["_plan_locked_actor"] = True
+        # 1. Parse shot_type. Silhouette/backlit is checked FIRST:
+        # parse_director_cues_from_script §1 resolves a "bóng đen /
+        # silhouette" cue to silhouette_backlit (and locks the shot)
+        # before its §3 framing pass, so a block carrying BOTH a
+        # macro cue ("siêu cận đôi mắt") and a shadow cue (phase7
+        # S07) must resolve the same way here — otherwise the
+        # plan re-assertion below clobbers the shared parser.
+        if any(k in b for k in ("ngược sáng", "bóng đen", "silhouette", "backlit")):
+            sc["shot_type"] = "silhouette_backlit"
+        elif any(k in b for k in ("siêu cận", "extreme close", "macro eye", "đôi mắt")):
             sc["shot_type"] = "extreme_closeup"
         elif any(k in b for k in ("qua vai", "sau lưng", "over-the-shoulder", "over the shoulder", "ots")):
             sc["shot_type"] = "over_the_shoulder"
-        elif any(k in b for k in ("ngược sáng", "bóng đen", "silhouette", "backlit")):
-            sc["shot_type"] = "silhouette_backlit"
         elif any(k in b for k in ("lệch trái", "bên trái 1/3", "left 1/3", "rule_thirds_left", "thirds left")):
             sc["shot_type"] = "rule_thirds_left"
             sc["stickman_x"] = 0.24
@@ -1198,7 +2203,7 @@ def apply_camera_plan_to_scenes(plan_text: str, scenes: list[dict]) -> list[dict
             sc["camera_motion"] = "zoom_in"
 
         # 3. Parse character movement paths, visibility & anatomical dive cues
-        if any(k in b for k in ("ẩn nhân vật", "không chèn người", "no character")):
+        if any(k in b for k in ("ẩn nhân vật", "không chèn người", "no character")) or plan_hidden:
             sc["actor_mode"] = "hidden"
         elif any(k in b for k in ("x-quang", "xquang", "xray", "x-ray")):
             sc["actor_mode"] = "xray_silhouette"
@@ -1245,11 +2250,75 @@ def apply_camera_plan_to_scenes(plan_text: str, scenes: list[dict]) -> list[dict
         if any(k in b for k in ("dưới bay vút lên", "bay lên", "launching upward", "bottom-to-top")):
             sc["stickman_y"] = 0.74
             sc["stickman_end_y"] = 0.30
+        # R5-E: environment from the plan block ONLY (never the
+        # narration). A dive block owns its own theme (set above) and
+        # is skipped by _parse_plan_env. The plan theme is the newest
+        # intent: it beats the _locked_theme a narration cue may have
+        # set in an earlier stage.
+        plan_theme = _parse_plan_env(b)
+        if plan_theme:
+            sc["world_theme"] = plan_theme
+            sc["_locked_theme"] = True
+            sc["_plan_locked_theme"] = True
+        # Capture the plan's own framing / motion / staging values
+        # BEFORE parse_director_cues_from_script re-derives them from
+        # the combined text (which includes the narration).
+        plan_shot = sc.get("shot_type")
+        plan_motion = sc.get("camera_motion")
+        plan_shot_specified = plan_shot != shot_before or any(k in b for k in _PLAN_FRAMING_CUES)
+        plan_motion_specified = plan_motion != motion_before or any(k in b for k in _PLAN_MOTION_CUES)
+        plan_xy = {k: sc[k] for k in ("stickman_x", "stickman_y", "stickman_end_x", "stickman_end_y") if k in sc}
         parse_director_cues_from_script(sc, index=idx)
+        # R5-E re-assertion: the plan wins over anything the combined
+        # text re-derived. Narration is read, never written, above.
+        if plan_theme:
+            sc["world_theme"] = plan_theme
+            sc["_locked_theme"] = True
+        if plan_shot_specified and plan_shot:
+            sc["shot_type"] = plan_shot
+            sc["_locked_shot"] = True
+            sc["_plan_locked_shot"] = True
+        if plan_motion_specified and plan_motion:
+            sc["camera_motion"] = plan_motion
+            sc["_plan_locked_motion"] = True
+        if plan_hidden:
+            sc["actor_mode"] = "hidden"
+            sc["stickman_anim"] = "none"
+            sc["_locked_actor"] = True
+        if no_props or no_gfx:
+            sc["animated_assets"] = []
+            sc["scene_props"] = []
+        if plan_action and not plan_action_is_none and not plan_hidden:
+            # The @action line is choreographed on its own text first:
+            # narration verbs (walk/swim/present) must not beat it.
+            # current_anim=None so an unmatched @action settles on
+            # idle_breathe instead of inheriting a stale anim.
+            choreo = resolve_action_from_description(
+                plan_action, current_anim=None, index=idx, action_text=plan_action,
+            )
+            sc["stickman_anim"] = choreo.get("stickman_anim") or "idle_breathe"
+            for k in ("stickman_x", "stickman_y", "stickman_end_x", "stickman_end_y"):
+                if k in choreo:
+                    sc[k] = choreo[k]
+            if "facing" in choreo:
+                sc["facing"] = choreo["facing"]
+            # Explicit x/y numbers in the @action line win over
+            # choreography defaults (golden S02: x 0.30 -> 0.85).
+            for k, v in _extract_action_coords(plan_action).items():
+                sc[k] = v
+            sc["_plan_locked_anim"] = True
+        elif plan_xy and (plan_shot_specified or plan_motion_specified):
+            # No @action: keep the plan block's own staging positions
+            # (thirds / travel paths) instead of narration choreography.
+            sc.update(plan_xy)
         # Structured shot intent (Phase 6): parsed AFTER director cues so it
         # sees the final shot_type. director_cue and all legacy fields above
         # are kept verbatim for backward compatibility.
         sc["shot_intent"] = parse_shot_intent(b, shot_type=sc.get("shot_type"))
+        # R5-E/R6 shot_spec: validate + repair the machine-readable
+        # spec from this plan block (see validate_shot_spec). Plan
+        # values win; unrepairable fields are flagged, never guessed.
+        _apply_plan_to_shot_spec(sc, b, plan_theme, plan_shot, plan_motion, plan_action, plan_hidden)
     return scenes
 
 
@@ -1876,10 +2945,12 @@ def infer_story_staging(scene: dict, topic: str = "", premise: Optional[str] = N
         index=max(0, int(scene.get("scene_number") or 1) - 1),
         action_text=f"{scene.get('action_description') or ''} {scene.get('visual_action') or ''}",
     )
-    if scene.get("action_description") or scene.get("stickman_anim") in (None, "", "idle_breathe"):
+    # R5-E: a choreography locked by an explicit plan @action is not
+    # re-derived from narration on a later staging pass (e.g. sync).
+    if not scene.get("_plan_locked_anim") and (scene.get("action_description") or scene.get("stickman_anim") in (None, "", "idle_breathe")):
         if choreo.get("stickman_anim") and choreo["stickman_anim"] != "idle_breathe":
             scene["stickman_anim"] = choreo["stickman_anim"]
-    elif choreo.get("stickman_anim") in ("freefall", "fall_tumble", "backflip_spin", "jump_leap", "walk_casual", "walk_sneak", "crawl_ground", "climb_ladder", "hero_landing", "kneel_plead", "sit_think", "kick_attack", "punch_combo", "dodge_lean", "pose_arms_crossed", "pose_victory_v"):
+    elif not scene.get("_plan_locked_anim") and choreo.get("stickman_anim") in ("freefall", "fall_tumble", "backflip_spin", "jump_leap", "walk_casual", "walk_sneak", "crawl_ground", "climb_ladder", "hero_landing", "kneel_plead", "sit_think", "kick_attack", "punch_combo", "dodge_lean", "pose_arms_crossed", "pose_victory_v"):
         scene["stickman_anim"] = choreo["stickman_anim"]
 
     # Fidelity: bare "rơi" must not force freefall — rocks/debris falling
@@ -1891,16 +2962,16 @@ def infer_story_staging(scene: dict, topic: str = "", premise: Optional[str] = N
         narr.lower()))
     _fall_down = has_kw(narr, ("fall", "fell", "falling", "winds", "atmosphere",
                                "rơi tự do", "rơi xuống", "lao xuống", "đang rơi"))
-    if has_kw(narr, ("plunge", "freefall", "terminal velocity", "plummet", "hurtling", "downward", "downwards", "rushing wind", "air resistance", "rơi tự do", "lao xuống")) and not has_kw(narr, ("stand up", "landed", "đứng dậy")):
+    if has_kw(narr, ("plunge", "freefall", "terminal velocity", "plummet", "hurtling", "downward", "downwards", "rushing wind", "air resistance", "rơi tự do", "lao xuống")) and not has_kw(narr, ("stand up", "landed", "đứng dậy")) and not scene.get("_plan_locked_anim"):
         if scene.get("stickman_anim") != "fall_tumble":
             scene["stickman_anim"] = "freefall"
         scene["stickman_y"] = 0.28
         scene["stickman_end_y"] = 0.76
-    elif scene.get("world_theme") == "sky_clouds" and (is_fall_ep or _fall_down) and not _debris_fall and scene.get("stickman_anim") not in ("none", "fly_sky", "trip_fall", "fall_tumble"):
+    elif scene.get("world_theme") == "sky_clouds" and (is_fall_ep or _fall_down) and not _debris_fall and scene.get("stickman_anim") not in ("none", "fly_sky", "trip_fall", "fall_tumble") and not scene.get("_plan_locked_anim"):
         scene["stickman_anim"] = "freefall"
         scene["stickman_y"] = 0.28
         scene["stickman_end_y"] = 0.76
-    elif scene.get("fg_container") in ("none", "auto", None):
+    elif not scene.get("_plan_locked_anim") and scene.get("fg_container") in ("none", "auto", None):
         for k in ("stickman_x", "stickman_y", "stickman_end_x", "stickman_end_y", "facing"):
             if k in choreo and k not in ("stickman_anim",):
                 scene.setdefault(k, choreo[k]) if k != "facing" else scene.update({k: choreo[k]})
@@ -2000,6 +3071,9 @@ def _apply_directives_from_ai(sc: dict, directives: dict, allow_network: bool = 
 
     assets = directives.get("animated_assets") or []
     cur_theme = str(sc.get("world_theme") or "").lower()
+    # R5-E: a plan-level prop:/gfx: none suppresses directive assets too.
+    if sc.get("_plan_no_props") or sc.get("_plan_no_gfx"):
+        assets = []
     _BLOCKED_AI_KWS = {
         "human", "people", "person", "group", "life", "body", "system", "ultimate",
         "failure", "dehydration", "water", "moisture", "health", "organ", "sparkle",
@@ -2111,7 +3185,7 @@ def _apply_continuity_rules(topic: str, scenes: list[dict], all_txt: str) -> Non
         if has_kw(n_low, ("normal size right inside", "giant baby", "baby's crib", "shrunk", "microscopic", "ant size", "tí hon")):
             sc["scale_mode"] = "tiny"
             sc["stickman_scale"] = 0.45
-            if has_kw(n_low, ("crib", "cũi")):
+            if has_kw(n_low, ("crib", "cũi")) and not sc.get("_plan_locked_theme"):
                 sc["world_theme"] = "bedroom_night"
                 sc["fg_container"] = "bed_blanket"
         elif is_giant_ep or has_kw(n_low, ("skyscraper", "giant ankles", "grab an entire", "tiny rolling toys", "tiny helicopters")):
@@ -2201,6 +3275,12 @@ def apply_episode_rig_and_props(topic: str, scenes: list[dict], allow_network: b
             for k, v in ep_rig.items():
                 cur.setdefault(k, v)
             sc["rig_attachments"] = cur
+
+        # R5-E: a plan-level prop:/gfx: none suppresses every
+        # narration-driven asset insertion below (rig attachments
+        # above are character-worn and stay).
+        if sc.get("_plan_no_props") or sc.get("_plan_no_gfx"):
+            continue
 
         n_txt = str(sc.get("narration") or "").lower()
         # LLM dynamic_prop support
@@ -2630,7 +3710,8 @@ Return ONLY valid JSON matching this schema:
         "color_palette": "frost_cyan"
       }},
       "world_recipe": {{"shell": "outdoor_open", "wall_mat": "none", "floor_mat": "sand_dune", "horizon": "ocean_waves", "sky": "storm_overcast", "arch_modules": [], "focal_props": [{{"query": "treasure chest", "slot": "left_floor", "scale": 1.2}}, {{"query": "palm tree", "slot": "right_floor", "scale": 1.1}}]}},
-      "scene_objects": [{{"query": "treasure chest", "x": 0.22, "y": 0.78, "w": 0.20, "h": 0.13, "layer": "foreground"}}, {{"query": "cliff", "x": 0.55, "y": 0.55, "w": 0.55, "h": 0.42, "layer": "midground"}}]
+      "scene_objects": [{{"query": "treasure chest", "x": 0.22, "y": 0.78, "w": 0.20, "h": 0.13, "layer": "foreground"}}, {{"query": "cliff", "x": 0.55, "y": 0.55, "w": 0.55, "h": 0.42, "layer": "midground"}}],
+      "shot_spec": {{"objects": [{{"asset": "treasure chest", "layer": "foreground", "slot": {{"x": 0.22, "y": 0.78}}, "scale": 1.0, "depth": 0.9, "primary": true}}], "character": {{"action": "walk_casual", "start_x": 0.22, "start_y": 0.67, "end_x": 0.78, "end_y": 0.67, "facing": "side_right"}}, "camera": {{"framing": "wide", "movement": "pan_right", "zoom": null}}, "theme": {{"family": "nature_park", "palette": "frost_cyan", "light": "day_sunny"}}, "physics": "normal", "fx": []}}
     }}
   ]
 }}
@@ -2640,6 +3721,7 @@ For each scene, ALWAYS fill:
 3. "asset_directives" and "bg_detail_hints". Keep world_theme and bg_detail_hints consistent across consecutive shots in the same location.
 4. "world_recipe": Set to null ONLY if one of the standard world_theme presets already depicts this exact location (100% fit); OTHERWISE you MUST return a full world_recipe by returning {{"shell": "interior_room|corridor|outdoor_open|elevated_deck|aerial_sky|underwater|organic_cavity", "wall_mat": "wood_planks|stone_brick|concrete|marble_tile|metal_rivets|flesh_tissue|none", "floor_mat": "wood_planks|stone_brick|concrete|marble_tile|metal_rivets|snow_ice|sand_dune|grass_earth|asphalt_road|water_surface|clouds_floor|none", "horizon": "city_skyline|mountain_peaks|ocean_waves|dense_forest|starfield_planet|volcano_crater|desert_dunes|storm_clouds|sunset_hills|none", "sky": "day_sunny|golden_sunset|starry_night|cyber_neon|storm_overcast|red_emergency", "arch_modules": ["0-3 from: arched_window,wooden_stairs,bricked_door,chandelier,torches_sconces,cobwebs,columns_pillars,shopfronts,neon_signs,modern_window,bookshelves,railings,lab_screens,ship_mast_sail,pipes_machinery,stalactites,vanity_mirror_crimson,cracks_debris"], "focal_props": [{{"query": "1-2 word English noun", "slot": "left_floor|right_floor|center_back|back_wall_left|back_wall_right|ceiling_center", "scale": 1.2}}]}}. Every focal_props query MUST be an object named in bg_description. world_recipe.focal_props MUST mirror scene_objects (same objects, same positions) when a recipe is returned.
 5. "scene_objects": MANDATORY in every scene (see system rule 13): list EVERY concrete object named in bg_description with {{"query": "1-2 word English noun", "x": 0..1, "y": 0..1, "w": 0..1, "h": 0..1, "layer": "foreground|midground|background|sky"}} — x/y are the object centre, w/h fractions of the 1080x1920 canvas, layer matching the bg_description segment; tall objects (tower/cliff) get h >> w, wide objects (bridge/lake) get w >> h; at most 6 entries; never copy objects from narration/title. scene_objects is required even when world_recipe is null.
+6. "shot_spec": MANDATORY in every scene — the machine-readable drawing spec, using ONLY the closed enum values listed in this prompt (world_theme / shot_type / stickman_anim / camera_motion / world_physics values above; palette ONLY "midnight_indigo"|"crimson_noir"|"frost_cyan"|"shadow_violet"|"amber_panic"|"pitch_black_red"|"emerald_toxic"|"golden_cinema"; light ONLY "day_sunny"|"morning_sun"|"golden_sunset"|"starry_night"|"3am_dark"|"backlit_nightmare"|"cyber_neon"|"storm_overcast"|"red_emergency"; fx ONLY "impact_flash"|"radial_burst"|"vignette_focus"|"rgb_glitch"|"cinema_bars"): {{"objects": [{{"asset": "1-2 word English noun", "layer": "foreground|midground|background|sky", "slot": {{"x": 0..1, "y": 0..1}}, "scale": 1.0, "depth": 0.1..0.9, "primary": true}}], "character": {{"action": "<stickman_anim value>", "start_x": 0..1, "start_y": 0..1, "end_x": 0..1, "end_y": 0..1, "facing": "front|side_right|side_left|back_ots|silhouette"}}, "camera": {{"framing": "<shot_type value>", "movement": "<camera_motion value>", "zoom": null}}, "theme": {{"family": "<world_theme value>", "palette": "<palette value>", "light": "<light value>"}}, "physics": "<world_physics value>", "fx": []}}. "objects" MUST mirror scene_objects AND bg_description (same objects, same layers, same positions — at least 3 objects in FOREGROUND and at least 3 in MIDGROUND, every object named in bg_description covered, LIGHT and PALETTE always filled from the bg_description segments, never empty); exactly ONE object per shot MUST carry "primary": true — the single main idea/object of the shot, the largest and most eye-leading element; supporting objects never carry it. "character.action" MUST match stickman_anim; "camera.framing" MUST match shot_type; "theme.family" MUST match world_theme. NEVER invent an enum value outside the lists above; use "zoom": null and "fx": [] when there is no zoom/effect.
 Ensure there are EXACTLY {num_scenes} scenes with diverse narrative beats, NEVER repeating consecutive shot_type or camera_motion, while keeping world_theme faithful to the scene, and bg_description 100% rich & character-free.
 LOCATION RULE: if two consecutive scenes share the same location, copy world_theme AND world_recipe verbatim from the previous scene. If the location changes, world_theme MUST change too — never reuse the previous scene's theme for a new location."""
 
@@ -2853,6 +3935,17 @@ LOCATION RULE: if two consecutive scenes share the same location, copy world_the
         # when the LLM returns too few objects. Narration is never
         # consulted for the diagram.
         sc_obj["scene_objects"] = _ensure_scene_objects(sc_obj, sc)
+        # R6 §2 (validate only, additive): if the LLM returned a
+        # shot_spec, validate its enums now; invalid fields are
+        # flagged, never rewritten from prose. A missing spec is NOT
+        # flagged here — the camera-plan path builds one, and legacy
+        # scenes without a spec stay unflagged until R6 makes the
+        # spec mandatory. Narration is never read by the validator.
+        if isinstance(sc.get("shot_spec"), dict):
+            _validated_spec, _spec_issues = validate_shot_spec(sc.get("shot_spec"))
+            _spec_issues.extend(richness_issues(_validated_spec, str(sc_obj.get("bg_description") or "")))
+            sc_obj["shot_spec"] = _validated_spec
+            _shot_spec_flag(sc_obj, _spec_issues)
         # Propagate the filler-scene flag (only present on synthesized scenes).
         if sc.get("needs_review"):
             sc_obj["needs_review"] = True
@@ -2961,6 +4054,10 @@ LOCATION RULE: if two consecutive scenes share the same location, copy world_the
     # cross-check theme/bg, anim/physics, framing, hidden actor, hero
     # and anim/script consistency and flag contradictions with
     # needs_review / review_reasons. Flag-only: no field is rewritten.
+    # Materialize collected shot_spec issues first (sole writer into
+    # review_reasons for spec issues; mid-pipeline flagging must not
+    # create the list, or rendering would mutate its input scene).
+    _materialize_shot_spec_flags(scenes)
     flag_scenes_with_contract(scenes)
 
     return {

@@ -39,7 +39,9 @@ Design (see the Stream A report for the full note):
         time); an anim name alone never convicts, because the physics
         field is an atmosphere overlay and e.g. ``fly_sky`` under
         ``normal`` physics is the established way to draw flying.
-    (c) ``shot_intent.framing`` vs ``shot_type`` (P2 wins; flag only).
+    (c) the effective framing (``shot_spec.camera.framing`` when a
+        shot_spec is present, else ``shot_intent.framing``) vs
+        ``shot_type`` (the plan/spec wins; flag only).
     (d) hidden actor (``actor_mode`` / ``stickman_anim == "none"`` /
         ``show_actor is False``) vs a script beat that requires the
         actor standing in the center of the frame — plus the
@@ -53,7 +55,11 @@ Design (see the Stream A report for the full note):
         fall / run / walk / sit / kneel / lie / stand still / tremble).
         Only specific-motion anims can conflict; neutral presentational
         anims (``idle_breathe``, ``present_explain``, ``idea_point``)
-        never convict.
+        never convict — EXCEPT the gesturing presentational anims
+        (``present_explain`` / ``idea_point``) against a stated
+        locomotion/posture motion: standing presenting while the
+        script says "fly" is the golden S02 must-not and IS flagged.
+        ``idle_breathe`` / ``none`` stay fully neutral.
     (g) a stored ``world_recipe``'s enclosure (interior shell / indoor
         architecture) vs the openness of ``bg_description`` — warning
         only, never auto-corrected (the F3 S07 interior-room-over-a-
@@ -79,10 +85,40 @@ Design (see the Stream A report for the full note):
         scale) in three or more shots of one episode, where a given
         shot's own ``bg_description`` / ``action_description`` never
         names it — warning only, naming the focal and its occurrence
-        count. This check needs the whole episode: it runs only
-        through :func:`flag_scenes_with_contract` (or when the
-        caller passes ``episode_scenes`` / ``scene_index``);
-        single-scene callers get no (j) flags, by design.
+        count. This check needs episode context, which reaches it
+        two ways, explicit list first: an ``episode_scenes`` /
+        ``scene_index`` argument, or the scene-carried
+        ``_excess_repeat`` entries attached by the episode-level
+        :func:`attach_excess_repeat_context` (the same carried-
+        context pattern as ``_focal_repetition``) and read by a
+        single-scene caller; with neither, single-scene callers
+        get no (j) flags, by design. K = 3, episode-wide.
+    (k) ``shot_spec`` consumption (R6 design §1/§1b/§2/§8), only
+        when a scene carries a dict-valued ``shot_spec`` — silent
+        otherwise, so legacy scenes are unaffected: recognised
+        theme-family mismatch, structural problems in present
+        ``objects[]`` entries, the richness floor on ``objects[]``
+        (FG/MG >= 3, BG >= 1 with depth, non-empty light/palette),
+        spec-layer vs prose-layer consistency, and exactly one
+        ``primary`` object with placement. No other enum is
+        validated (vocabularies unlisted); no scale comparison
+        across objects (semantics undefined); the consumption
+        audit and in-frame primary prominence need the R6
+        composer's per-object records and are insertion-point
+        comments in the (k) section, not code.
+    (l) LIGHT / PALETTE presence in a labelled 5-layer description
+        (§1b floor, §10 light leg) — warning only, naming the empty
+        side. Only descriptions naming all three spatial layers are
+        judged; unlabelled and single-label terse descriptions are
+        silent (those formats predate / never claimed the floor).
+        Consistency of the applied light needs
+        the composer's atmosphere record (insertion point in (l)).
+
+* No check here certifies a shot: ``needs_review is False`` means
+  only "no conflict found", never "cinematic" (§10). Depth,
+  motion, light and scale are proven only by render + eye check
+  (one-sentence §8 + the 4-point bar). "Enough objects" is the
+  floor (§1b), never the goal.
 
 * Severity: ``severe`` is ONLY check (a) with strong foreground /
   midground evidence for a different place that has one canonical
@@ -569,8 +605,20 @@ _ANIM_MOTION: dict[str, str] = {
     "crawl_ground": "crawl", "climb_ladder": "climb", "swim_tread": "swim",
     "jump_leap": "fly", "backflip_spin": "fly", "hero_landing": "fall",
 }
-# Neutral presentational anims: never convict in check (f).
+# Neutral presentational anims: never convict in check (f) as a
+# MOTION family — except the gesturing subset below, which is a
+# standing presentation and contradicts a stated locomotion /
+# posture motion (golden must-not #1: present_explain while the
+# script says "fly"). idle_breathe / none stay fully neutral: they
+# assert no gesture at all.
 _NEUTRAL_ANIMS = frozenset({"idle_breathe", "present_explain", "idea_point", "none", ""})
+# Standing-presentation gestures: contradict any specific
+# locomotion/posture motion the script states. stand_still and
+# tremble are NOT in this set: presenting while standing still is
+# compatible, and trembling is a state, not a posture.
+_PRESENTATIONAL_ANIMS = frozenset({"present_explain", "idea_point"})
+_PRESENTATION_CONFLICTS = frozenset({"fly", "float", "fall", "run", "walk",
+                                     "sit", "kneel", "lie", "crawl", "climb", "swim"})
 # script motion -> anim families that contradict it. Near-synonyms
 # (run vs walk) and stationary-vs-stationary pairs are not conflicts.
 _MOTION_CONFLICTS: dict[str, frozenset] = {
@@ -621,6 +669,40 @@ def _script_motions(text: str) -> list[str]:
 def _intent(scene: dict) -> dict:
     intent = scene.get("shot_intent")
     return intent if isinstance(intent, dict) else {}
+
+
+def _shot_spec(scene: dict) -> dict | None:
+    """The machine-readable shot_spec, when the scene carries one.
+
+    Field names follow SHOT_SPEC_DESIGN.md §1 (until-r6): ``objects[]``
+    (``asset`` / ``layer`` / ``slot`` / ``scale`` / ``depth``),
+    ``character``, ``camera``, ``theme``, ``physics``, ``fx[]``.
+    Anything else (missing key, non-dict value) is "no shot_spec":
+    the spec does not exist in the code at e5bbd7e yet, so every
+    consumer below must behave exactly as before when it is absent,
+    and must never invent enum values the spec has not listed.
+    """
+    spec = scene.get("shot_spec") if isinstance(scene, dict) else None
+    return spec if isinstance(spec, dict) else None
+
+
+def _effective_framing(scene: dict) -> str:
+    """The shot's framing from the single source of truth, when present.
+
+    ``shot_spec.camera.framing`` wins over ``shot_intent.framing``
+    (the design makes shot_spec the sole truth for drawing); with
+    no shot_spec the camera-plan framing is used exactly as before.
+    Only checks (c) and the (h) macro exemption read this — the
+    shared hide predicate keeps reading shot_intent, as specified.
+    """
+    spec = _shot_spec(scene)
+    if spec is not None:
+        camera = spec.get("camera")
+        if isinstance(camera, dict):
+            framing = str(camera.get("framing") or "").strip().lower()
+            if framing:
+                return framing
+    return str(_intent(scene).get("framing") or "").lower()
 
 
 def _script_text(scene: dict) -> str:
@@ -1027,20 +1109,20 @@ def _check_anim_physics(scene: dict) -> list[dict]:
 
 
 def _check_framing(scene: dict) -> list[dict]:
-    intent = _intent(scene)
-    framing = str(intent.get("framing") or "").lower()
+    framing = _effective_framing(scene)
     shot_type = str(scene.get("shot_type") or "").lower()
     if not framing or not shot_type:
         return []
     allowed = _FRAMING_SHOT_TYPES.get(framing)
     if allowed is None or shot_type in allowed:
         return []
+    source = "shot_spec.camera.framing" if _shot_spec(scene) is not None else "shot_intent.framing"
     return [{
         "code": "framing_shot_type",
         "severity": "warning",
         "message": (
-            f"framing_shot_type: shot_intent.framing={framing} (camera plan) "
-            f"but shot_type={shot_type}; shot_intent wins, shot_type is stale"
+            f"framing_shot_type: {source}={framing} "
+            f"but shot_type={shot_type}; the plan framing wins, shot_type is stale"
         ),
     }]
 
@@ -1154,10 +1236,49 @@ def _check_hero_theme(scene: dict, theme: str) -> list[dict]:
 def _check_anim_script(scene: dict) -> list[dict]:
     anim = str(scene.get("stickman_anim") or "").lower()
     family = _anim_motion_family(anim)
+    # Golden must-not #1 (earth-s02-golden-shot.md §9): a standing
+    # presentation while the script states a locomotion/posture
+    # motion. Presentational anims are "neutral" as a motion
+    # family, so this branch runs instead of the family-conflict
+    # branch below — never both for one scene.
+    # INSERTION POINT for the spec form: shot_spec.character's
+    # action verb (e.g. fly_forward_east) is target vocabulary,
+    # not a code enum, and must NOT be substring-mapped to a
+    # motion family here (a verb like butterfly_dance contains
+    # "fly" without flying). When R6 defines the closed verb
+    # enum + verb->motion table, read the verb through that
+    # table HERE and run the same conflict logic; until then the
+    # verb reaches this check only via action_description /
+    # narration, as it does for the live S02 flag.
+    if anim in _PRESENTATIONAL_ANIMS:
+        conflicts: list[dict] = []
+        seen: set[str] = set()
+        for source in (
+            str(scene.get("action_description") or scene.get("visual_action") or ""),
+            str(scene.get("narration") or ""),
+        ):
+            for motion in _script_motions(source):
+                if motion in seen:
+                    continue
+                seen.add(motion)
+                if motion in _PRESENTATION_CONFLICTS:
+                    conflicts.append({
+                        "code": "anim_script",
+                        "severity": "warning",
+                        "message": (
+                            f"anim_script: script says the character {motion.replace('_', ' ')} "
+                            f"but stickman_anim={anim} is a standing presentation "
+                            f"(presenting at a board while flying is the golden S02 must-not)"
+                        ),
+                    })
+                    break
+            if conflicts:
+                break
+        return conflicts
     if family in ("neutral", ""):
         return []
-    conflicts: list[dict] = []
-    seen: set[str] = set()
+    conflicts = []
+    seen = set()
     for source in (
         str(scene.get("action_description") or scene.get("visual_action") or ""),
         str(scene.get("narration") or ""),
@@ -1201,9 +1322,12 @@ def _check_anim_script(scene: dict) -> list[dict]:
 # bg_description itself, so a bg-named object inside the cap counts
 # as drawn even when the stored recipe is null: flagging it would
 # claim the renderer never attempts it, which the reconciler's own
-# output disproves. Only objects outside the cap, and objects named
-# only in the action fields (the reconciler scans bg prose, not
-# choreography), can be missing.
+# output disproves. The cap is counted in the reconciler's chunk
+# order, and an open-vocabulary chunk ("fern leaves") occupies a
+# slot exactly like a named object, so it can crowd a later key
+# object out of the cap. Only objects outside the cap, and objects
+# named only in the action fields (the reconciler scans bg prose,
+# not choreography), can be missing.
 #
 # Macro / closeup exemption (the pinned F3 S03 rule, generalised):
 # in a macro/closeup shot the face fills the frame by design, and an
@@ -1213,6 +1337,22 @@ def _check_anim_script(scene: dict) -> list[dict]:
 # itself names the object is judged normally.
 # ---------------------------------------------------------------------------
 
+# Cap tension (R6-LIB, LIBRARY_EVALUATION.md cap_tension_hard —
+# READ, DO NOT RESOLVE HERE): this mirror counts the CURRENT
+# reconciler's kept-list cap (world_composer: len(kept) >= 4, two
+# sites) plus the separate diagram ceiling _SCENE_OBJECT_CAP = 6.
+# The §1b richness floor needs >= 7 objects (FG >= 3 + MG >= 3 +
+# BG >= 1), which NEITHER cap can satisfy literally — the floor is
+# UNREACHABLE under current caps. The per-layer-cap proposal
+# (FG/MG/BG <= 4, total <= 10) is UNAPPROVED and decided in
+# round 6. Therefore a beyond-cap flag from this check is a
+# RECORD of a drop under today's cap (object + slot position +
+# reason, in the message), NEVER a final verdict that the object
+# must stay dropped, and never a reason to lower the floor. When
+# round 6 changes cap semantics, this constant, the slot walk
+# and every cap-4 pin must be re-derived together (manifest
+# pin_impact); until then the mirror stays faithful to the
+# reconciler as it exists today.
 _FOCAL_CAP = 4
 
 _KEY_OBJECT_PHRASES: dict[str, tuple[str, ...]] = {
@@ -1378,13 +1518,260 @@ def _action_text(scene: dict) -> str:
     )
 
 
+# ---------------------------------------------------------------------------
+# Inference-mirror slot walk (check (h) only).
+#
+# The mirror must count focal slots the way the real reconciler
+# (world_composer.reconcile_recipe_with_description, over
+# extract_bg_objects) fills them: stored focal props first, then
+# bg_description objects in WRITTEN chunk order, at most
+# _FOCAL_CAP props in total. A chunk that names a key object AND a
+# chunk that names no vocabulary object at all ("fern leaves",
+# "footprints") each occupy exactly one slot — the reconciler's
+# open-vocabulary raw fallback turns a short concrete chunk into a
+# prop, so it crowds later key objects out of the cap just as a
+# named object does. The previous mirror scanned only key-object
+# phrases over the whole description, so it never saw those raw
+# occupants and wrongly counted a 5th/6th object (F4 S10 "city")
+# as inside the cap.
+#
+# What is mirrored, and what deliberately is not: chunk segmentation
+# and order, the raw-fallback shape (<= 3 cleaned words, no chunk
+# verb / effect / non-focal word, last two words), and first-
+# appearance dedup follow extract_bg_objects. Canon detection
+# itself still scans the whole place text (the old mirror's
+# generous rule): the reconciler's preposition-cut loss and its
+# context-gate / arch-horizon coverage are NOT replicated here —
+# a gated or cut object still counts as a slot occupant in the
+# mirror, which can only under-flag, never invent a missing
+# object on gating grounds. The word lists below are copies of
+# the reconciler's own tables (world_composer._LEADING_ADJECTIVES /
+# _CHUNK_VERBS / _EFFECT_WORDS, context_gate.NON_FOCAL_WORDS); if
+# those tables change, this mirror must be re-checked — the R5-C
+# pins cross-check F4 S10 against the real extract output.
+# ---------------------------------------------------------------------------
+
+_MIRROR_LEADING_ADJECTIVES = (
+    "a", "an", "the", "some", "several", "two", "three", "four", "five",
+    "many", "scattered", "old", "broken", "giant", "huge", "massive",
+    "dark", "iron", "golden", "glowing", "fiery", "ancient",
+    "weathered", "towering", "shimmering", "rough", "jagged", "tall",
+    "small", "big", "empty", "abandoned", "rusty", "dusty", "mossy",
+    "porous", "flickering", "burning", "churning", "swirling",
+    "overflowing", "rotting", "cracked", "torn", "charred",
+)
+_MIRROR_CHUNK_VERBS = frozenset({
+    "stands", "lies", "hangs", "floats", "covers", "fills", "rises",
+    "falls", "glows", "burns", "sways", "drifts", "shines", "sits",
+    "rests", "leans", "blocks", "flows", "flow", "pours", "erupts",
+})
+_MIRROR_EFFECT_WORDS = frozenset({
+    "spreading", "rising", "falling", "swirling", "pulsing",
+    "shimmering", "rippling", "waves", "wave", "ring", "rings",
+    "glow", "glowing", "light", "lights", "shadow", "shadows",
+    "mist", "fog", "dust", "smoke", "flare", "flares", "spark",
+    "sparks", "ripple", "ripples", "beam", "beams", "ray", "rays",
+    "haze", "steam", "bubbles", "bubble", "embers", "ash",
+    "sunlight", "sunbeam", "sunbeams", "moonlight", "starlight",
+})
+_MIRROR_NON_FOCAL_WORDS = frozenset({
+    "beach", "shore", "sea", "ocean", "waves", "wave", "water", "sky",
+    "ground", "floor", "wall", "ceiling", "sand", "grass", "snow",
+    "fog", "mist", "smoke", "light", "darkness", "shadow", "wind",
+    "cliff", "cliffs", "hill", "hills", "valley", "island", "city",
+    "street", "room", "hall", "corridor", "road", "path", "horizon",
+    "atmosphere", "mood", "palette", "colour", "color", "background",
+    "foreground", "midground", "knight", "knights", "soldier", "people",
+    "person", "man", "woman", "child", "warrior", "pirate", "captain",
+    "villager", "crowd", "army", "rain", "storm", "fire", "flame",
+    "seabed", "seafloor", "bubble", "bubbles",
+})
+def _bg_chunk_segments(bg: str) -> list[tuple[str, str]]:
+    """Layer segments in written order, as extract_bg_objects splits them.
+
+    LIGHT: / PALETTE: tails are cut (they name no objects); text
+    before the first layer marker is midground; without markers the
+    whole description is one midground segment.
+    """
+    text = str(bg or "")
+    for marker in ("LIGHT:", "PALETTE:"):
+        idx = text.upper().find(marker)
+        if idx >= 0:
+            text = text[:idx]
+    layer_re = re.compile(r"(FOREGROUND|MIDGROUND|BACKGROUND)\s*:", re.IGNORECASE)
+    parts = layer_re.split(text)
+    segments: list[tuple[str, str]] = []
+    if len(parts) > 1:
+        pre = parts[0].strip()
+        if pre:
+            segments.append(("midground", pre))
+        for i in range(1, len(parts) - 1, 2):
+            segments.append((parts[i].lower(), parts[i + 1]))
+    else:
+        segments.append(("midground", text))
+    return segments
+
+
+def _clean_bg_chunk_mirror(chunk: str) -> str:
+    """Mirror of world_composer._clean_bg_chunk for the raw fallback.
+
+    Strips parentheticals and leading adjectives, then cuts at the
+    first preposition — except "of", which cuts only when the head
+    before it already names a key object (the reconciler's rule,
+    with this module's phrase table standing in for its vocabulary),
+    and "full of", which never cuts.
+    """
+    c = str(chunk or "").strip().strip(".").lower()
+    c = re.sub(r"\(.*?\)", "", c).strip()
+    changed = True
+    while changed:
+        changed = False
+        for adj in _MIRROR_LEADING_ADJECTIVES:
+            if c.startswith(adj + " "):
+                c = c[len(adj) + 1:].strip()
+                changed = True
+                break
+    for m in re.finditer(r"\s+(on|in|under|behind|near|beside|above|below|against|around|across|through|within|of)\s+", c):
+        if m.group(1) == "of":
+            head = c[:m.start()].strip()
+            if "full" in head.split():
+                continue
+            head_norm = _norm_words(head)
+            if not any(
+                _phrase_pos(head_norm, ph) is not None
+                for phrases in _KEY_OBJECT_PHRASES.values()
+                for ph in phrases
+            ):
+                continue
+        c = c[:m.start()].strip()
+        break
+    return c
+
+
+def _chunk_names_key_canon(raw_sub: str, cleaned: str) -> bool:
+    """True when a bg chunk names any key-object phrase (raw or cleaned text)."""
+    for phrases in _KEY_OBJECT_PHRASES.values():
+        for ph in phrases:
+            if _has_kw(raw_sub, (ph,)) or _has_kw(cleaned, (ph,)):
+                return True
+    tokens = re.findall(r"[a-z]+", str(raw_sub or "").lower())
+    for phrases in _KEY_OBJECT_PHRASES.values():
+        for ph in phrases:
+            phn = _norm_words(ph)
+            if " " not in phn and any(
+                tok == phn or tok == phn + "s" or tok == phn + "es" for tok in tokens
+            ):
+                return True
+    return False
+
+
+def _ordered_bg_canons(place_norm: str) -> list[str]:
+    """Key-object canons in first-appearance order over the place text.
+
+    The pre-existing span rule: overlapping spans name one object
+    (the earliest, longest phrase wins) and a herd/flock subsumes
+    its member species in the same shot.
+    """
+    spans: list[tuple[int, int, str]] = []
+    for canon in _KEY_OBJECT_PHRASES:
+        best = None
+        for ph in _KEY_OBJECT_PHRASES[canon]:
+            pos = _phrase_pos(place_norm, ph)
+            if pos is not None:
+                end = pos + len(_norm_words(ph)) + 1
+                if best is None or (pos, -end) < (best[0], -best[1]):
+                    best = (pos, end)
+        if best is not None:
+            spans.append((best[0], best[1], canon))
+    spans.sort(key=lambda s: (s[0], -(s[1] - s[0])))
+    kept: list[tuple[int, int, str]] = []
+    for start, end, canon in spans:
+        if any(start < kept_end and kept_start < end for kept_start, kept_end, _c in kept):
+            continue
+        kept.append((start, end, canon))
+    ordered_canons = [canon for _s, _e, canon in kept]
+    if "herd" in ordered_canons:
+        ordered_canons = [c for c in ordered_canons if c != "dinosaur"]
+    return ordered_canons
+
+
+def _bg_slot_items(scene: dict) -> list[tuple[str, str]]:
+    """Slot occupants of the render-time inference, in chunk order.
+
+    Each item is ("canon", canon) or ("raw", query). Canon items
+    follow the global first-appearance order, keyed to the chunk
+    that first names them; raw items are the reconciler's
+    open-vocabulary fallback chunks, in chunk order. Both kinds
+    are deduped by first appearance, exactly as extract_bg_objects
+    dedups by canonical / raw key across the whole description.
+    """
+    bg = str(scene.get("bg_description") or scene.get("background") or "")
+    chunks: list[tuple[str, str]] = []
+    for _layer, body in _bg_chunk_segments(bg):
+        for chunk in re.split(r"[,;]", body):
+            for sub in re.split(r"\s+and\s+", chunk, flags=re.IGNORECASE):
+                cleaned = _clean_bg_chunk_mirror(sub)
+                if cleaned:
+                    chunks.append((sub, cleaned))
+    ordered = _ordered_bg_canons(_norm_words(_bg_place_text(scene)))
+
+    def _canon_chunk_index(canon: str) -> int:
+        for idx, (raw_sub, cleaned) in enumerate(chunks):
+            if _chunk_names_key_canon_for(raw_sub, cleaned, canon):
+                return idx
+        return len(chunks) + 1
+
+    merged: list[tuple[int, str, str]] = []
+    for canon in ordered:
+        merged.append((_canon_chunk_index(canon), "canon", canon))
+    seen_raw: set[str] = set()
+    for idx, (raw_sub, cleaned) in enumerate(chunks):
+        if _chunk_names_key_canon(raw_sub, cleaned):
+            continue
+        words = cleaned.split()
+        if len(words) > 3:
+            continue
+        if any(w in _MIRROR_CHUNK_VERBS for w in words):
+            continue
+        if any(w in _MIRROR_EFFECT_WORDS or w.rstrip("s") in _MIRROR_EFFECT_WORDS for w in words):
+            continue
+        if any(w in _MIRROR_NON_FOCAL_WORDS or w.rstrip("s") in _MIRROR_NON_FOCAL_WORDS for w in words):
+            continue
+        raw = " ".join(words[-2:]) if len(words) >= 2 else words[0]
+        if not raw:
+            continue
+        if any(w in _MIRROR_NON_FOCAL_WORDS or w.rstrip("s") in _MIRROR_NON_FOCAL_WORDS for w in raw.split()):
+            continue
+        if raw in seen_raw:
+            continue
+        seen_raw.add(raw)
+        merged.append((idx, "raw", raw))
+    # Stable sort by chunk index only: canon items keep their global
+    # first-appearance order, raw items their chunk order; a chunk
+    # never yields both kinds, so no tie needs breaking.
+    merged.sort(key=lambda item: item[0])
+    return [(kind, value) for _idx, kind, value in merged]
+
+
+def _chunk_names_key_canon_for(raw_sub: str, cleaned: str, canon: str) -> bool:
+    """True when a bg chunk names one specific key-object canon."""
+    for ph in _KEY_OBJECT_PHRASES.get(canon, ()):
+        if _has_kw(raw_sub, (ph,)) or _has_kw(cleaned, (ph,)):
+            return True
+    tokens = re.findall(r"[a-z]+", str(raw_sub or "").lower())
+    for ph in _KEY_OBJECT_PHRASES.get(canon, ()):
+        phn = _norm_words(ph)
+        if " " not in phn and any(
+            tok == phn or tok == phn + "s" or tok == phn + "es" for tok in tokens
+        ):
+            return True
+    return False
+
+
 def _check_key_object_missing(scene: dict) -> list[dict]:
     segments = _split_bg_segments(str(scene.get("bg_description") or scene.get("background") or ""))
     fgmg_raw = segments["fgmg"]
-    fgmg_norm = _norm_words(fgmg_raw)
     action_raw = _action_text(scene)
-    action_norm = _norm_words(action_raw)
-    place_norm = _norm_words(_bg_place_text(scene))
 
     # Candidates: canons named in foreground/midground or in the
     # choreography fields. Each candidate remembers the phrase as
@@ -1411,7 +1798,10 @@ def _check_key_object_missing(scene: dict) -> list[dict]:
                 break
 
     # Drawn records: hero/subject, stored focal props, animated
-    # assets, recipe arch modules, dedup-suppression records.
+    # assets, recipe arch modules, dedup-suppression records, and
+    # shot_spec objects (the composer's resolve order draws them;
+    # an object the shot_spec lists is drawn evidence even when
+    # the prose/recipe never name it).
     intent = _intent(scene)
     drawn_texts: list[str] = []
     for value in (intent.get("hero_prop"), intent.get("subject")):
@@ -1431,6 +1821,11 @@ def _check_key_object_missing(scene: dict) -> list[dict]:
             for key in ("asset", "id"):
                 if asset.get(key):
                     drawn_texts.append(_norm_words(str(asset[key])))
+    spec = _shot_spec(scene)
+    if spec is not None:
+        for entry in (spec.get("objects") or []):
+            if isinstance(entry, dict) and entry.get("asset"):
+                drawn_texts.append(_norm_words(str(entry["asset"])))
     for drop in (scene.get("_dropped_assets") or []):
         if isinstance(drop, dict):
             reason = str(drop.get("reason") or "")
@@ -1442,42 +1837,40 @@ def _check_key_object_missing(scene: dict) -> list[dict]:
                 drawn_texts.append(_norm_words(keyword))
 
     # Render-time inference mirror: the reconciler fills at most
-    # _FOCAL_CAP focal props from bg_description, in first-appearance
-    # order; stored focal props occupy those slots first.
+    # _FOCAL_CAP focal props from bg_description, in written chunk
+    # order; stored focal props occupy those slots first. A chunk
+    # naming no vocabulary object still occupies a slot when the
+    # reconciler's raw fallback turns it into a prop, so the walk
+    # in _bg_slot_items counts canon and raw occupants alike and
+    # only the canons among the first ``budget`` occupants count
+    # as drawn here.
     budget = _FOCAL_CAP - len(focal_props)
-    inferred: set[str] = set()
-    if budget > 0:
-        # (start, end, canon): overlapping spans name one object
-        # ("setting sun" is the sunset disc, not a sunset plus a sun).
-        spans: list[tuple[int, int, str]] = []
-        for canon in _KEY_OBJECT_PHRASES:
-            best = None
-            for ph in _KEY_OBJECT_PHRASES[canon]:
-                pos = _phrase_pos(place_norm, ph)
-                if pos is not None:
-                    end = pos + len(_norm_words(ph)) + 1
-                    if best is None or (pos, -end) < (best[0], -best[1]):
-                        best = (pos, end)
-            if best is not None:
-                spans.append((best[0], best[1], canon))
-        spans.sort(key=lambda s: (s[0], -(s[1] - s[0])))
-        kept: list[tuple[int, int, str]] = []
-        for start, end, canon in spans:
-            if any(start < kept_end and kept_start < end for kept_start, kept_end, _c in kept):
-                continue
-            kept.append((start, end, canon))
-        ordered_canons = [canon for _s, _e, canon in kept]
-        # A group subsumes its member species in the same shot (the
-        # reconciler's own rule): a herd of dinosaurs is one group
-        # prop, not a group plus one dinosaur.
-        if "herd" in ordered_canons:
-            ordered_canons = [c for c in ordered_canons if c != "dinosaur"]
-        inferred = set(ordered_canons[:budget])
+    slot_items = _bg_slot_items(scene)
+    inferred = {
+        value for kind, value in slot_items[:budget] if kind == "canon"
+    } if budget > 0 else set()
+    walk_pos: dict[str, int] = {}
+    for pos, (kind, value) in enumerate(slot_items, 1):
+        if kind == "canon" and value not in walk_pos:
+            walk_pos[value] = pos
 
-    framing = str(intent.get("framing") or "").lower() or _SHOT_TYPE_FRAMING.get(
+    framing = _effective_framing(scene) or _SHOT_TYPE_FRAMING.get(
         str(scene.get("shot_type") or "").lower(), "medium"
     )
     macro = framing in ("macro", "closeup")
+    # Absent / covered / cropped (SHOT_SPEC_DESIGN §3 step 5): this
+    # check can only separate "absent" (no drawn record) from
+    # "beyond the cap" and "action-only" from the records it sees.
+    # A truly covered object (drawn, then occluded) or a cropped
+    # object (drawn, then cut by the camera crop) needs the
+    # composer's per-step draw records, which do not exist yet at
+    # e5bbd7e. INSERTION POINT for round 6: when the composer
+    # writes per-object records onto the scene (drawn / covered /
+    # cropped, with the covering/cropping cause), read them HERE
+    # first and emit key_object_covered / key_object_cropped
+    # instead of key_object_missing for recorded objects — never
+    # infer coverage or cropping from prose or from the slot walk.
+    bg_place_norm = _norm_words(_bg_place_text(scene))
     missing: list[str] = []
     for canon, phrase in candidates.items():
         evidenced = any(_canon_in_drawn_text(t, canon) for t in drawn_texts)
@@ -1489,7 +1882,17 @@ def _check_key_object_missing(scene: dict) -> list[dict]:
         # frame is out-of-frame context, not a missing drawing.
         if macro and not _has_kw(fgmg_raw, _KEY_OBJECT_PHRASES[canon]):
             continue
-        missing.append(phrase)
+        if canon in walk_pos:
+            mechanism = (
+                f"beyond the focal cap (slot-walk position {walk_pos[canon]} "
+                f"of {len(slot_items)}, {budget} free slot(s) after stored props; "
+                f"cap-4 drop recorded for the round-6 cap decision, not a final verdict)"
+            )
+        elif not _text_names_canon(bg_place_norm, canon):
+            mechanism = "named only in action_description/visual_action (the bg inference never scans choreography)"
+        else:
+            mechanism = "named in bg_description but placed by no slot-walk occupant"
+        missing.append(f"{phrase} ({mechanism})")
     if not missing:
         return []
     return [{
@@ -1499,8 +1902,8 @@ def _check_key_object_missing(scene: dict) -> list[dict]:
             f"key_object_missing: bg_description/action_description names "
             f"{', '.join(missing)} but no drawn record evidences "
             f"{'it' if len(missing) == 1 else 'them'} (no matching focal prop, "
-            f"hero, animated asset or recipe component, and no focal slot "
-            f"left in the render-time inference from bg_description)"
+            f"hero, animated asset, recipe component or shot_spec object, "
+            f"and no focal slot left in the render-time inference from bg_description)"
         ),
     }]
 
@@ -1642,6 +2045,13 @@ def _check_recipe_family(scene: dict) -> list[dict]:
 _EXCESS_MIN_OCCURRENCES = 3
 _EXCESS_ATMOSPHERE = frozenset({"cloud", "fog", "mist", "smoke", "sky", "water",
                                 "rain", "storm", "wind", "fire", "flame", "light"})
+# Scene-carried episode context for check (j), mirroring the
+# ``_focal_repetition`` pattern (world_composer / scene_architect):
+# the episode-level attach runs once, each scene carries only its
+# own entries, and a single-scene caller reads them without ever
+# seeing the episode list or any global state. Entry shape:
+# {query, slot, scale, occurrence, total}, JSON-serialisable.
+_EXCESS_REPEAT_KEY = "_excess_repeat"
 
 
 def _focal_repeat_key(focal: dict):
@@ -1672,11 +2082,17 @@ def _focal_named_in_shot(scene: dict, canon: str) -> bool:
     return _has_kw(text, (canon, canon + "s", canon + "es"))
 
 
-def _check_excess_repeat(scenes: list, index: int) -> list[dict]:
-    if not isinstance(scenes, list) or index < 0 or index >= len(scenes):
-        return []
-    # Count identical placements across the whole episode, in order.
+def _excess_repeat_occurrences(scenes) -> dict[tuple, list[int]]:
+    """Identical focal placements across the episode, in order.
+
+    ``{repeat key: [scene indices...]}`` over every scene's stored
+    world_recipe focal props. Pure and read-only: callers that only
+    hold one scene cannot build this, which is exactly why the
+    scene-carried form exists.
+    """
     occurrences: dict[tuple, list[int]] = {}
+    if not isinstance(scenes, (list, tuple)):
+        return occurrences
     for i, sc in enumerate(scenes):
         if not isinstance(sc, dict):
             continue
@@ -1690,31 +2106,27 @@ def _check_excess_repeat(scenes: list, index: int) -> list[dict]:
             if key is None:
                 continue
             occurrences.setdefault(key, []).append(i)
-    scene = scenes[index]
-    if not isinstance(scene, dict):
-        return []
-    recipe = scene.get("world_recipe")
-    if not isinstance(recipe, dict):
-        return []
+    return occurrences
+
+
+def _excess_repeat_kept_items(scene: dict, items: list[tuple]) -> list[tuple]:
+    """The (key, total, position) items check (j) actually flags.
+
+    The shared guard for both context routes: atmosphere queries,
+    sub-threshold totals/positions, hero/subject focals and focals
+    this shot's own prose names are never flagged. ``items`` must
+    already be deduped by key for this scene.
+    """
     intent = _intent(scene)
-    hero_norm = _norm_words(str(intent.get("hero_prop") or "") + " " + str(intent.get("subject") or ""))
-    flagged: list[str] = []
-    seen_keys: set[tuple] = set()
-    for fp in (recipe.get("focal_props") or []):
-        if not isinstance(fp, dict):
-            continue
-        key = _focal_repeat_key(fp)
-        if key is None or key in seen_keys:
-            continue
-        seen_keys.add(key)
-        canon, slot, scale = key
+    hero_norm = _norm_words(
+        str(intent.get("hero_prop") or "") + " " + str(intent.get("subject") or "")
+    )
+    kept: list[tuple] = []
+    for key, total, position in items:
+        canon = key[0]
         if canon in _EXCESS_ATMOSPHERE:
             continue
-        occ = occurrences.get(key, [])
-        if len(occ) < _EXCESS_MIN_OCCURRENCES:
-            continue
-        position = occ.index(index) + 1 if index in occ else 0
-        if position < _EXCESS_MIN_OCCURRENCES:
+        if total < _EXCESS_MIN_OCCURRENCES or position < _EXCESS_MIN_OCCURRENCES:
             continue
         if canon in _KEY_OBJECT_PHRASES:
             if _canon_in_drawn_text(hero_norm, canon):
@@ -1723,26 +2135,602 @@ def _check_excess_repeat(scenes: list, index: int) -> list[dict]:
             continue
         if _focal_named_in_shot(scene, canon):
             continue
-        flagged.append(
-            f"'{canon}' (slot={slot}, scale={scale}) in {len(occ)} shots "
-            f"across the episode (occurrence {position} of {len(occ)})"
-        )
-    if flagged:
-        return [{
-            "code": "excess_repeat",
-            "severity": "warning",
-            "message": (
-                f"excess_repeat: focal props repeat identically with no shot naming them: "
-                f"{'; '.join(flagged)}; this shot's bg_description/action_description "
-                f"never names them"
-            ),
-        }]
-    return []
+        kept.append((key, total, position))
+    return kept
+
+
+def _excess_repeat_conflict(items: list[tuple]) -> list[dict]:
+    if not items:
+        return []
+    flagged = [
+        f"'{key[0]}' (slot={key[1]}, scale={key[2]}) in {total} shots "
+        f"across the episode (occurrence {position} of {total})"
+        for key, total, position in items
+    ]
+    return [{
+        "code": "excess_repeat",
+        "severity": "warning",
+        "message": (
+            f"excess_repeat: focal props repeat identically with no shot naming them: "
+            f"{'; '.join(flagged)}; this shot's bg_description/action_description "
+            f"never names them"
+        ),
+    }]
+
+
+def _check_excess_repeat(scenes: list, index: int) -> list[dict]:
+    if not isinstance(scenes, list) or index < 0 or index >= len(scenes):
+        return []
+    scene = scenes[index]
+    if not isinstance(scene, dict):
+        return []
+    recipe = scene.get("world_recipe")
+    if not isinstance(recipe, dict):
+        return []
+    occurrences = _excess_repeat_occurrences(scenes)
+    items: list[tuple] = []
+    seen_keys: set[tuple] = set()
+    for fp in (recipe.get("focal_props") or []):
+        if not isinstance(fp, dict):
+            continue
+        key = _focal_repeat_key(fp)
+        if key is None or key in seen_keys:
+            continue
+        seen_keys.add(key)
+        occ = occurrences.get(key, [])
+        position = occ.index(index) + 1 if index in occ else 0
+        items.append((key, len(occ), position))
+    return _excess_repeat_conflict(_excess_repeat_kept_items(scene, items))
+
+
+def _resolve_scene_index(scene: dict, episode_scenes) -> Optional[int]:
+    """Index of ``scene`` in ``episode_scenes``: identity, then id, then number."""
+    if not isinstance(episode_scenes, (list, tuple)):
+        return None
+    for i, candidate in enumerate(episode_scenes):
+        if candidate is scene:
+            return i
+    cur_id = scene.get("id") if isinstance(scene, dict) else None
+    cur_num = scene.get("scene_number") if isinstance(scene, dict) else None
+    for i, candidate in enumerate(episode_scenes):
+        if not isinstance(candidate, dict):
+            continue
+        if cur_id is not None and candidate.get("id") == cur_id:
+            return i
+        if cur_num is not None and candidate.get("scene_number") == cur_num:
+            return i
+    return None
+
+
+def excess_repeat_entries(scene: dict, episode_scenes) -> list[dict]:
+    """Scene-carried (j) entries for one scene (the ``_excess_repeat`` form).
+
+    Pure: reads the scene's stored recipe + the episode list, returns
+    a JSON-serialisable list of {query, slot, scale, occurrence,
+    total} for the focals of THIS scene that check (j) would flag
+    at this scene's position. Empty when the scene has no flag
+    candidate. Used by :func:`attach_excess_repeat_context` and by
+    the pins; the render path never needs it directly, because
+    the renderer passes the episode list explicitly and the
+    carried form is the fallback for single-scene callers.
+    """
+    if not isinstance(scene, dict):
+        return []
+    recipe = scene.get("world_recipe")
+    if not isinstance(recipe, dict):
+        return []
+    index = _resolve_scene_index(scene, episode_scenes)
+    if index is None:
+        return []
+    occurrences = _excess_repeat_occurrences(episode_scenes)
+    items: list[tuple] = []
+    seen_keys: set[tuple] = set()
+    by_key: dict[tuple, dict] = {}
+    for fp in (recipe.get("focal_props") or []):
+        if not isinstance(fp, dict):
+            continue
+        key = _focal_repeat_key(fp)
+        if key is None or key in seen_keys:
+            continue
+        seen_keys.add(key)
+        occ = occurrences.get(key, [])
+        position = occ.index(index) + 1 if index in occ else 0
+        items.append((key, len(occ), position))
+        by_key[key] = fp
+    kept = _excess_repeat_kept_items(scene, items)
+    entries: list[dict] = []
+    for key, total, position in kept:
+        fp = by_key[key]
+        try:
+            scale = float(fp.get("scale"))
+        except (TypeError, ValueError):
+            scale = str(fp.get("scale") or "")
+        entries.append({
+            "query": str(fp.get("query") or ""),
+            "slot": str(fp.get("slot") or ""),
+            "scale": scale,
+            "occurrence": position,
+            "total": total,
+        })
+    return entries
+
+
+def attach_excess_repeat_context(scenes: list[dict]) -> list[dict]:
+    """Attach per-shot ``_excess_repeat`` context to every scene.
+
+    The episode-level attach for check (j), mirroring
+    scene_architect._attach_focal_repetition_context: each scene
+    gets its own entries (or has a stale key removed when it has
+    none), so a later single-scene flagging call can fire (j)
+    without the episode list. Never raises: a failure here must
+    not block the flagging that already ran.
+    """
+    if not isinstance(scenes, list):
+        return scenes
+    for sc in scenes:
+        if not isinstance(sc, dict):
+            continue
+        try:
+            entries = excess_repeat_entries(sc, scenes)
+        except Exception:
+            continue
+        if entries:
+            sc[_EXCESS_REPEAT_KEY] = entries
+        else:
+            sc.pop(_EXCESS_REPEAT_KEY, None)
+    return scenes
+
+
+def _carried_excess_repeat_entries(scene: dict) -> list[dict]:
+    """Validated ``_excess_repeat`` entries carried on one scene."""
+    carried = scene.get(_EXCESS_REPEAT_KEY) if isinstance(scene, dict) else None
+    if not isinstance(carried, list) or not carried:
+        return []
+    entries: list[dict] = []
+    for entry in carried:
+        if not isinstance(entry, dict):
+            continue
+        query = str(entry.get("query") or "").strip()
+        if not query:
+            continue
+        try:
+            scale = float(entry.get("scale"))
+        except (TypeError, ValueError):
+            scale = str(entry.get("scale") or "")
+        try:
+            occurrence = int(entry.get("occurrence") or 0)
+            total = int(entry.get("total") or 0)
+        except (TypeError, ValueError):
+            continue
+        if occurrence < _EXCESS_MIN_OCCURRENCES or total < _EXCESS_MIN_OCCURRENCES:
+            continue
+        if occurrence > total:
+            continue
+        entries.append({
+            "query": query,
+            "slot": str(entry.get("slot") or ""),
+            "scale": scale,
+            "occurrence": occurrence,
+            "total": total,
+        })
+    return entries
+
+
+def _check_excess_repeat_carried(scene: dict, entries: list[dict]) -> list[dict]:
+    """Check (j) from scene-carried entries alone (no episode list).
+
+    An entry only fires when the focal it names is still present in
+    this scene's stored recipe (same repeat key): a stale entry
+    left over from an earlier recipe edit stays silent. The hero /
+    named / atmosphere guards run again here, so a stale entry
+    cannot flag a focal this shot now names or owns.
+    """
+    if not isinstance(scene, dict) or not entries:
+        return []
+    recipe = scene.get("world_recipe")
+    if not isinstance(recipe, dict):
+        return []
+    present: set[tuple] = set()
+    for fp in (recipe.get("focal_props") or []):
+        if isinstance(fp, dict):
+            key = _focal_repeat_key(fp)
+            if key is not None:
+                present.add(key)
+    items: list[tuple] = []
+    seen_keys: set[tuple] = set()
+    for entry in entries:
+        key = _focal_repeat_key(entry)
+        if key is None or key in seen_keys or key not in present:
+            continue
+        seen_keys.add(key)
+        items.append((key, entry["total"], entry["occurrence"]))
+    return _excess_repeat_conflict(_excess_repeat_kept_items(scene, items))
 
 
 # ---------------------------------------------------------------------------
 # Public API.
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# (k) shot_spec consumption (R6 design, SHOT_SPEC_DESIGN.md §1/§1b/§2/§8).
+#
+# Purely defensive: ``shot_spec`` exists nowhere in the code at
+# e5bbd7e, so every sub-check below returns [] when the scene carries
+# no dict-valued ``shot_spec`` — all current fixtures and pins are
+# unaffected by construction. When a spec IS present it is the sole
+# drawing truth, so the contract consumes it directly instead of
+# inferring the same facts from prose (narration/title are never
+# evidence for anything here, as everywhere in this module).
+#
+# What is checked, and what deliberately is not:
+#   * theme family — only when ``theme.family`` is a recognised
+#     ``_THEME_PLACES`` theme differing from ``world_theme``.
+#     Unknown families are never flagged (the vocabulary is the
+#     design's, not this module's to extend).
+#   * structural — only for present ``objects[]`` entries: empty
+#     ``asset``, or ``layer`` outside the §1 three-value enum.
+#     Other enums (camera/physics/fx/character verbs) are NOT
+#     validated: their vocabularies are not listed in the design,
+#     so inventing them here would FP on legal R6 values. A missing
+#     ``objects`` key is tolerated (partial specs; completeness is
+#     the server validator's job per §2).
+#   * richness floor (§1b) — on ``objects[]`` ONLY: foreground and
+#     midground >= 3 objects each, background >= 1 object with a
+#     depth, ``theme.light`` and ``theme.palette`` non-empty. The
+#     floor counts DECLARED objects in the spec, not placed ones:
+#     placement under today's caps may still drop them
+#     (cap_tension_hard — the floor is unreachable under the
+#     current 4/6 caps; the per-layer proposal is unapproved).
+#     Those drops surface in the (h) / reconciler records, never
+#     by silently lowering this floor or by counting recipe
+#     objects as floor objects. The floor is deliberately NOT applied to prose: measured on the
+#     50 round-3 fixture shots, a FG>=3/MG>=3 prose-chunk floor
+#     passes 0/50 shots including all 8 MATCH shots (e.g. F1 S1
+#     FG=2, F3 S2 FG=0/MG=0 — macro/establishing shots are
+#     legitimately thin in prose), so it would manufacture FPs.
+#     The prose layer-counting primitive for any future revisit is
+#     ``_bg_chunk_segments``. Richness validation at ingest (server,
+#     R5-E/R6) owns the LLM-output floor; this check guards only
+#     the machine-readable form.
+#   * layer consistency (§1b) — a spec object whose asset IS named
+#     in ``bg_description`` prose, but in no segment of the layer
+#     the spec assigns it to. Assets absent from prose are silent
+#     (thin prose is the richness/repair path, not a contradiction),
+#     and library-prefixed asset ids that match no prose phrase
+#     simply do not cross-check (their canonical mapping is the
+#     registry's job). Matching is phrase containment on normalised
+#     text, never keyword inference.
+#   * primary (§8) — exactly one object must carry ``primary: true``,
+#     and it must carry a ``slot`` and a positive numeric ``scale``
+#     (without placement it cannot be placed most prominent). Scale
+#     COMPARISONS across objects are deliberately not made: the
+#     design lists ``scale``/``depth`` without defining their
+#     semantics, so a supporting object with a larger raw scale
+#     (e.g. foreground perspective) is not evidence of lopsidedness.
+#
+# NOT checkable from this module's records (insertion points for R6):
+#   * consumption audit (§1b-b) — whether every described object
+#     was placed, and a named reason for every dropped one. Needs
+#     the composer's per-object placement records (placed / dropped
+#     + reason), which do not exist yet. Today the closest audit is
+#     check (h)'s mechanism text (beyond-cap / action-only /
+#     no-occupant) plus the reconciler's own string reasons
+#     (``bg_object_cap:`` / ``bg_object_gated:`` / ``bg_object_covered:``)
+#     that compile already appends to review_reasons. R6 should
+#     formalise those strings into structured per-object records
+#     and read them HERE first, in a new check, before (h).
+#   * primary prominence IN THE FRAME (§8a, §10 scale) — whether
+#     the primary is the largest/most visible object as rendered,
+#     and whether a supporting object covers/overwhelms it (golden
+#     must-not #4: the eastward streak smaller than decoration).
+#     Needs per-object visible-area records from the composer
+#     (bbox + occlusion fraction after layout and crop).
+#     INSERTION POINT: in this section, compare the primary's
+#     visible fraction against each supporting object's; flag
+#     ``primary_overwhelmed`` when a supporter is more visible,
+#     ``primary_occluded`` when the primary's visible fraction is
+#     ~0. Never infer coverage or cropping from prose or from
+#     the slot walk. Depth separation (§10: scale-by-depth,
+#     occlusion, detail falloff) is verified from the SAME
+#     records — depth VALUE semantics are undefined in the
+#     design, so no depth check is made from spec numbers here.
+#   * motion readable from the frame (§10, golden must-not #2: a
+#     calm street while the shot needs sideways streaks). Needs
+#     the composer's applied-motion record (camera movement
+#     applied, motion-blur/streak FX applied, streak objects
+#     placed). The spec's camera/fx enums are unlisted target
+#     vocabulary (§9 warning), so their presence cannot be
+#     validated here. INSERTION POINT: when the composer writes
+#     the applied-motion record, read it HERE and flag
+#     ``shot_motion_missing`` when a fly/whip-pan beat has no
+#     motion evidence in the frame.
+#   * unrelated overlay pasted over the main idea (golden
+#     must-not #3: the globe GFX over the flight path). NOT
+#     checkable here at all today: no scene field carries GFX /
+#     overlay records at e5bbd7e (no gfx-ish key exists in the
+#     code or the fixtures), and a general "stored asset unnamed
+#     in prose" check was measured and REJECTED — it flags 8/8
+#     MATCH fixture shots, because theme ambient assets (sea
+#     bubbles, lava sparks, coffee steam, bird flocks) are
+#     legitimately unnamed in prose. INSERTION POINT: the R6
+#     composer must record every pasted overlay with its source
+#     (spec object / prose chunk / template default); a new
+#     check HERE then flags overlays whose source is neither the
+#     spec nor the prose and which occlude the primary's flight
+#     path. The context gate at compile time remains the live
+#     defence for the stray globe until then.
+#   * the one-sentence check (§8b) is a human inspector's job and
+#     needs no new record field from this module: the primary is
+#     already recorded on the scene itself as
+#     ``shot_spec.objects[].primary`` in episode.json, and the
+#     covered-object records above are the composer's to write.
+#     The inspector writes the sentence from the frame FIRST, then
+#     grades it against episode.json — the contract must never
+#     leak the intended sentence into the frame path.
+# ---------------------------------------------------------------------------
+
+_SPEC_LAYERS = frozenset({"foreground", "midground", "background"})
+_SPEC_RICHNESS_FLOOR = {"foreground": 3, "midground": 3}
+
+
+def _spec_entries(spec: dict) -> list[dict] | None:
+    """The ``objects[]`` entries of a shot_spec, or None if absent.
+
+    A non-list ``objects`` value is a structural problem, reported by
+    the caller as ``shot_spec_invalid``; an absent key means a
+    partial spec and is tolerated (returns None).
+    """
+    objects = spec.get("objects")
+    if objects is None:
+        return None
+    if not isinstance(objects, list):
+        return objects  # sentinel: caller reports it, never iterates
+    return [e for e in objects if isinstance(e, dict)]
+
+
+def _spec_layer_prose(scene: dict) -> dict[str, str]:
+    """Normalised ``bg_description`` text per layer, for §1b cross-counts."""
+    per_layer: dict[str, list[str]] = {}
+    bg = str(scene.get("bg_description") or scene.get("background") or "")
+    for layer, body in _bg_chunk_segments(bg):
+        per_layer.setdefault(layer, []).append(body)
+    return {layer: _norm_words(" ".join(bodies)) for layer, bodies in per_layer.items()}
+
+
+def _spec_asset_named(asset_norm: str, layer_norm: str) -> bool:
+    """Whether normalised prose text names a normalised spec asset.
+
+    Phrase containment, with plural tolerance for single-token
+    assets. Multi-token assets match only as a phrase: a library
+    id such as ``kenney_clock_tower`` matches nothing in prose and
+    is simply not cross-checked.
+    """
+    if not asset_norm or not layer_norm:
+        return False
+    if _phrase_pos(layer_norm, asset_norm) is not None:
+        return True
+    if " " not in asset_norm:
+        tokens = layer_norm.split()
+        return any(tok == asset_norm or tok == asset_norm + "s" or tok == asset_norm + "es" for tok in tokens)
+    return False
+
+
+def _check_shot_spec(scene: dict) -> list[dict]:
+    spec = _shot_spec(scene)
+    if spec is None:
+        return []
+    conflicts: list[dict] = []
+
+    # Theme family (§2): only recognised families can contradict.
+    theme = spec.get("theme")
+    family = ""
+    if isinstance(theme, dict):
+        family = str(theme.get("family") or "").strip().lower()
+    if family and family in _THEME_PLACES:
+        world_theme = str(scene.get("world_theme") or "").strip().lower()
+        if world_theme and family != world_theme:
+            conflicts.append({
+                "code": "shot_spec_theme",
+                "severity": "warning",
+                "message": (
+                    f"shot_spec_theme: shot_spec.theme.family={family} "
+                    f"but world_theme={world_theme}; the spec family wins, "
+                    f"world_theme is stale"
+                ),
+            })
+
+    entries = _spec_entries(spec)
+    if entries is None:
+        return conflicts
+    if not isinstance(entries, list):
+        conflicts.append({
+            "code": "shot_spec_invalid",
+            "severity": "warning",
+            "message": "shot_spec_invalid: shot_spec.objects is not a list",
+        })
+        return conflicts
+
+    # Structural (§2): asset present, layer in the §1 enum.
+    placed: list[dict] = []
+    for entry in entries:
+        asset = str(entry.get("asset") or "").strip()
+        layer = str(entry.get("layer") or "").strip().lower()
+        problems = []
+        if not asset:
+            problems.append("asset is empty")
+        if layer and layer not in _SPEC_LAYERS:
+            problems.append(f"layer={layer} is outside foreground/midground/background")
+        elif not layer:
+            problems.append("layer is empty")
+        if problems:
+            conflicts.append({
+                "code": "shot_spec_invalid",
+                "severity": "warning",
+                "message": (
+                    f"shot_spec_invalid: shot_spec object {asset or entry!r} "
+                    f"has {'; '.join(problems)}"
+                ),
+            })
+        elif asset:
+            placed.append({"asset": asset, "layer": layer, "entry": entry})
+
+    # Richness floor (§1b) on objects[] + theme light/palette.
+    counts = {layer: 0 for layer in _SPEC_LAYERS}
+    bg_has_depth = False
+    for item in placed:
+        counts[item["layer"]] += 1
+        if item["layer"] == "background":
+            depth = item["entry"].get("depth")
+            if isinstance(depth, (int, float)) and not isinstance(depth, bool):
+                bg_has_depth = True
+    richness_problems: list[str] = []
+    for layer, floor in _SPEC_RICHNESS_FLOOR.items():
+        if counts[layer] < floor:
+            richness_problems.append(
+                f"{layer} has {counts[layer]} object(s), floor is {floor}"
+            )
+    if counts["background"] < 1:
+        richness_problems.append("background has no object")
+    elif not bg_has_depth:
+        richness_problems.append("background object(s) have no depth")
+    if not isinstance(theme, dict):
+        richness_problems.append("theme is missing (light/palette/family unknown)")
+    else:
+        for field in ("light", "palette"):
+            value = theme.get(field)
+            empty = value is None or (isinstance(value, (str, list, dict)) and not value)
+            if empty:
+                richness_problems.append(f"theme.{field} is empty")
+    if richness_problems:
+        conflicts.append({
+            "code": "shot_spec_richness",
+            "severity": "warning",
+            "message": (
+                "shot_spec_richness: shot_spec is below the richness floor "
+                f"({'; '.join(richness_problems)})"
+            ),
+        })
+
+    # Layer consistency (§1b): spec layer vs the layer prose names it in.
+    layer_prose = _spec_layer_prose(scene)
+    if any(layer_prose.values()):
+        for item in placed:
+            asset_norm = _norm_words(item["asset"])
+            named_layers = [
+                layer for layer, text in layer_prose.items()
+                if _spec_asset_named(asset_norm, text)
+            ]
+            if named_layers and item["layer"] not in named_layers:
+                conflicts.append({
+                    "code": "shot_spec_consistency",
+                    "severity": "warning",
+                    "message": (
+                        f"shot_spec_consistency: shot_spec places {item['asset']} "
+                        f"in {item['layer']} but bg_description names it in "
+                        f"{'/'.join(named_layers)}"
+                    ),
+                })
+
+    # Primary (§8): exactly one, with placement.
+    primaries = [item for item in placed if item["entry"].get("primary") is True]
+    if not primaries:
+        conflicts.append({
+            "code": "shot_spec_primary",
+            "severity": "warning",
+            "message": (
+                "shot_spec_primary: no shot_spec object carries primary=true; "
+                "the shot's main idea is not encoded"
+            ),
+        })
+    elif len(primaries) > 1:
+        names = ", ".join(item["asset"] for item in primaries)
+        conflicts.append({
+            "code": "shot_spec_primary",
+            "severity": "warning",
+            "message": (
+                f"shot_spec_primary: {len(primaries)} objects carry primary=true "
+                f"({names}); the main idea must be exactly one object"
+            ),
+        })
+    else:
+        entry = primaries[0]["entry"]
+        missing = []
+        if not str(entry.get("slot") or "").strip():
+            missing.append("slot")
+        scale = entry.get("scale")
+        if not (isinstance(scale, (int, float)) and not isinstance(scale, bool) and scale > 0):
+            missing.append("scale")
+        if missing:
+            conflicts.append({
+                "code": "shot_spec_primary",
+                "severity": "warning",
+                "message": (
+                    f"shot_spec_primary: primary object {primaries[0]['asset']} "
+                    f"has no usable {'/'.join(missing)}; it cannot be placed "
+                    f"largest/most prominent"
+                ),
+            })
+    return conflicts
+
+
+# ---------------------------------------------------------------------------
+# (l) LIGHT / PALETTE presence in a labelled description (§1b floor,
+# §10 cinematic scale: light).
+#
+# A description written in the 5-layer labelled format that leaves
+# LIGHT or PALETTE empty has no readable light: no source, no
+# shadow direction, nothing to lead the eye to the main idea. Only
+# the presence of the segments is checked here — whether the light
+# described is CONSISTENT (source + shadow direction + bright/dark
+# zones matching LIGHT, and the light actually applied in the
+# frame) needs the composer's applied-atmosphere record, which
+# does not exist yet. INSERTION POINT (R6): read the composer's
+# per-shot atmosphere record (light source, shadow direction,
+# applied palette) HERE and flag light_applied_mismatch when it
+# contradicts the LIGHT segment or the spec theme; never infer
+# applied light from prose. Only descriptions naming all three
+# spatial layers are judged: a terse one-label description never
+# claimed the 5-layer format, and unlabelled prose predates the
+# floor — flagging either would punish brevity/old scenes for a
+# new-pipeline requirement. Measured:
+# all 50 round-3 fixture descriptions carry both segments, so
+# this check fires on 0 fixture shots.
+#
+# This check never certifies anything: like every check in this
+# module it can only flag a missing piece. A shot with all
+# segments present is NOT "cinematic" — §10 is proven only by
+# render + eye check (one-sentence §8 + 4-point bar), never by
+# a count of objects or checks. No check here emits a pass.
+# ---------------------------------------------------------------------------
+
+def _check_light_palette_present(scene: dict) -> list[dict]:
+    bg = str(scene.get("bg_description") or scene.get("background") or "")
+    if not bg.strip():
+        return []
+    # Only a description that names all three spatial layers is
+    # judged: a terse one-label description (e.g. a single
+    # FOREGROUND line in a mechanism test) never claimed the
+    # 5-layer format, and flagging it would punish brevity, not
+    # missing light. Unlabelled prose is silent for the same
+    # reason (that format predates the floor).
+    labels = {m.group(1).lower() for m in _BG_SEGMENT_RE.finditer(bg)}
+    if not {"foreground", "midground", "background"} <= labels:
+        return []
+    segments = _split_bg_segments(bg)
+    missing = [name for name in ("light", "palette") if not segments[name].strip()]
+    if not missing:
+        return []
+    return [{
+        "code": "bg_light_palette",
+        "severity": "warning",
+        "message": (
+            f"bg_light_palette: bg_description names all three spatial layers "
+            f"but the {' and '.join(missing).upper()} segment(s) "
+            f"{'is' if len(missing) == 1 else 'are'} empty; the shot has no "
+            f"readable light/palette to lead the eye to the main idea"
+        ),
+    }]
+
 
 def build_shot_contract(scene: dict, episode_scenes=None, scene_index=None) -> dict:
     """Resolve one scene into a single checked contract.
@@ -1755,15 +2743,19 @@ def build_shot_contract(scene: dict, episode_scenes=None, scene_index=None) -> d
     theme conflicts also carry ``corrected_theme``.
 
     ``episode_scenes`` / ``scene_index`` are optional episode context
-    for the repeat check (j) only; without them the check is skipped
-    and every other check runs exactly as before.
+    for the repeat check (j) only; without them the check runs from
+    the scene-carried ``_excess_repeat`` context when the scene
+    carries one (attached by :func:`attach_excess_repeat_context`),
+    and is skipped entirely when neither is present — every other
+    check runs exactly as before either way. An explicit episode
+    list always wins over a carried (possibly stale) context.
     """
     if not isinstance(scene, dict):
         scene = {}
     theme = str(scene.get("world_theme") or "city_street").lower()
     intent = _intent(scene)
     shot_type = str(scene.get("shot_type") or "").lower()
-    framing = str(intent.get("framing") or "").lower() or _SHOT_TYPE_FRAMING.get(shot_type, "medium")
+    framing = _effective_framing(scene) or _SHOT_TYPE_FRAMING.get(shot_type, "medium")
     conflicts: list[dict] = []
     conflicts.extend(_check_theme_bg(scene, theme))
     recipe_bg_conflicts = _check_recipe_bg(scene)
@@ -1778,15 +2770,22 @@ def build_shot_contract(scene: dict, episode_scenes=None, scene_index=None) -> d
     conflicts.extend(_check_hero_theme(scene, theme))
     conflicts.extend(_check_anim_script(scene))
     conflicts.extend(_check_key_object_missing(scene))
+    conflicts.extend(_check_shot_spec(scene))
+    conflicts.extend(_check_light_palette_present(scene))
     if episode_scenes is not None:
         idx = scene_index
         if idx is None:
-            for i, candidate in enumerate(episode_scenes):
-                if candidate is scene:
-                    idx = i
-                    break
+            idx = _resolve_scene_index(scene, episode_scenes)
         if isinstance(idx, int):
             conflicts.extend(_check_excess_repeat(episode_scenes, idx))
+    else:
+        # Scene-carried fallback: the episode-level attach ran
+        # earlier (storyboard choke point / attach helper) and this
+        # scene carries its own repeat entries. Explicit context
+        # above always wins over a stale carried list.
+        carried = _carried_excess_repeat_entries(scene)
+        if carried:
+            conflicts.extend(_check_excess_repeat_carried(scene, carried))
 
     corrected: Optional[str] = None
     for c in conflicts:
@@ -1827,10 +2826,11 @@ def flag_scene_with_contract(scene: dict, episode_scenes=None, scene_index=None)
 
     Mutates ONLY ``needs_review`` / ``review_reasons`` (appended and
     deduped, preserving pre-existing flags). Returns ``scene``.
-    ``episode_scenes`` / ``scene_index`` enable the repeat check (j);
-    the render path calls this one scene at a time without episode
-    context, so (j) flags only ever come from
-    :func:`flag_scenes_with_contract`.
+    ``episode_scenes`` / ``scene_index`` enable the repeat check (j)
+    with an explicit episode list; without them (j) still fires
+    when the scene carries ``_excess_repeat`` context attached by
+    :func:`attach_excess_repeat_context` / :func:`flag_scenes_with_contract`,
+    and stays silent when it carries neither.
     """
     if not isinstance(scene, dict):
         return scene
@@ -1852,10 +2852,18 @@ def flag_scenes_with_contract(scenes: list[dict]) -> list[dict]:
     calls this once, after all staging / camera / rig / asset steps.
 
     The whole list is passed as episode context, so the repeat check
-    (j) runs here as well as the single-scene checks.
+    (j) runs here as well as the single-scene checks. The per-shot
+    ``_excess_repeat`` context is also attached to every scene, so
+    a later single-scene flagging call (for example the render
+    path, which sees one scene at a time) can still fire (j)
+    from the carried entries without the episode list.
     """
     for i, sc in enumerate(scenes or []):
         flag_scene_with_contract(sc, scenes, i)
+    try:
+        attach_excess_repeat_context(scenes)
+    except Exception:
+        pass
     return scenes
 
 
@@ -1888,7 +2896,9 @@ def prepare_render_scene(scene: dict, episode_scenes=None, scene_index=None) -> 
     ``needs_review`` / ``review_reasons`` when the contract conflicts,
     and returns the render-time copy (theme-corrected only on a severe
     theme/bg contradiction, otherwise the original object itself).
-    One validation pass serves both halves.
+    One validation pass serves both halves. The repeat check (j)
+    runs here from ``episode_scenes`` / ``scene_index`` when given,
+    else from the scene-carried ``_excess_repeat`` context.
     """
     if not isinstance(scene, dict):
         return scene
