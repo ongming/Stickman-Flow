@@ -22,6 +22,7 @@ from requests.adapters import HTTPAdapter
 import urllib3.util.connection as urllib3_cn
 
 from modules.image_gen import generate_bg_prompt
+from modules.shot_contract import flag_scenes_with_contract
 from modules.vector_assets import VECTOR_ASSET_CATALOG, infer_animated_assets
 
 load_dotenv()
@@ -2916,6 +2917,13 @@ LOCATION RULE: if two consecutive scenes share the same location, copy world_the
     apply_episode_rig_and_props(topic, scenes, allow_network=True)
     think_and_architect_episode(topic, scenes, api_key=api_key, use_ai=True)
     assign_episode_assets(scenes)
+
+    # Shot contract (Stream A): the single storyboard choke point. After
+    # every staging / camera / rig / asset step has finalised the scenes,
+    # cross-check theme/bg, anim/physics, framing, hidden actor, hero
+    # and anim/script consistency and flag contradictions with
+    # needs_review / review_reasons. Flag-only: no field is rewritten.
+    flag_scenes_with_contract(scenes)
 
     return {
         "title": str(data.get("title", topic)).strip(),

@@ -17,6 +17,8 @@ from typing import Optional, Union
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
+from modules.shot_contract import prepare_render_scene
+
 WORLD_THEMES = {
     "bedroom_night": "Phòng ngủ ánh trăng",
     "living_room": "Phòng khách gia đình",
@@ -2755,6 +2757,12 @@ def render_unified_2d_frame(
       2. draw_stickman_fn (Character Actor + character_cfg -> RGBA)
       3. _apply_shot_camera (Live Face-Lock + 12 Spring/Multi-Beat Motions + 6 Lens FX + Transitions -> RGB)
     """
+    # Shot contract (Stream A): the single render choke point. Flag the
+    # caller's scene dict (needs_review / review_reasons only), then
+    # render from a copy whose theme is resolved only on a severe
+    # theme-vs-background contradiction; clean and warning-only scenes
+    # render exactly as before (same object, same pixels).
+    scene = prepare_render_scene(scene)
     shot_type = scene.get("shot_type") or "medium"
     cam_motion = scene.get("camera_motion") or "zoom_in"
     cam_fx = scene.get("camera_fx") or "auto"
