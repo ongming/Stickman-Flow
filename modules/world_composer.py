@@ -1381,26 +1381,47 @@ def _render_spec_grade(layer: str) -> tuple[float, float]:
     return depth, round(0.7 + 0.6 * depth, 2)
 
 
-def _render_spec_objects_from_diagram(raw) -> list[dict]:
+def _render_spec_objects_from_diagram(raw) -> tuple[list[dict], dict]:
     """Map a scene_objects diagram exactly as
     script_gen._shot_spec_objects_from_scene_objects does: asset =
     query verbatim, layer (midground fallback), slot = normalised
     {x, y} coordinates when both are numeric else "center_back",
     depth + grade scale. No canonical filter, no dedup, no
     mutation — the builder's own semantics, copied, not improved.
+
+    R8-D: returns ``(objects, coverage)``. The coverage record
+    (``modules.derive_coverage``) gives every diagram entry exactly
+    one outcome: kept, or dropped with a named reason
+    (``invalid-entry:...``). The mapping itself is unchanged.
     """
+    from modules.derive_coverage import build_coverage_record
     out: list[dict] = []
+    cov_entries: list[dict] = []
     if not isinstance(raw, list):
-        return out
+        return out, build_coverage_record("diagram", cov_entries)
     for item in raw:
         if not isinstance(item, dict):
+            cov_entries.append({
+                "candidate": "", "layer": "", "source": "diagram",
+                "outcome": "dropped", "reason": "invalid-entry:not-a-dict",
+                "asset": None, "primary": False,
+                "detail": f"entry type {type(item).__name__}",
+            })
             continue
         query = str(item.get("query") or "").strip()
         if not query:
+            cov_entries.append({
+                "candidate": "", "layer": "", "source": "diagram",
+                "outcome": "dropped", "reason": "invalid-entry:no-query",
+                "asset": None, "primary": False, "detail": None,
+            })
             continue
-        layer = str(item.get("layer") or "midground").strip().lower()
+        raw_layer = str(item.get("layer") or "midground").strip().lower()
+        layer = raw_layer
+        detail = None
         if layer not in _RENDER_SPEC_LAYERS:
             layer = "midground"
+            detail = f"layer-fixed:{raw_layer}->midground"
         if isinstance(item.get("x"), (int, float)) and isinstance(item.get("y"), (int, float)) \
                 and not isinstance(item.get("x"), bool) and not isinstance(item.get("y"), bool):
             slot: object = {"x": float(item["x"]), "y": float(item["y"])}
@@ -1409,10 +1430,15 @@ def _render_spec_objects_from_diagram(raw) -> list[dict]:
         depth, scale = _render_spec_grade(layer)
         out.append({"asset": query, "layer": layer, "slot": slot,
                     "scale": scale, "depth": depth})
-    return out
+        cov_entries.append({
+            "candidate": query, "layer": layer, "source": "diagram",
+            "outcome": "kept", "reason": "kept",
+            "asset": query, "primary": False, "detail": detail,
+        })
+    return out, build_coverage_record("diagram", cov_entries)
 
 
-def _render_spec_objects_from_bg(bg: str, scene: Optional[dict]) -> list[dict]:
+def _render_spec_objects_from_bg(bg: str, scene: Optional[dict]) -> tuple[list[dict], dict]:
     """Map the bg_description fallback diagram through normalize.
 
     scene_objects_from_bg gives per-layer entries; normalize
@@ -1420,54 +1446,146 @@ def _render_spec_objects_from_bg(bg: str, scene: Optional[dict]) -> list[dict]:
     entries with a reason. Only when normalize drops EVERYTHING
     does the empty-normalize fallback keep the raw entries (grade
     scale, layer-default position) — see the section header.
+
+    R8-D: returns ``(objects, coverage)``. Two changes, both inside
+    this function only: (1) normalize's reasons are CAPTURED instead
+    of discarded, so every dropped entry gets one named reason in
+    the coverage record (``modules.derive_coverage`` classifies
+    them); no drop is ever silent. (2) Before normalize, an entry
+    whose query has no resolving form is rescued ONLY by a general
+    grammatical rule (plural / head-noun) whose result already
+    resolves through the focal registry — never a per-topic word,
+    never an invented canonical. The normalize semantics, the cap,
+    and the empty-normalize fallback are otherwise unchanged.
     """
+    from modules.derive_coverage import (
+        build_coverage_record, classify_drop, looks_like_action_or_effect,
+        rescue_query,
+    )
+    from modules.focal_registry import canonical_query as _cq
     entries = scene_objects_from_bg(bg)
     if not entries:
-        return []
+        return [], build_coverage_record("bg", [])
+    # Rescue pass (R8-D): rewrite an entry's query only to a form
+    # the registry already resolves. The ORIGINAL query stays the
+    # record's candidate; the rescued form is the spec asset.
+    work: list[dict] = []
+    rescued_by_index: dict[int, tuple[str, str]] = {}
+    for _idx, _entry in enumerate(entries):
+        _query = str(_entry.get("query") or "").strip()
+        _rescued = rescue_query(_query, _cq) if _query else None
+        if _rescued is not None:
+            _new = dict(_entry)
+            _new["query"] = _rescued[0]
+            work.append(_new)
+            rescued_by_index[_idx] = _rescued
+        else:
+            work.append(_entry)
     try:
-        normalized, _reasons = normalize_scene_objects(entries, scene)
+        normalized, _reasons = normalize_scene_objects(work, scene)
     except Exception:
-        normalized = []
-    if normalized:
-        out: list[dict] = []
-        for obj in normalized:
+        normalized, _reasons = [], []
+    # Match normalized objects back to work entries, in order, by
+    # query string (normalize dedups by canonical, so a later entry
+    # sharing a canonical with an earlier one finds no match here
+    # and is classified as a duplicate drop below).
+    _remaining = list(normalized)
+    kept_obj: dict[int, dict] = {}
+    for _idx, _entry in enumerate(work):
+        _q = str(_entry.get("query") or "")
+        for _j, _obj in enumerate(_remaining):
+            if str(_obj.get("query") or "") == _q:
+                kept_obj[_idx] = _obj
+                del _remaining[_j]
+                break
+    fallback = bool(entries) and not normalized
+    out: list[dict] = []
+    cov_entries: list[dict] = []
+    for _idx, _entry in enumerate(work):
+        _orig = entries[_idx]
+        _cand = str(_orig.get("query") or "")
+        _layer = str(_orig.get("layer") or "midground").strip().lower()
+        if _layer not in _RENDER_SPEC_LAYERS:
+            _layer = "midground"
+        _rescued = rescued_by_index.get(_idx)
+        if _idx in kept_obj:
+            obj = kept_obj[_idx]
             layer = str(obj.get("layer") or "midground").strip().lower()
             if layer not in _RENDER_SPEC_LAYERS:
                 layer = "midground"
             depth, scale = _render_spec_grade(layer)
+            asset = str(obj.get("query") or "")
             out.append({
-                "asset": str(obj.get("query") or ""),
+                "asset": asset,
                 "layer": layer,
                 "slot": {"x": float(obj.get("x")), "y": float(obj.get("y"))},
                 "scale": scale, "depth": depth,
             })
-        return out
-    # Empty-normalize fallback: every entry was unmapped, but the
-    # prose still evidences them; declare them rather than deriving
-    # no spec at all. Positions reuse normalize's layer defaults.
-    out = []
-    for entry in entries:
-        layer = str(entry.get("layer") or "midground").strip().lower()
-        if layer not in _RENDER_SPEC_LAYERS:
-            layer = "midground"
-        dx, dy = _LAYER_DEFAULT_XY[layer]
-        try:
-            x = float(entry.get("x")) if entry.get("x") is not None else dx
-        except (TypeError, ValueError):
-            x = dx
-        try:
-            y = float(entry.get("y")) if entry.get("y") is not None else dy
-        except (TypeError, ValueError):
-            y = dy
-        depth, scale = _render_spec_grade(layer)
-        query = str(entry.get("query") or "").strip()
-        if not query:
+            if _rescued is not None:
+                reason = f"kept:rescued:{_rescued[1]}"
+                detail = f"{_cand}->{asset}"
+            else:
+                reason, detail = "kept", None
+            cov_entries.append({
+                "candidate": _cand, "layer": _layer, "source": "bg",
+                "outcome": "kept", "reason": reason,
+                "asset": asset, "primary": False, "detail": detail,
+            })
             continue
-        out.append({"asset": query, "layer": layer,
-                    "slot": {"x": min(0.97, max(0.03, x)),
-                             "y": min(0.97, max(0.03, y))},
-                    "scale": scale, "depth": depth})
-    return out
+        if fallback:
+            # Empty-normalize fallback: every entry was unmapped, but
+            # the prose still evidences them; declare them rather
+            # than deriving no spec at all. Positions reuse
+            # normalize's layer defaults. (Rescued forms are used
+            # here too; a rescue that resolved would have kept the
+            # entry above, so in practice these are the raw forms.)
+            layer = _layer
+            dx, dy = _LAYER_DEFAULT_XY[layer]
+            try:
+                x = float(_entry.get("x")) if _entry.get("x") is not None else dx
+            except (TypeError, ValueError):
+                x = dx
+            try:
+                y = float(_entry.get("y")) if _entry.get("y") is not None else dy
+            except (TypeError, ValueError):
+                y = dy
+            depth, scale = _render_spec_grade(layer)
+            query = str(_entry.get("query") or "").strip()
+            if not query:
+                continue
+            out.append({"asset": query, "layer": layer,
+                        "slot": {"x": min(0.97, max(0.03, x)),
+                                 "y": min(0.97, max(0.03, y))},
+                        "scale": scale, "depth": depth})
+            cov_entries.append({
+                "candidate": _cand, "layer": _layer, "source": "bg",
+                "outcome": "kept", "reason": "kept:fallback-raw",
+                "asset": query, "primary": False, "detail": None,
+            })
+            continue
+        # Dropped by normalize: exactly one named reason. The entry
+        # canonical (for the duplicate check) is the registry
+        # canonical of the candidate, or of its rescued form.
+        try:
+            _canon = _cq(_cand) or (_cq(_rescued[0]) if _rescued else "") or ""
+        except Exception:
+            _canon = ""
+        try:
+            _gate_canons = match_described_objects(_cand)
+        except Exception:
+            _gate_canons = []
+        _covered = _cand in _NON_FOCAL_CANONICALS or any(
+            str(g) in _NON_FOCAL_CANONICALS for g in (_gate_canons or []))
+        _is_action = looks_like_action_or_effect(
+            _cand, _CHUNK_VERBS, _EFFECT_WORDS)
+        reason = classify_drop(_cand, _layer, _canon, _reasons,
+                               covered=_covered, is_action=_is_action)
+        cov_entries.append({
+            "candidate": _cand, "layer": _layer, "source": "bg",
+            "outcome": "dropped", "reason": reason,
+            "asset": None, "primary": False, "detail": None,
+        })
+    return out, build_coverage_record("bg", cov_entries, fallback=fallback)
 
 
 def _render_spec_name_matches(asset: str, candidate: str, canonical_query) -> bool:
@@ -1664,34 +1782,66 @@ def _render_spec_camera(scene: dict, intent: dict, existing_spec: dict) -> dict:
 
 
 def _derive_render_shot_spec(scene: dict):
-    """Build the render-time shot_spec for one scene, or None.
+    """Build the render-time shot_spec for one scene, or (None, None).
 
-    Returns None when the scene already carries a spec with a
-    non-empty objects[] (leave it absolutely alone), when no
-    objects can be evidenced at all, or when the scene is not a
-    dict. Never mutates its input: every object in the returned
-    spec is freshly built.
+    Returns ``(spec, coverage)``: ``spec`` is the derived shot_spec
+    (or None), and ``coverage`` is the derivation-coverage record
+    (``modules.derive_coverage``) giving every consulted candidate
+    exactly one outcome — kept in the spec, or dropped with a named
+    reason. Returns ``(None, None)`` when the scene already carries
+    a spec with a non-empty objects[] (leave it absolutely alone),
+    when no objects can be evidenced at all, or when the scene is
+    not a dict. Never mutates its input: every object in the
+    returned spec is freshly built, and the record is fresh data.
+
+    R8-D: the coverage record is built by the two object functions;
+    this function only marks the primary in it and records which
+    source was consulted (a stored diagram shadows the bg
+    candidates; a diagram that yields nothing falls through to bg
+    and its invalid entries are counted, not silently passed over).
+    Primary precedence, the prominence boost, character, camera,
+    theme, physics and fx are UNCHANGED from R7-A.
     """
     if not isinstance(scene, dict):
-        return None
+        return None, None
     existing = scene.get("shot_spec")
     if isinstance(existing, dict):
         objs = existing.get("objects")
         if isinstance(objs, list) and len(objs) > 0:
-            return None
+            return None, None
     existing_spec = existing if isinstance(existing, dict) else {}
     intent = scene.get("shot_intent")
     intent = intent if isinstance(intent, dict) else {}
     # Objects: stored diagram first (builder mapping), else the
     # bg_description fallback through normalize.
-    objects = _render_spec_objects_from_diagram(scene.get("scene_objects"))
+    objects, coverage = _render_spec_objects_from_diagram(scene.get("scene_objects"))
     if not objects:
-        objects = _render_spec_objects_from_bg(str(scene.get("bg_description") or ""), scene)
+        _diagram_dropped = coverage.get("dropped", 0)
+        objects, coverage = _render_spec_objects_from_bg(str(scene.get("bg_description") or ""), scene)
+        if _diagram_dropped:
+            coverage["diagram_invalid_dropped"] = _diagram_dropped
+    else:
+        # The diagram won: bg candidates were never consulted.
+        try:
+            coverage["shadowed_bg_candidates"] = len(
+                scene_objects_from_bg(str(scene.get("bg_description") or "")))
+        except Exception:
+            coverage["shadowed_bg_candidates"] = 0
     if not objects:
-        return None
+        return None, None
     primary_idx = _render_spec_pick_primary(objects, scene, intent)
     for i, obj in enumerate(objects):
         obj["primary"] = (i == primary_idx)
+    # Mark the primary in the coverage record (kept entries are in
+    # spec order, so the primary_idx-th kept entry is the primary).
+    _kept_seen = -1
+    for _entry in coverage.get("entries", []):
+        if _entry.get("outcome") == "kept":
+            _kept_seen += 1
+            if _kept_seen == primary_idx:
+                _entry["primary"] = True
+    if 0 <= primary_idx < len(objects):
+        coverage["primary"] = objects[primary_idx].get("asset")
     # Prominence boost (plan-path rule): the primary is strictly
     # the largest object, capped at 2.0.
     if 0 <= primary_idx < len(objects):
@@ -1709,9 +1859,14 @@ def _derive_render_shot_spec(scene: dict):
     physics = str(scene.get("world_physics") or "normal").strip()
     if physics not in _RENDER_SPEC_PHYSICS:
         physics = "normal"
+    # R8-D: a missing / non-list intent fx is no fx (previously the
+    # comprehension iterated a None and the whole derivation
+    # degraded to None — a scene with no shot_intent lost its spec
+    # entirely, silently).
     fx_raw = intent.get("fx")
-    fx = [str(f) for f in fx_raw
-          if isinstance(fx_raw, list) and str(f) in _RENDER_SPEC_FX and str(f) not in ("auto", "none")]
+    fx_list = fx_raw if isinstance(fx_raw, list) else []
+    fx = [str(f) for f in fx_list
+          if str(f) in _RENDER_SPEC_FX and str(f) not in ("auto", "none")]
     return {
         "objects": objects,
         "character": _render_spec_character(scene, existing_spec),
@@ -1719,7 +1874,20 @@ def _derive_render_shot_spec(scene: dict):
         "theme": theme,
         "physics": physics,
         "fx": fx,
-    }
+    }, coverage
+
+
+def _derive_with_coverage(scene):
+    """``(spec, coverage)`` with derive's swallow-exceptions safety.
+
+    The one place the ``(None, None)`` degradation lives, shared by
+    :func:`derive_render_shot_spec` (spec only, public API
+    unchanged) and :func:`populate_render_spec` (spec + record).
+    """
+    try:
+        return _derive_render_shot_spec(scene)
+    except Exception:
+        return None, None
 
 
 def derive_render_shot_spec(scene) -> Optional[dict]:
@@ -1734,12 +1902,12 @@ def derive_render_shot_spec(scene) -> Optional[dict]:
     boundary. Narration is spoken-only: it is read here solely as
     a primary-selection vote among objects already evidenced by
     the diagram / bg_description, never as a source of objects,
-    places or actions.
+    places or actions. R8-D: the derivation-coverage record is NOT
+    returned here (public API unchanged); it travels on the
+    render-time copy built by :func:`populate_render_spec`.
     """
-    try:
-        return _derive_render_shot_spec(scene)
-    except Exception:
-        return None
+    derived, _coverage = _derive_with_coverage(scene)
+    return derived
 
 
 def populate_render_spec(scene):
@@ -1756,6 +1924,20 @@ def populate_render_spec(scene):
     derivation yields nothing, the original object is returned.
     Idempotent: populate(populate(x)) returns the same spec (the
     second call hits the already-derived short-circuit).
+
+    R8-D: the copy ALSO carries ``_derive_coverage``, the
+    derivation-coverage record (every consulted candidate: kept or
+    dropped with a named reason). The record lives ONLY on the
+    copy — the caller's dict gains no ``shot_spec`` /
+    ``_shot_spec_source`` / ``_derive_coverage`` key, exactly as
+    the derived spec itself never reaches the episode dump. One
+    compact pointer IS written to the shared review channel: when
+    the record has drops and the caller already carries a
+    ``review_reasons`` list, a single deduped
+    ``derive_coverage:<kept>/<candidates>:dropped=<n>`` reason is
+    appended to that shared list, so the coverage is checkable in
+    the post-render dump without flooding it. No list is created
+    here, and ``needs_review`` is never set here.
     """
     if not isinstance(scene, dict):
         return scene
@@ -1764,12 +1946,23 @@ def populate_render_spec(scene):
         return scene
     if scene.get("_shot_spec_source") == "render_derived":
         return scene
-    derived = derive_render_shot_spec(scene)
+    derived, coverage = _derive_with_coverage(scene)
     if derived is None:
         return scene
     out = dict(scene)
     out["shot_spec"] = derived
     out["_shot_spec_source"] = "render_derived"
+    if isinstance(coverage, dict):
+        out["_derive_coverage"] = coverage
+        try:
+            from modules.derive_coverage import coverage_summary_reason
+            _summary = coverage_summary_reason(coverage)
+        except Exception:
+            _summary = None
+        if _summary:
+            _reasons = out.get("review_reasons")
+            if isinstance(_reasons, list) and _summary not in _reasons:
+                _reasons.append(_summary)
     return out
 
 
@@ -2369,6 +2562,716 @@ def _mark_support_props(kept: list, scene: dict) -> None:
             kept[info["idx"]]["support_of"] = best["query"]
 
 
+# ── R8-A: frame-measured primary prominence ─────────────────────────────
+# Round 7 proved the derived shot_spec reaches the draw path, but the
+# DRAWN primary still fails: the spec's scale/slot never reach the
+# focal props reconcile builds (bg prose defaults to scale 1.15 at a
+# slot-preference position), so a primary can be a 1%-of-frame ink
+# fragment sitting directly behind the hero's body column (F2 S08
+# stone tower: 1.1% share, actor-core cover 1.0) while its spec
+# claims scale 1.33. Spec fields are not prominence. This pass
+# therefore measures the primary's DRAWN ink bbox — the fragment
+# resolved exactly as the painters resolve it, at the candidate
+# slot/scale — and iterates re-scale / re-position until the drawn
+# share clears the floor and solid-occluder cover clears the budget.
+# It runs inside reconcile (the single choke point shared by the
+# recipe compile path and the no-recipe overlay path), changes only
+# the primary prop's slot/scale (never membership, so the R6-A caps
+# are untouched), and records every outcome in the returned reasons
+# instead of failing silently. Deterministic and idempotent: the
+# current geometry is always the first candidate, so a geometry that
+# already passes is kept untouched on re-reconcile.
+#
+# Thresholds (no numeric prominence pin existed in the repo; both
+# numbers are borrowed from mechanisms already in the codebase):
+#   * SHARE_FLOOR 0.03: ~250x250px of ink at 1080x1920 (~1/6 of
+#     frame width). Below ~1-2% an object reads as detail, never
+#     as the shot's main idea (F2 S08 tower 1.1%, F4 S09 nest
+#     0.7% at baseline).
+#   * OCCLUSION_BUDGET 0.50 (SOLID occluders only): the overlay
+#     retry solver's own budget — a focal is moved only when hard
+#     cover >= 0.50, so >0.50 covered is "covered" by the
+#     codebase's own definition. The hero is a thin line figure
+#     inside a wide core box (687x989px, 33% of the frame, in the
+#     F2 S08 wide shot): treating its bbox as solid would make
+#     the bar unsatisfiable for ANY centred primary, including
+#     the golden exceptions. Actor-core cover is therefore
+#     reported and MINIMISED (it discounts the ranking score),
+#     never a hard veto — exactly how the existing solver treats
+#     it (actor cover breaks ties, solid cover vetoes).
+#   * MAX_SCALE 2.6: the draw clamp both painters already apply
+#     (compile + overlay clamp scale to [0.5, 2.6]); growing past
+#     it would be silently clamped anyway, so it is the ceiling.
+_PRIMARY_SHARE_FLOOR = 0.03
+_PRIMARY_OCCLUSION_BUDGET = 0.50
+_PRIMARY_MAX_SCALE = 2.6
+_PRIMARY_DESIGN_AREA = 1080.0 * 1920.0
+_SKYISH_QUERY_WORDS = ("cloud", "bird", "seagull", "sun", "moon",
+                       "star", "kite", "airplane")
+_SLOT_PREFS_BY_LAYER = {
+    "foreground": ("left_floor", "right_floor", "center_back",
+                   "back_wall_left", "back_wall_right"),
+    "midground": ("center_back", "left_floor", "right_floor",
+                  "back_wall_left", "back_wall_right"),
+    "background": ("back_wall_left", "back_wall_right", "center_back",
+                   "left_floor", "right_floor"),
+    "sky": ("ceiling_center", "top_center", "center_back"),
+}
+
+
+def _r8a_area(b) -> float:
+    return max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+
+
+def _r8a_cover_frac(inner, outer) -> float:
+    """Fraction of ``inner``'s area covered by ``outer`` (bbox cover)."""
+    ox = max(0.0, min(inner[2], outer[2]) - max(inner[0], outer[0]))
+    oy = max(0.0, min(inner[3], outer[3]) - max(inner[1], outer[1]))
+    area = _r8a_area(inner)
+    return (ox * oy / area) if area > 0 else 0.0
+
+
+def _r8a_fragment_bbox(fragment: str):
+    """Transform-aware drawn bbox of one focal fragment string.
+
+    Self-contained (stdlib ET + affine composition): the fragment
+    is a <g transform="translate rotate scale translate(...)">
+    wrapper around 200x200 local shapes, possibly with a nested
+    <svg viewBox> (vendored library assets). Shapes are measured
+    by control points only (paths), the same approximation the
+    joint solver uses. Returns None when the fragment cannot be
+    parsed or carries no shapes. Never raises.
+    """
+    import xml.etree.ElementTree as _ET
+
+    try:
+        root = _ET.fromstring(
+            '<svg xmlns="http://www.w3.org/2000/svg">' + str(fragment or "") + "</svg>")
+    except Exception:
+        return None
+    try:
+        def _mul(a, b):
+            return (a[0] * b[0] + a[1] * b[2],
+                    a[0] * b[1] + a[1] * b[3],
+                    a[2] * b[0] + a[3] * b[2],
+                    a[2] * b[1] + a[3] * b[3],
+                    a[0] * b[4] + a[1] * b[5] + a[4],
+                    a[2] * b[4] + a[3] * b[5] + a[5])
+
+        def _parse_transform(s):
+            m = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+            for name, args in re.findall(
+                    r"(translate|scale|rotate|matrix)\s*\(([^)]*)\)", s or ""):
+                v = [float(x) for x in re.split(r"[,\s]+", args.strip()) if x]
+                if not v:
+                    continue
+                if name == "translate":
+                    t = (1, 0, 0, 1, v[0], v[1] if len(v) > 1 else 0.0)
+                elif name == "scale":
+                    t = (v[0], 0, 0, v[1] if len(v) > 1 else v[0], 0, 0)
+                elif name == "rotate":
+                    a = math.radians(v[0])
+                    c, sn = math.cos(a), math.sin(a)
+                    if len(v) >= 3:
+                        cx, cy = v[1], v[2]
+                        t = _mul((1, 0, 0, 1, cx, cy),
+                                 _mul((c, -sn, sn, c, 0, 0), (1, 0, 0, 1, -cx, -cy)))
+                    else:
+                        t = (c, -sn, sn, c, 0, 0)
+                else:
+                    if len(v) < 6:
+                        continue
+                    t = tuple(v[:6])
+                m = _mul(m, t)
+            return m
+
+        def _viewbox_map(el):
+            if el.tag.rsplit("}", 1)[-1] != "svg":
+                return (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+            vb = el.get("viewBox") or el.get("viewbox")
+            if not vb:
+                return (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+            nums = [float(v) for v in re.split(r"[,\s]+", vb.strip()) if v]
+            if len(nums) != 4 or nums[2] <= 0 or nums[3] <= 0:
+                return (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+            minx, miny, vw, vh = nums
+            try:
+                x = float(el.get("x", 0) or 0)
+                y = float(el.get("y", 0) or 0)
+            except (TypeError, ValueError):
+                x, y = 0.0, 0.0
+            w, h = el.get("width"), el.get("height")
+            if w is None or h is None:
+                return (1.0, 0.0, 0.0, 1.0, x - minx, y - miny)
+            try:
+                w, h = float(w), float(h)
+            except (TypeError, ValueError):
+                return (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+            par = str(el.get("preserveAspectRatio") or "xMidYMid meet").strip()
+            if par.split()[-1] == "none":
+                sx, sy = w / vw, h / vh
+                return (sx, 0, 0, sy, x - minx * sx, y - miny * sy)
+            s = min(w / vw, h / vh)
+            return (s, 0, 0, s, x + (w - vw * s) / 2.0 - minx * s,
+                    y + (h - vh * s) / 2.0 - miny * s)
+
+        def _shape_points(el):
+            tag = el.tag.rsplit("}", 1)[-1]
+            try:
+                if tag == "rect":
+                    x, y = float(el.get("x", 0)), float(el.get("y", 0))
+                    w, h = float(el.get("width", 0)), float(el.get("height", 0))
+                    return [(x, y), (x + w, y + h)]
+                if tag == "circle":
+                    cx, cy, r = (float(el.get("cx", 0)), float(el.get("cy", 0)),
+                                 float(el.get("r", 0)))
+                    return [(cx - r, cy - r), (cx + r, cy + r)]
+                if tag == "ellipse":
+                    cx, cy = float(el.get("cx", 0)), float(el.get("cy", 0))
+                    rx, ry = float(el.get("rx", 0)), float(el.get("ry", 0))
+                    return [(cx - rx, cy - ry), (cx + rx, cy + ry)]
+                if tag in ("polygon", "polyline"):
+                    nums = [float(v) for v in re.split(
+                        r"[,\s]+", (el.get("points") or "").strip()) if v]
+                    return [(nums[i], nums[i + 1]) for i in range(0, len(nums) - 1, 2)]
+                if tag == "line":
+                    return [(float(el.get("x1", 0)), float(el.get("y1", 0))),
+                            (float(el.get("x2", 0)), float(el.get("y2", 0)))]
+                if tag == "path":
+                    nums = [float(v) for v in re.findall(
+                        r"-?\d*\.?\d+(?:e-?\d+)?", el.get("d") or "")]
+                    return [(nums[i], nums[i + 1]) for i in range(0, len(nums) - 1, 2)]
+            except (TypeError, ValueError):
+                return []
+            return []
+
+        pts = []
+
+        def _walk(el, mat):
+            m2 = _mul(mat, _parse_transform(el.get("transform") or ""))
+            m2 = _mul(m2, _viewbox_map(el))
+            for p in _shape_points(el):
+                pts.append((m2[0] * p[0] + m2[1] * p[1] + m2[4],
+                            m2[2] * p[0] + m2[3] * p[1] + m2[5]))
+            for child in el:
+                _walk(child, m2)
+
+        _walk(root, (1.0, 0.0, 0.0, 1.0, 0.0, 0.0))
+        if not pts:
+            return None
+        return (min(p[0] for p in pts), min(p[1] for p in pts),
+                max(p[0] for p in pts), max(p[1] for p in pts))
+    except Exception:
+        return None
+
+
+def _r8a_measure_prop(query: str, slot: str, scale: float, fp: dict,
+                      hy: int):
+    """Drawn bbox of one prop at (slot, scale), or None if unmeasured.
+
+    Resolves the fragment through the same single resolve order the
+    painters use (scene_architect.resolve_scene_object_fragment),
+    with the prop's own flip / painter parameters / explicit box.
+    Lazy import: scene_architect imports no sibling at top level,
+    so no cycle can form. Never raises.
+    """
+    try:
+        from modules.scene_architect import resolve_scene_object_fragment as _resolve
+        px, py = _resolve_prop_slot_xy(slot, hy)
+        sc = max(0.5, min(_PRIMARY_MAX_SCALE, float(scale or 1.15)))
+        kwargs = {"flip_x": bool((fp or {}).get("flip_x", False))}
+        pp = (fp or {}).get("painter_params")
+        if isinstance(pp, dict):
+            kwargs["painter_params"] = pp
+        w, h = (fp or {}).get("width_px"), (fp or {}).get("height_px")
+        if w is not None and h is not None:
+            try:
+                kwargs["width_px"] = float(w)
+                kwargs["height_px"] = float(h)
+            except (TypeError, ValueError):
+                pass
+        frag, _src = _resolve(str(query), px, py, size_px=210.0 * sc, **kwargs)
+        if not frag:
+            return None
+        return _r8a_fragment_bbox(frag)
+    except Exception:
+        return None
+
+
+def _r8a_slot_box(slot: str, scale: float, hy: int):
+    """Fallback box: the 210*scale slot box the joint solver uses
+    when no fragment bbox could be measured."""
+    px, py = _resolve_prop_slot_xy(slot, hy)
+    half = 105.0 * max(0.5, min(_PRIMARY_MAX_SCALE, float(scale or 1.15)))
+    return (px * 1080.0 - half, py * 1920.0 - half,
+            px * 1080.0 + half, py * 1920.0 + half)
+
+
+def _r8a_actor_core_box(scene: dict):
+    """Hero actor CORE box in design coords, or None.
+
+    The same design_actor_anchor + actor_box_from_xy(core=True)
+    pair the SVG-side retry solver uses. Lazy import: cartoon_engine
+    imports no sibling at top level (shot_contract only), and by
+    call time both modules are loaded. Never raises.
+    """
+    try:
+        from modules.cartoon_engine import actor_box_from_xy as _ab, \
+            design_actor_anchor as _anchor
+        ax, ay, ss = _anchor(scene, float(scene.get("stickman_x", 0.5)),
+                             float(scene.get("stickman_y", 0.67)))
+        return _ab(ax * 1080.0, ay * 1920.0, ss,
+                   str(scene.get("stickman_anim") or ""), core=True)
+    except Exception:
+        return None
+
+
+# ── R8-INT: carrier transfer for a hero-drawn primary ───────────────────
+# A primary whose focal prop the render-time dedup suppresses (the
+# shot-intent hero draws the same subject on top of it — e.g. a
+# hero-drawn egg) receives prominence enforcement that changes no
+# pixel: the enforced prop is never drawn. The prominence budget
+# must then go to the primary's support carrier — the kept prop
+# that holds / carries the hero-drawn object (a nest under an egg,
+# a pedestal under a jewel) — while the spec primary itself is
+# left untouched (the shot IS about the hero-drawn object; only
+# the DRAWN budget moves). The carrier is recognised by KIND and
+# RELATION, never by asset name:
+#   * an R5-D support mark (``support_of`` naming the primary), or
+#   * a support-kind query (the existing _SUPPORT_QUERY_STEMS), or
+#   * a container/carrier-kind query (below: generic nouns for
+#     things that hold another object — a nest, a basket, a bowl,
+#     a cradle, a crate, a tray, a holder).
+# Structural guards (in-front layer, slot adjacency, scale guard)
+# and the dedup-suppression test are shared with the existing
+# support geometry, so decorative foreground props (coral, rock)
+# are never promoted: they are neither supports nor containers.
+_CARRIER_QUERY_STEMS = frozenset({
+    "nest", "basket", "bowl", "cradle", "crate", "tray", "holder",
+})
+_CARRIER_SLOT_MAX_DIST = 0.35
+
+
+def _is_carrier_query(query: str) -> bool:
+    """True when a focal query names a container/carrier object."""
+    raw = str(query or "")
+    q = _focal_norm(raw)
+    if not q:
+        return False
+    try:
+        from modules.focal_registry import canonical_query as _cq
+        if _cq(raw) in _CARRIER_QUERY_STEMS:
+            return True
+    except Exception:
+        pass
+    return any(tok in _CARRIER_QUERY_STEMS for tok in q.split(" "))
+
+
+def _r8a_suppressed_indices(scene: dict, kept: list) -> set:
+    """Indices of kept props the render-time dedup suppresses.
+
+    The same dedup decision the draw path applies
+    (svg_vector_engine._dedup_decision / _focal_suppressed, from
+    the scene's shot_intent alone). Lazy import: svg_vector_engine
+    only lazy-imports this module, so no cycle can form at call
+    time. Any failure degrades to "nothing suppressed" — the
+    pre-R8-INT behaviour — never to a crash.
+    """
+    try:
+        from modules.svg_vector_engine import (
+            _dedup_decision as _decision_fn,
+            _focal_suppressed as _suppressed_fn,
+            _resolve_overlay_fx as _fx_fn,
+        )
+        intent = scene.get("shot_intent") if isinstance(scene.get("shot_intent"), dict) else {}
+        try:
+            fx_tokens = _fx_fn(scene, intent)
+        except Exception:
+            fx_tokens = list(intent.get("fx") or [])
+        decision = _decision_fn(str(intent.get("hero_prop") or ""),
+                                str(intent.get("subject") or ""), fx_tokens)
+        if not decision:
+            return set()
+        return {i for i, fp in enumerate(kept)
+                if isinstance(fp, dict) and _suppressed_fn(fp, decision)}
+    except Exception:
+        return set()
+
+
+def _r8a_spec_entry_for_query(scene: dict, query: str):
+    """The shot_spec object naming ``query``, or None."""
+    q = _focal_norm(query)
+    if not q:
+        return None
+    try:
+        from modules.focal_registry import canonical_query as _cq
+        qc = _cq(query)
+    except Exception:
+        _cq = None
+        qc = None
+    for obj in _shot_spec_entries(scene):
+        if not isinstance(obj, dict):
+            continue
+        asset = str(obj.get("asset") or obj.get("query") or obj.get("name") or "")
+        if _focal_norm(asset) == q:
+            return obj
+        if qc and _cq is not None:
+            try:
+                if _cq(asset) == qc:
+                    return obj
+            except Exception:
+                pass
+    return None
+
+
+def _r8a_spec_slot_xy(entry, fallback_slot: str, hy: int):
+    """Normalised centre of a spec object's slot, or its kept slot."""
+    if isinstance(entry, dict):
+        raw = entry.get("slot")
+        if isinstance(raw, dict):
+            try:
+                return float(raw["x"]), float(raw["y"])
+            except (TypeError, ValueError, KeyError):
+                pass
+        elif isinstance(raw, str) and raw.strip():
+            try:
+                return _resolve_prop_slot_xy(raw.strip(), hy)
+            except Exception:
+                pass
+    return _resolve_prop_slot_xy(fallback_slot, hy)
+
+
+def _r8a_find_carrier(kept: list, prim_idx: int, prim_obj: dict,
+                      scene: dict, hy: int, suppressed: set):
+    """Index of the hero-drawn primary's support carrier, or None.
+
+    Candidates must be unsuppressed, in a layer IN FRONT of the
+    primary, slot-adjacent to it (same slot family, or spec-slot
+    centres within _CARRIER_SLOT_MAX_DIST), no larger than the
+    primary's spec scale x1.15, and recognised as a support /
+    container by kind or by an R5-D ``support_of`` mark naming the
+    primary. Ranking mirrors _best_support_target: same slot
+    family first, then largest scale, then nearest spec slot.
+    """
+    try:
+        prim_fp = kept[prim_idx]
+        prim_query = str(prim_fp.get("query") or "").strip()
+        prim_layer = _kept_prop_layer(prim_fp, hy)
+        prim_rank = _LAYER_RANK.get(prim_layer, 2)
+        prim_fam = _slot_family(str(prim_fp.get("slot") or ""))
+        prim_xy = _r8a_spec_slot_xy(prim_obj, str(prim_fp.get("slot") or "right_floor"), hy)
+        try:
+            prim_spec_scale = float(prim_obj.get("scale") or 0.0)
+        except (TypeError, ValueError):
+            prim_spec_scale = 0.0
+        best = None
+        best_key = None
+        for j, fp in enumerate(kept):
+            if j == prim_idx or not isinstance(fp, dict):
+                continue
+            if j in suppressed:
+                continue
+            q = str(fp.get("query") or "").strip()
+            if not q:
+                continue
+            if _LAYER_RANK.get(_kept_prop_layer(fp, hy), 2) <= prim_rank:
+                continue
+            entry = _r8a_spec_entry_for_query(scene, q)
+            try:
+                cand_scale = float((entry or {}).get("scale") or fp.get("scale") or 1.15)
+            except (TypeError, ValueError):
+                cand_scale = 1.15
+            if prim_spec_scale and cand_scale > prim_spec_scale * _SUPPORT_SCALE_TOLERANCE:
+                continue
+            fam = _slot_family(str(fp.get("slot") or ""))
+            xy = _r8a_spec_slot_xy(entry, str(fp.get("slot") or "right_floor"), hy)
+            dist = ((xy[0] - prim_xy[0]) ** 2 + (xy[1] - prim_xy[1]) ** 2) ** 0.5
+            if not (fam == prim_fam or dist <= _CARRIER_SLOT_MAX_DIST):
+                continue
+            is_marked = _focal_norm(str(fp.get("support_of") or "")) == _focal_norm(prim_query) \
+                and bool(prim_query)
+            if not (is_marked or _is_support_query(q) or _is_carrier_query(q)):
+                continue
+            try:
+                k_scale = float(fp.get("scale") or 1.15)
+            except (TypeError, ValueError):
+                k_scale = 1.15
+            key = (0 if fam == prim_fam else 1, -k_scale, dist, j)
+            if best_key is None or key < best_key:
+                best_key = key
+                best = j
+        return best
+    except Exception:
+        return None
+
+
+def _enforce_primary_frame_prominence(kept: list, scene: dict,
+                                      reasons: list, shell: str, hy: int) -> None:
+    """Re-scale / re-position the drawn primary until its DRAWN bbox
+    clears the R8-A bar (see the section header). Mutates only the
+    primary prop's slot/scale in ``kept``; appends one audit reason
+    when geometry changed, when the bar stays unmet, when the
+    primary is not a kept prop at all, or when its bbox could not
+    be measured. Never raises; on any measurement failure the
+    props are left exactly as they were.
+
+    R8-INT carrier transfer: when the spec primary is dedup-
+    suppressed (the hero fragment draws the same subject, so
+    enforcing the primary prop changes zero pixels), the
+    prominence budget transfers to the primary's support carrier
+    (``_r8a_find_carrier``: unsuppressed, strictly in front of the
+    primary, slot-family/distance + support/carrier-kind guards),
+    slot-locked to the carrier's own spec/current slot — only its
+    scale may grow. The spec primary is untouched; the reason
+    string names the carrier and the primary it serves.
+    """
+    try:
+        if not kept or not isinstance(scene, dict):
+            return
+        prim_obj = None
+        for obj in _shot_spec_entries(scene):
+            if isinstance(obj, dict) and obj.get("primary") is True:
+                prim_obj = obj
+                break
+        if prim_obj is None:
+            return
+        prim_asset = str(prim_obj.get("asset") or prim_obj.get("query")
+                         or prim_obj.get("name") or "").strip()
+        if not prim_asset:
+            return
+        prim_idx = None
+        for i, fp in enumerate(kept):
+            if not isinstance(fp, dict):
+                continue
+            if _shot_spec_flags_for_query(scene, str(fp.get("query") or ""))[0]:
+                prim_idx = i
+                break
+        if prim_idx is None:
+            reasons.append(f"primary_not_drawn:{prim_asset}")
+            return
+        # R8-INT carrier transfer: when the primary's focal prop is
+        # dedup-suppressed (the hero draws the same subject), the
+        # prominence budget moves to the primary's support carrier
+        # instead of enforcing a prop that is never drawn. The spec
+        # primary is untouched; only the enforced target changes,
+        # and the reason records both names. Without a carrier the
+        # original primary enforcement runs unchanged.
+        target_idx = prim_idx
+        target_obj = prim_obj
+        target_asset = prim_asset
+        for_primary = None
+        try:
+            _suppressed = _r8a_suppressed_indices(scene, kept)
+            if prim_idx in _suppressed:
+                _carrier = _r8a_find_carrier(kept, prim_idx, prim_obj, scene, hy, _suppressed)
+                if _carrier is not None:
+                    _entry = _r8a_spec_entry_for_query(
+                        scene, str(kept[_carrier].get("query") or ""))
+                    if _entry is not None:
+                        target_idx = _carrier
+                        target_obj = _entry
+                        target_asset = str(_entry.get("asset") or _entry.get("query")
+                                           or kept[_carrier].get("query") or "").strip()
+                        for_primary = prim_asset
+        except Exception:
+            target_idx = prim_idx
+            target_obj = prim_obj
+            target_asset = prim_asset
+            for_primary = None
+        fp = kept[target_idx]
+        query = str(fp.get("query") or "").strip()
+        cur_slot = str(fp.get("slot") or "right_floor")
+        try:
+            cur_scale = float(fp.get("scale") or 1.15)
+        except (TypeError, ValueError):
+            cur_scale = 1.15
+        cur_scale = max(0.5, min(_PRIMARY_MAX_SCALE, cur_scale))
+        has_box = fp.get("width_px") is not None and fp.get("height_px") is not None
+
+        # Candidate slots: the spec's own placement first (the
+        # derived geometry R7-A produced — adopting it IS the
+        # consumption fix), then the current slot, then the
+        # layer's free-slot preference order. An explicit diagram
+        # position (xy:) is never moved to a named slot: only
+        # its scale varies.
+        spec_slot = None
+        raw_slot = target_obj.get("slot")
+        if isinstance(raw_slot, dict):
+            try:
+                spec_slot = "xy:%s:%s" % (float(raw_slot["x"]), float(raw_slot["y"]))
+            except (TypeError, ValueError, KeyError):
+                spec_slot = None
+        elif isinstance(raw_slot, str) and raw_slot.strip():
+            spec_slot = raw_slot.strip()
+        prim_layer = str(target_obj.get("layer") or "").strip().lower()
+        if prim_layer not in _SLOT_PREFS_BY_LAYER:
+            prim_layer = _kept_prop_layer(fp, hy)
+        slots: list[str] = []
+        for cand in [spec_slot, cur_slot] + list(_SLOT_PREFS_BY_LAYER[prim_layer]):
+            if not cand or cand in slots:
+                continue
+            if cur_slot.strip().lower().startswith("xy:") and cand != cur_slot \
+                    and cand != spec_slot:
+                continue
+            if cand.strip().lower() in ("ceiling_center", "top_center") \
+                    and shell in ("outdoor_open", "elevated_deck") \
+                    and not any(w in query.lower() for w in _SKYISH_QUERY_WORDS):
+                continue
+            slots.append(cand)
+            if len(slots) >= 5:
+                break
+        if not slots:
+            slots = [cur_slot]
+        # R8-INT: a carrier's position is relational — it must stay
+        # where the scene placed it relative to its primary (the
+        # spec slot, or reconcile's current slot). Only its scale
+        # may grow to readability; the R8-A wandering search over
+        # free slots would move the carrier away from the
+        # hero-drawn object it holds (e.g. a nest to the opposite
+        # floor corner), which reads as a separate object, not a
+        # carrier. The primary path keeps the full search.
+        if for_primary:
+            _anchored = []
+            for _cand in [spec_slot, cur_slot]:
+                if _cand and _cand not in _anchored:
+                    _anchored.append(_cand)
+            if _anchored:
+                slots = _anchored
+
+        # Candidate scales: current, the spec scale (adoption,
+        # never a shrink), 1.25x steps (the R7-A boost step) to
+        # the 2.6 draw clamp.
+        scales: list[float] = []
+        try:
+            spec_scale = float(target_obj.get("scale") or 0.0)
+        except (TypeError, ValueError):
+            spec_scale = 0.0
+        s = cur_scale
+        while True:
+            scales.append(round(s, 2))
+            if s >= _PRIMARY_MAX_SCALE:
+                break
+            s = min(_PRIMARY_MAX_SCALE, s * 1.25)
+        if spec_scale > cur_scale:
+            scales.append(round(max(0.5, min(_PRIMARY_MAX_SCALE, spec_scale)), 2))
+        scales = sorted(set(scales))
+
+        # Solid-occluder boxes (other kept props drawn IN FRONT of
+        # the primary in depth order), measured once at their
+        # current geometry; slot-box fallback when unmeasured.
+        prim_rank = _LAYER_RANK.get(_kept_prop_layer(fp, hy), 2)
+        try:
+            prim_depth = _kept_prop_depth(fp, hy)
+        except Exception:
+            prim_depth = 0.6
+        front_boxes: list = []
+        for j, other in enumerate(kept):
+            if j == target_idx or not isinstance(other, dict):
+                continue
+            o_layer = _kept_prop_layer(other, hy)
+            try:
+                o_depth = _kept_prop_depth(other, hy)
+            except Exception:
+                o_depth = 0.6
+            if (_LAYER_RANK.get(o_layer, 2), o_depth) <= (prim_rank, prim_depth):
+                continue
+            try:
+                o_scale = float(other.get("scale") or 1.15)
+            except (TypeError, ValueError):
+                o_scale = 1.15
+            ob = _r8a_measure_prop(str(other.get("query") or ""),
+                                   str(other.get("slot") or "right_floor"),
+                                   o_scale, other, hy)
+            front_boxes.append(ob if ob is not None
+                               else _r8a_slot_box(str(other.get("slot") or "right_floor"),
+                                                  o_scale, hy))
+        actor_box = _r8a_actor_core_box(scene)
+
+        def _measure(slot: str, scale: float):
+            trial = dict(fp)
+            if has_box:
+                try:
+                    factor = scale / cur_scale if cur_scale else 1.0
+                    trial["width_px"] = float(fp["width_px"]) * factor
+                    trial["height_px"] = float(fp["height_px"]) * factor
+                except (TypeError, ValueError, KeyError):
+                    pass
+            bbox = _r8a_measure_prop(query, slot, scale, trial, hy)
+            if bbox is None:
+                return None
+            # Only ink inside the 1080x1920 design frame is ever
+            # visible: clip before measuring share/cover, or a
+            # fragment hanging off the frame would "pass" on
+            # invisible area.
+            bbox = (max(0.0, bbox[0]), max(0.0, bbox[1]),
+                    min(1080.0, bbox[2]), min(1920.0, bbox[3]))
+            if bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:
+                return None
+            share = _r8a_area(bbox) / _PRIMARY_DESIGN_AREA
+            hard = max((_r8a_cover_frac(bbox, ob) for ob in front_boxes),
+                       default=0.0)
+            actor = _r8a_cover_frac(bbox, actor_box) if actor_box else 0.0
+            return {"slot": slot, "scale": scale, "bbox": bbox, "share": share,
+                    "hard": hard, "actor": actor,
+                    "visible": share * (1.0 - actor),
+                    "passes": bool(share >= _PRIMARY_SHARE_FLOOR
+                                   and hard <= _PRIMARY_OCCLUSION_BUDGET)}
+
+        evaluated = []
+        for slot in slots:
+            for scale in scales:
+                m = _measure(slot, scale)
+                if m is not None:
+                    m["changed"] = (slot != cur_slot
+                                    or abs(scale - cur_scale) > 0.005)
+                    evaluated.append(m)
+        if not evaluated:
+            reasons.append(f"primary_bbox_unmeasured:{target_asset}"
+                           + (f":for_primary={for_primary}" if for_primary else ""))
+            return
+        first = next((m for m in evaluated
+                      if m["slot"] == slots[0] and abs(m["scale"] - cur_scale) <= 0.005),
+                     evaluated[0])
+        passing = [m for m in evaluated if m["passes"]]
+        if passing:
+            best = max(passing, key=lambda m: (m["visible"], -abs(m["scale"] - cur_scale)))
+            # A move must beat the spec/current placement by a
+            # real margin (0.5pp of visible share), not noise.
+            if best is not first and best["visible"] - first["visible"] < 0.005 \
+                    and first["passes"]:
+                best = first
+        else:
+            best = max(evaluated, key=lambda m: (m["visible"], -abs(m["scale"] - cur_scale)))
+        if best["changed"]:
+            fp["slot"] = best["slot"]
+            fp["scale"] = round(best["scale"], 2)
+            if has_box:
+                try:
+                    factor = best["scale"] / cur_scale if cur_scale else 1.0
+                    fp["width_px"] = round(float(fp["width_px"]) * factor, 1)
+                    fp["height_px"] = round(float(fp["height_px"]) * factor, 1)
+                except (TypeError, ValueError, KeyError):
+                    pass
+            _reason_kind = ("primary_carrier_prominence_enforced"
+                            if for_primary else "primary_prominence_enforced")
+            _suffix = f":for_primary={for_primary}" if for_primary else ""
+            reasons.append(
+                f"{_reason_kind}:{query}:"
+                f"{cur_slot}@{cur_scale:g}->{best['slot']}@{best['scale']:g}:"
+                f"share={best['share']:.3f}:hard_occlusion={best['hard']:.2f}:"
+                f"actor_cover={best['actor']:.2f}{_suffix}")
+        elif not best["passes"]:
+            _reason_kind = ("primary_carrier_prominence_unmet"
+                            if for_primary else "primary_prominence_unmet")
+            _suffix = f":for_primary={for_primary}" if for_primary else ""
+            reasons.append(
+                f"{_reason_kind}:{query}:"
+                f"share={best['share']:.3f}:hard_occlusion={best['hard']:.2f}:"
+                f"actor_cover={best['actor']:.2f}{_suffix}")
+    except Exception:
+        return
+
+
 def reconcile_recipe_with_description(recipe, scene: Optional[dict] = None, episode_scenes=None) -> tuple[dict, list[str]]:
     """Add bg_description objects missing from a recipe; gate the rest.
 
@@ -2746,6 +3649,14 @@ def reconcile_recipe_with_description(recipe, scene: Optional[dict] = None, epis
     # _enforce_layer_caps_post_marking). Marks are never voided here:
     # only orphans are dropped, and orphans are never mark targets.
     _enforce_layer_caps_post_marking(kept, scene, reasons)
+    # R8-A: frame-measured primary prominence (last, on the final
+    # kept list, so caps / marking / demotion above are already
+    # settled). See _enforce_primary_frame_prominence.
+    _hy = resolve_camera_horizon_y(
+        str(scene.get("shot_type") or "medium").lower(),
+        str(rc.get("shell") or "outdoor_open").lower())
+    _enforce_primary_frame_prominence(
+        kept, scene, reasons, str(rc.get("shell") or "outdoor_open").lower(), _hy)
     rc["focal_props"] = kept
     return rc, reasons
 

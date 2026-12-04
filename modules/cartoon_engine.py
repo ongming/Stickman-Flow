@@ -537,6 +537,85 @@ _HYST = threading.local()
 _HYST_BLEND_DUR = 0.25  # seconds to glide between decisions (smoothstep)
 
 
+# ── R8-E camera continuity: per-frame crop-window travel limiter ─────────
+# compute_crop_window is pure and may be sampled at any t (design
+# grids, mid-frame focal checks), so it must stay stateless. The
+# limiter lives HERE, in _apply_shot_camera — the one per-frame video
+# path — and bounds how far the REALISED window may move from the
+# previous realised frame, whatever drove the target window: a
+# transition easing spike, the head-safety clamp dragging the window
+# as the zoom changes, a solver edge/scale glide, or rig face jitter
+# amplified by a high zoom. Every framing change in a shot therefore
+# passes through this single travel limit; no shot is patched by name.
+#
+# Caps are calibrated on the 50-shot fidelity travel probe at 3803595
+# (hidden_files/qa-loop/fidelity/until-r8/r8E/baseline-all/):
+# ordinary in-shot zoom steps never exceed 3.0%/frame while the
+# transition spikes step 16.6-33.6%/frame, and ordinary centre steps
+# sit at p90 7px/frame while sustained subject tracking (a flight
+# beat) legitimately sustains ~55px/frame. The caps sit between:
+# zoom may change 4%/frame (ln rate 1.18/s) and the centre may move
+# 1.14 stage widths/s (~45px/frame at 1188 wide), so smooth motion
+# and tracking pass untouched while spikes spread into ramps.
+# State is thread-local, keyed by the full call signature, and only
+# engages for consecutive video frames (0 < dt <= 0.05s): a first
+# frame, a rewind, a parameter change, or a sparse probe grid returns
+# the compute_crop_window window EXACTLY (the alg_C audit pins this).
+# The realised (post-clamp) window is stored, so a lagging window
+# catches up instead of accumulating an offset.
+_CAM = threading.local()
+_CAM_MAX_DT = 0.05  # seconds: only consecutive video frames are limited
+_CAM_CENTRE_RATE = 1.14  # stage widths per second
+_CAM_ZOOM_LOG_RATE = 1.18  # ln(zoom) per second (~4%/frame at 30fps)
+
+
+def _limit_crop_window_travel(W: int, H: int, shot_type: str,
+                              camera_motion: str, t: float, dur: float,
+                              transition_in: str, transition_out: str,
+                              out_size: tuple[int, int],
+                              win: tuple) -> tuple:
+    """Bound one frame's crop-window travel from the previous frame.
+
+    ``win`` is compute_crop_window's 10-tuple; the return value keeps
+    its shape, with (x1, y1, cw, ch, zoom) possibly pulled back
+    toward the previous realised window. Tilt/snap/glitch/flash/iris
+    pass through untouched, and the window is always re-clamped
+    inside the stage. Pure geometry: no framing rule is duplicated
+    here, so the single-crop-implementation invariant holds.
+    """
+    _key = (shot_type, camera_motion, transition_in, transition_out,
+            W, H, out_size, float(dur))
+    _cx = win[0] + win[2] / 2.0
+    _cy = win[1] + win[3] / 2.0
+    _zoom = float(win[4])
+    _st = getattr(_CAM, "state", None)
+    if (_st is None or _st["key"] != _key or float(t) <= _st["t"]
+            or (float(t) - _st["t"]) > _CAM_MAX_DT):
+        _CAM.state = {"key": _key, "t": float(t), "cx": _cx, "cy": _cy,
+                      "zoom": _zoom}
+        return win
+    _dt = float(t) - _st["t"]
+    _max_dc = _CAM_CENTRE_RATE * float(W) * _dt
+    _dx, _dy = _cx - _st["cx"], _cy - _st["cy"]
+    _d = math.hypot(_dx, _dy)
+    if _d > _max_dc:
+        _cx = _st["cx"] + _dx * _max_dc / _d
+        _cy = _st["cy"] + _dy * _max_dc / _d
+    _ln_prev = math.log(max(_st["zoom"], 1e-9))
+    _ln = math.log(max(_zoom, 1e-9))
+    _ln = min(max(_ln, _ln_prev - _CAM_ZOOM_LOG_RATE * _dt),
+              _ln_prev + _CAM_ZOOM_LOG_RATE * _dt)
+    _zoom = max(1.0, math.exp(_ln))
+    _cw = min(float(W), float(W) / _zoom)
+    _ch = min(float(H), float(H) / _zoom)
+    _x1 = min(max(_cx - _cw / 2.0, 0.0), float(W) - _cw)
+    _y1 = min(max(_cy - _ch / 2.0, 0.0), float(H) - _ch)
+    _cx, _cy = _x1 + _cw / 2.0, _y1 + _ch / 2.0
+    _CAM.state = {"key": _key, "t": float(t), "cx": _cx, "cy": _cy,
+                  "zoom": _zoom}
+    return (_x1, _y1, _cw, _ch, _zoom, win[5], win[6], win[7], win[8], win[9])
+
+
 def _bbox_overlap_area(a: tuple[float, float, float, float],
                        b: tuple[float, float, float, float]) -> float:
     _ox = min(a[2], b[2]) - max(a[0], b[0])
@@ -3590,6 +3669,13 @@ def _apply_shot_camera(
         W, H, shot_type, camera_motion, t, dur, actor_xy, face_xy,
         s_scale, actor_visible, transition_in, transition_out,
         impact_shake=impact_shake)
+    # R8-E: bound the realised window's per-frame travel (centre +
+    # zoom) so transition spikes, clamp drags and solver glides
+    # cannot pop within a shot. Sparse/isolated calls pass through
+    # unchanged; see _limit_crop_window_travel.
+    _win = _limit_crop_window_travel(
+        W, H, shot_type, camera_motion, t, dur, transition_in,
+        transition_out, out_size, _win)
     (x1, y1, cw, ch, zoom, tilt_deg, is_snap_moment, glitch_tr,
      flash_tr_alpha, iris_r_frac) = _win
     working = stage

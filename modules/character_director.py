@@ -640,6 +640,83 @@ def director_action_pose_family(action_text, current_anim=None) -> Optional[str]
     return classify_action_family(action_text)
 
 
+# ── Gesture keyframe sequences (until-done round 8, stream B) ────────────
+# Pure choreography data: per family, (shot-progress u, absolute joint
+# targets) keyframes. The rig samples them at each frame's own u (see
+# ``stickman_rig._sample_gesture_keyframes``), so the verb IS a pose
+# sequence that exists for the whole shot — not a static overlay on
+# idle_breathe. Only the listed keys are driven; every other key keeps
+# the filtered base pose, so the legs keep breathing and the feet
+# stay planted. Values are facing-invariant joint angles, grounded in
+# the rig's existing vocabulary: ``idea_point`` holds the arm level
+# at r_sh 0.02, ``present_explain`` raises it to r_sh -0.35, and
+# ``shield_duck`` / ``swim_tread`` raise both arms past -1.2. In this
+# rig negative shoulder/elbow angles raise the arm (angle 0 is
+# horizontal, +pi/2 is straight down, -pi/2 is straight up).
+#
+# The reach targets are set from the REAL OTS draw geometry, measured
+# with a draw-call spy on the render path (probe_draw_params, R8-B):
+# the solver hands the rig sx=0.171, s_scale=1.462 (not the nominal
+# 0.28 / 3.25 the round-7 repro assumed), shoulders at output
+# y≈1740. The round-7 reach targets (sh +0.30/+0.10, elbow +0.85)
+# aimed the forearm DOWN, so both hands stayed below the shoulders
+# for the whole shot, ~960 px from the egg, sweeping sideways across
+# the torso — the two forearms converging low is what read as a
+# duplicate forearm. The end pose below puts each hand one full arm
+# length (124 local units) up-forward of its shoulder, the most any
+# 2D angle pose can do in this framing: the hand ends just below the
+# focal object, clearly aimed at it, and the two hands stay ~155 px
+# apart instead of converging. The first keyframe already lifts the
+# hands to shoulder height, so the gesture is inside the crop and
+# moving from the first 2fps sample on — it cannot pop in late.
+# ``point`` has no entry here: it blends to the ``idea_point``
+# preset, whose angles are pinned (see test_fidelity2 point5), and
+# the rig builds its keyframes from that preset at frame time.
+_GESTURE_KEYFRAMES = {
+    "reach": (
+        (0.00, {}),
+        (0.42, {"l_sh": 0.35, "l_el": 0.55, "r_sh": 0.15, "r_el": 0.55,
+                "head_tilt": -0.03, "rot": 0.03, "dy": 2.0}),
+        (0.70, {"l_sh": -0.55, "l_el": -0.45, "r_sh": -0.55, "r_el": -0.45,
+                "head_tilt": -0.07, "rot": 0.06, "dy": 3.0}),
+        (1.00, {"l_sh": -1.05, "l_el": -1.14, "r_sh": -1.05, "r_el": -1.14,
+                "head_tilt": -0.10, "rot": 0.08, "dy": 2.0}),
+    ),
+    "look_down": (
+        (0.00, {}),
+        (0.45, {"head_tilt": 0.22, "rot": 0.10, "dy": 8.0,
+                "l_sh": 2.30, "l_el": 2.45, "r_sh": 1.15, "r_el": 0.65}),
+        (1.00, {"head_tilt": 0.34, "rot": 0.16, "dy": 12.0,
+                "l_sh": 2.35, "l_el": 2.50, "r_sh": 1.20, "r_el": 0.70}),
+    ),
+    "look_up": (
+        (0.00, {}),
+        (0.45, {"head_tilt": -0.22, "rot": -0.08, "dy": -5.0,
+                "l_sh": 1.95, "l_el": 2.20, "r_sh": 0.80, "r_el": 0.45}),
+        (1.00, {"head_tilt": -0.34, "rot": -0.13, "dy": -8.0,
+                "l_sh": 1.90, "l_el": 2.15, "r_sh": 0.75, "r_el": 0.40}),
+    ),
+}
+
+
+def director_gesture_keyframes(action_text, current_anim=None):
+    """Keyframe sequence for an action line, or ``None``.
+
+    Returns ``(family, keyframes)`` for the reach/look families only;
+    every other family (wave, point, shield, freeze, swim, locomotion)
+    returns ``None`` and keeps its existing rig path. Pure data: the
+    tuple is module-level and must never be mutated by callers.
+    Same generic-anim guard as :func:`director_action_pose_family`.
+    """
+    if current_anim is not None and str(current_anim) not in _GENERIC_POSE_ANIMS:
+        return None
+    family = classify_action_family(action_text)
+    keyframes = _GESTURE_KEYFRAMES.get(family) if family else None
+    if keyframes is None:
+        return None
+    return family, keyframes
+
+
 def _assemble_rig_bundle(
     full_inner: str,
     raw_layers: dict,

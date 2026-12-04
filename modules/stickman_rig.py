@@ -115,6 +115,12 @@ _NUMERIC_POSE_KEYS = (
 #   anim only (idle_breathe): vocabulary targets are sampled from the
 #   existing compute_pose presets, parametric targets are bounded
 #   constants. A specific anim is never overridden.
+#   Round 8 (R8-B): reach/look/point are sampled from explicit
+#   keyframe sequences at the frame's own shot progress (director
+#   table ``_GESTURE_KEYFRAMES`` + ``_sample_gesture_keyframes``),
+#   so the verb exists as a pose sequence through the whole shot
+#   and through the OTS crop — the round-7 single-envelope reach
+#   aimed the forearm down and never left the bottom of the frame.
 # Detection is adaptive (measured from the raw pose), never a list of
 # anim names, so it generalises to every topic and every preset.
 # Round 6 (R6-F): the held rescue now sweeps BOTH frozen arms (travel
@@ -290,6 +296,79 @@ def _resolve_action_family(action_text, anim: str):
     return family
 
 
+_GESTURE_KEYFRAME_CACHE: dict = {}
+
+
+def _resolve_gesture_keyframes(action_text, anim: str):
+    """``(family, keyframes)`` for the keyframe-sequence families, else None.
+
+    Same lazy-import / genericness pattern as
+    :func:`_resolve_action_family`: the keyframe table lives in
+    character_director (choreography data); sampling lives here.
+    Cached per (action_text, anim): classification runs its cue
+    regexes, and this is evaluated once per rendered frame.
+    """
+    if not action_text or str(anim) not in ("idle_breathe", "none", ""):
+        return None
+    cache_key = (str(action_text), str(anim))
+    if cache_key in _GESTURE_KEYFRAME_CACHE:
+        return _GESTURE_KEYFRAME_CACHE[cache_key]
+    from modules.character_director import director_gesture_keyframes
+    resolved = director_gesture_keyframes(action_text, current_anim=anim)
+    if len(_GESTURE_KEYFRAME_CACHE) > 512:
+        _GESTURE_KEYFRAME_CACHE.clear()
+    _GESTURE_KEYFRAME_CACHE[cache_key] = resolved
+    return resolved
+
+
+def _cosine_ease(frac: float) -> float:
+    """0->0, 1->1 with zero slope at both ends and peak slope 1.57x
+    the segment average (gentler than smootherstep's 1.875x, so a
+    3-rad arm sweep spread over a whole shot never steps a joint
+    by a visible jump at 30 fps)."""
+    if frac <= 0.0:
+        return 0.0
+    if frac >= 1.0:
+        return 1.0
+    return 0.5 - 0.5 * math.cos(math.pi * frac)
+
+
+def _sample_gesture_keyframes(keyframes, u: float, base: dict) -> dict:
+    """Sample a ``(u, {joint: absolute value})`` keyframe table at shot
+    progress ``u`` over the filtered ``base`` pose.
+
+    The first knot is ``(0.0, {})``: at u=0 the result IS the base
+    pose, and the first segment interpolates from the per-frame base
+    values (so idle breathing survives into the gesture's opening).
+    Later knots are absolute targets; a key missing from a knot holds
+    its previous value. Keys never listed in any knot keep the base
+    pose exactly (legs, breathing). Interpolation is cosine-eased per
+    segment: continuous in value and slope at every knot, so no
+    frame-to-frame angle jump and no pop-in at segment joins — the
+    hand travels on one continuous path for the whole shot.
+    """
+    out = dict(base)
+    if not keyframes or u <= keyframes[0][0]:
+        return out
+    for i in range(len(keyframes) - 1):
+        u0, d0 = keyframes[i]
+        u1, d1 = keyframes[i + 1]
+        if u <= u1 or i == len(keyframes) - 2:
+            frac = 1.0 if u1 <= u0 else min(1.0, max(0.0, (u - u0) / (u1 - u0)))
+            e = _cosine_ease(frac)
+            for key in set(d0) | set(d1):
+                if i == 0:
+                    v0 = d0.get(key, base.get(key))
+                else:
+                    v0 = d0.get(key, d1.get(key))
+                v1 = d1.get(key, v0)
+                if v0 is None or v1 is None:
+                    continue
+                out[key] = v0 + (v1 - v0) * e
+            return out
+    return out
+
+
 def _apply_shot_pose_keyframes(filtered: dict, anim: str, t: float,
                                 dur: float, action_text=None) -> dict:
     """Shot-phase keyframe interpolation over a filtered pose.
@@ -305,7 +384,8 @@ def _apply_shot_pose_keyframes(filtered: dict, anim: str, t: float,
 
     family = _resolve_action_family(action_text, anim)
     if family is not None:
-        return _clamp_pose(_apply_action_family_pose(filtered, anim, t, u, dur, family))
+        return _clamp_pose(_apply_action_family_pose(
+            filtered, anim, t, u, dur, family, action_text=action_text))
 
     # No explicit action: rescue only anims whose own pose is
     # joint-frozen across the shot. Anything that already moves keeps
@@ -393,7 +473,7 @@ def _apply_shot_pose_keyframes(filtered: dict, anim: str, t: float,
 
 
 def _apply_action_family_pose(base: dict, anim: str, t: float, u: float,
-                              dur: float, family: str) -> dict:
+                              dur: float, family: str, action_text=None) -> dict:
     """Gesture trajectory for one action family over an idle base pose.
 
     Vocabulary targets (point/shield/walk/run/swim) are sampled from
@@ -410,6 +490,14 @@ def _apply_action_family_pose(base: dict, anim: str, t: float, u: float,
     resolve_anim_pose), the blend slope can never step a joint by a
     visible pop; the late-shot creep below keeps the gesture
     travelling after the enter completes instead of freezing.
+
+    Round 8 (stream B): the reach/look families and the point family
+    are sampled from explicit keyframe sequences at the frame's own
+    shot progress (see ``_sample_gesture_keyframes`` and the
+    director's ``_GESTURE_KEYFRAMES`` table) instead of a single
+    enter envelope plus creep. The legacy parametric branches below
+    remain as fallbacks for when no keyframe table resolves; the
+    keyframe path is authoritative whenever it does.
     """
     # Hold-style gestures arrive progressively across most of the
     # shot; locomotion presets carry their own continuous motion.
@@ -428,6 +516,59 @@ def _apply_action_family_pose(base: dict, anim: str, t: float, u: float,
         out["dx"] = base["dx"] + 2.2 * wob * env
         out["head_tilt"] = base["head_tilt"] + 0.025 * math.sin(t * 10.0 + 0.7) * env
         return out
+    # Round 8 keyframe sequences (reach / look): sample the director's
+    # keyframe table at this frame's u. The sequence exists for the
+    # whole shot — lift, extend, arrive — and survives the video path
+    # because it is the pose itself at every frame time, not a static
+    # overlay whose footprint the OTS crop can eat. Falls through to
+    # the legacy parametric branches below only when no table
+    # resolves for this action line.
+    if family in ("reach", "look_up", "look_down"):
+        resolved = _resolve_gesture_keyframes(action_text, anim)
+        if resolved is not None:
+            _fam, keyframes = resolved
+            return _sample_gesture_keyframes(keyframes, u, base)
+    # Round 8 keyframe sequence (point): arrive at the idea_point
+    # preset by mid-shot, then re-extend in two beats to the end of
+    # the shot, so the pointing hand keeps travelling in the last
+    # third instead of freezing on arrival (the R6-F defect). The
+    # keyframes are built from the filtered preset pose at this
+    # frame's t, so the point geometry itself is unchanged from the
+    # legacy blend (r_sh 0.02 / r_el 0.10 at arrival); only the
+    # time shape is a keyframe sequence. Falls through to the legacy
+    # blend if the preset pose cannot be resolved.
+    if family == "point":
+        tgt = resolve_anim_pose("idea_point", t, dur, action_text=None)
+        if tgt is not None:
+            # The pointing arm is already near-full extension at
+            # arrival (the preset's straight level arm), so further
+            # joint rotation alone barely moves the hand in screen
+            # space (15 px over the last third, measured). The
+            # re-extension beats therefore arc the straight arm up
+            # AND lean/shift the body toward the target (rot/dx) —
+            # the same lean a person makes when insisting on a
+            # point — so the hand keeps travelling to the end of
+            # the shot instead of freezing on arrival (R6-F).
+            _ext1 = {"r_sh": -0.20, "r_el": -0.14, "l_sh": 0.14,
+                     "l_el": 0.10, "head_tilt": -0.06, "dy": 3.0,
+                     "rot": 0.06, "dx": 8.0}
+            _ext2 = {"r_sh": -0.34, "r_el": -0.22, "l_sh": 0.20,
+                     "l_el": 0.14, "head_tilt": -0.08, "dy": 4.0,
+                     "rot": 0.12, "dx": 16.0}
+            _tgt_keys = {key: tgt[key] for key in _NUMERIC_POSE_KEYS}
+            _knots = (
+                (0.00, {}),
+                (0.45, dict(_tgt_keys)),
+                (0.75, {key: _tgt_keys[key] + _ext1.get(key, 0.0)
+                        for key in _NUMERIC_POSE_KEYS}),
+                (1.00, {key: _tgt_keys[key] + _ext2.get(key, 0.0)
+                        for key in _NUMERIC_POSE_KEYS}),
+            )
+            out = _sample_gesture_keyframes(_knots, u, base)
+            if u >= 0.40:
+                for key in ("eye_mode", "brow_mode", "mouth_mode", "fx"):
+                    out[key] = tgt[key]
+            return out
     if family in ("point", "shield", "locomotion", "locomotion_fast", "swim"):
         preset = {"point": "idea_point", "shield": "shield_duck",
                   "locomotion": "walk_casual", "locomotion_fast": "run_fast",
@@ -464,6 +605,9 @@ def _apply_action_family_pose(base: dict, anim: str, t: float, u: float,
             out["l_el"] = out["l_el"] + 0.08 * creep
         return out
     if family == "reach":
+        # Legacy fallback (round 8: the keyframe path above is
+        # authoritative when it resolves). Kept so a reach line
+        # without a director keyframe table still gestures.
         tgt_joints = {"l_sh": 0.30, "l_el": 0.85, "r_sh": 0.10, "r_el": 0.85,
                       "l_hip": 1.70, "l_kn": 1.64, "r_hip": 1.44, "r_kn": 1.50}
         for key, val in tgt_joints.items():
@@ -534,6 +678,8 @@ def _apply_action_family_pose(base: dict, anim: str, t: float, u: float,
         out["r_el"] = out["r_el"] + 0.34 * math.sin(t * 6.0) * enter
         return out
     if family in ("look_up", "look_down"):
+        # Legacy fallback (round 8: the keyframe path above is
+        # authoritative when it resolves).
         head = -0.15 if family == "look_up" else 0.15
         dy = -4.0 if family == "look_up" else 6.0
         out["head_tilt"] = base["head_tilt"] + (head - base["head_tilt"]) * enter

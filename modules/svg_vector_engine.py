@@ -25,6 +25,7 @@ import numpy as np
 from PIL import Image
 import resvg_py
 from modules.context_gate import scene_has_lightning_evidence as _scene_has_lightning_evidence
+from modules.palette_map import map_bg_description as _map_bg_description
 
 _SVG_RASTER_CACHE: OrderedDict[str, Image.Image] = OrderedDict()
 _SVG_CACHE_LOCK = threading.Lock()
@@ -298,7 +299,13 @@ def _atmosphere_layer(*, framing: str, intent_mood: str, subject: str,
 # atmosphere effect appears at exactly ONE stage:
 #   backdrop        room lighting under the body (_atmosphere_backdrop)
 #   background_wash full-frame hint washes (palette / atmosphere / tk haze),
-#                   inserted right after <defs>, BEFORE any body content
+#                   inserted right after <defs>, BEFORE any body content.
+#                   R8-C correction: the PALETTE/LIGHT wash itself is
+#                   the exception — opaque preset backdrops cover an
+#                   after-defs wash completely (measured 0px), so the
+#                   palette/light fragments are inserted pre-vignette
+#                   (foreground head) instead; see
+#                   _palette_atmosphere_fragments. Stage name unchanged.
 #   backlight       _atmosphere_layer, immediately before the hero:
 #                   fog -> flash bolt -> halo -> closeup dim -> veil+rim
 #                   -> green glow (fixed order, Stream B)
@@ -1023,12 +1030,199 @@ _BG_HINT_WEATHERS = frozenset({"rain", "storm", "snow", "fog", "none", ""})
 _BG_HINT_DEPTHS = frozenset({"near", "mid", "far", ""})
 
 
+# ── R8-C: prose palette/light atmosphere ────────────────────────────────
+# Round-7 diagnosis §7c: the render-time derived spec carries
+# palette/light null by design (no enum token is guessed from prose),
+# so the single atmosphere pass had nothing differentiating to work
+# with and the flat/washed look persisted. The PALETTE:/LIGHT:
+# segments of bg_description name colours explicitly — evidence, not
+# guessing. modules/palette_map.py parses exactly those two segments
+# through an explicit table; this section turns its result into the
+# background_wash-stage fragments, in the SAME position and geometry
+# the authored-enum wash has always used.
+#
+# Precedence (authored always wins, never re-decided here):
+#   1. bg_detail_hints.color_palette enum (existing wash, unchanged)
+#   2. shot_spec.theme.palette enum (same wash; previously unread by
+#      this module, so an authored spec got NO wash at all)
+#   3. prose PALETTE:/LIGHT: mapping (concrete colours, never an
+#      invented enum token)
+#   4. nothing (family default: mood backdrop + atmosphere overlay)
+# The LIGHT prose tint only ever adds wash-stage colour/direction:
+# it never changes the lighting mood or sky painter, which stay
+# mood-driven. The scene is NEVER mutated and nothing is flagged:
+# unmapped phrases are recorded in the SVG data-palette-map
+# attribute (inspectable in the artifact) instead of the review
+# channel, so an unmapped colour can never flood needs_review.
+# Scenes with no bg_description / no segments return [] here, so
+# their output is byte-identical to before this change.
+def _prose_palette_opacity(wash_hex: str) -> float:
+    """Wash opacity scaled by the wash colour's luminance.
+
+    The authored enum washes use dark base colours at 0.15-0.34.
+    Prose wash colours are mid-tones and whites: a near-white wash
+    at 0.18 would white-out the frame, a near-black wash at 0.18
+    would barely read. Luminance scaling keeps every family
+    visible without washing the frame out.
+    """
+    try:
+        r = int(wash_hex[1:3], 16)
+        g = int(wash_hex[3:5], 16)
+        b = int(wash_hex[5:7], 16)
+    except (ValueError, IndexError, TypeError):
+        return 0.18
+    lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    if lum > 200:
+        return 0.10
+    if lum < 40:
+        return 0.20
+    return 0.18
+
+
+def _prose_light_fragments(light) -> list[str]:
+    """SVG fragments for one mapped LIGHT tint (background_wash stage).
+
+    Geometry follows the mapped kind/direction only: top gradient
+    for sun/god-rays/moon (+ one beam polygon for god rays, the
+    morning_sun shape), bottom gradient for light from below,
+    centre radial for glow/lamp/eye-glow, uniform rect for
+    frame-filling / flash / overcast light. Gradient defs are
+    emitted inline with the rect, the pattern _atmosphere_backdrop
+    already uses. No hero position is available at this stage, so
+    centre glows are frame-centred, never hero-anchored.
+    """
+    if light is None or not light.mapped:
+        return []
+    color = light.color
+    op = light.opacity
+    kind = light.kind
+    direction = light.direction
+    if direction == "bottom":
+        return [
+            '<linearGradient id="prosePaletteLight" x1="0" y1="0" x2="0" y2="1">'
+            f'<stop offset="45%" stop-color="{color}" stop-opacity="0"/>'
+            f'<stop offset="100%" stop-color="{color}" stop-opacity="{op}"/></linearGradient>'
+            '<rect x="0" y="0" width="1080" height="1920" fill="url(#prosePaletteLight)"/>',
+        ]
+    if direction == "fill" or kind in ("fill", "flash", "overcast"):
+        return [f'<rect x="0" y="0" width="1080" height="1920" fill="{color}" fill-opacity="{op}"/>']
+    if direction == "center" or kind in ("glow", "lamp", "eye_glow"):
+        radius = "34%" if kind == "eye_glow" else "60%"
+        return [
+            f'<radialGradient id="prosePaletteLight" cx="50%" cy="46%" r="{radius}">'
+            f'<stop offset="0%" stop-color="{color}" stop-opacity="{op}"/>'
+            f'<stop offset="100%" stop-color="{color}" stop-opacity="0"/></radialGradient>'
+            '<rect x="0" y="0" width="1080" height="1920" fill="url(#prosePaletteLight)"/>',
+        ]
+    frags = [
+        '<linearGradient id="prosePaletteLight" x1="0" y1="0" x2="0" y2="1">'
+        f'<stop offset="0%" stop-color="{color}" stop-opacity="{op}"/>'
+        f'<stop offset="55%" stop-color="{color}" stop-opacity="0"/></linearGradient>'
+        '<rect x="0" y="0" width="1080" height="1920" fill="url(#prosePaletteLight)"/>',
+    ]
+    if kind == "god_rays":
+        frags.append(
+            f'<polygon points="650,0 940,0 1080,1920 120,1920" fill="{color}" '
+            f'fill-opacity="{op * 0.6:.3f}"/>'
+        )
+    return frags
+
+
+def _palette_atmosphere_fragments(scene: Optional[dict], hints: dict) -> list[str]:
+    """Palette/light wash fragments for one scene.
+
+    Returns the wash fragments wrapped in a single <g
+    data-palette-map="..."> record group (source, wash/accent/light
+    colours, kind/direction, nearest enum label, unmapped phrases),
+    or [] when no wash applies. The wrapper carries no paint
+    attributes: it changes no pixel, it only makes the decision
+    inspectable. Never mutates the scene, never flags, never
+    raises for a malformed scene (a failed prose mapping degrades
+    to the family default, logged, never silent-crashing the
+    render — the texture_kit fail-safe pattern in this module).
+
+    POSITION: the caller inserts these fragments FIRST in the
+    foreground list (pre-vignette), NOT after <defs>. Measured on
+    the 3803595 tree: an after-defs wash changes 0/129600 pixels
+    on real preset-painter scenes because the opaque full-frame
+    sky/water rect covers it — the authored-enum wash was
+    invisible for the same reason. The pre-vignette position is
+    the only one where the wash differentiates frames; the PIL
+    actor (composited later) is never washed.
+    """
+    pal_key = str((hints or {}).get("color_palette") or "").strip().lower()
+    source = None
+    enum_key = None
+    if pal_key in COLOR_SCRIPT_PALETTES:
+        enum_key = pal_key
+        source = "authored_hints"
+    else:
+        spec = scene.get("shot_spec") if isinstance(scene, dict) else None
+        theme = spec.get("theme") if isinstance(spec, dict) else None
+        spec_pal = ""
+        if isinstance(theme, dict):
+            spec_pal = str(theme.get("palette") or "").strip().lower()
+        if spec_pal in COLOR_SCRIPT_PALETTES:
+            enum_key = spec_pal
+            source = "authored_spec"
+    if enum_key is not None:
+        base_c, rim_c, op = COLOR_SCRIPT_PALETTES[enum_key]
+        frags = [
+            f'<rect x="0" y="0" width="1080" height="1920" fill="{base_c}" fill-opacity="{op}"/>',
+            f'<polygon points="0,0 1080,0 780,1920 0,1920" fill="{rim_c}" fill-opacity="0.06"/>',
+        ]
+        record = (f"source:{source};enum:{enum_key};wash:{base_c};accent:{rim_c};"
+                  f"light:;kind:;direction:;nearest_enum:{enum_key};unmapped:")
+        return [f'<g data-palette-map="{xml_esc(record)}">' + "\n".join(frags) + "</g>"]
+    if not isinstance(scene, dict):
+        return []
+    bg = scene.get("bg_description")
+    if not isinstance(bg, str) or not bg.strip():
+        return []
+    try:
+        atm = _map_bg_description(bg)
+    except Exception:
+        _logger.warning("R8-C prose palette mapping failed safely", exc_info=True)
+        return []
+    segments = atm.segments or {}
+    if "palette" not in segments and "light" not in segments:
+        return []
+    frags = []
+    if atm.palette.colors:
+        wash = atm.palette.wash
+        accent = atm.palette.accent
+        frags.append(
+            f'<rect x="0" y="0" width="1080" height="1920" fill="{wash}" '
+            f'fill-opacity="{_prose_palette_opacity(wash)}"/>'
+        )
+        if accent and accent != wash:
+            frags.append(
+                f'<polygon points="0,0 1080,0 780,1920 0,1920" fill="{accent}" fill-opacity="0.06"/>'
+            )
+    frags.extend(_prose_light_fragments(atm.light))
+    unmapped = "|".join(list(atm.palette.unmapped) + list(atm.light.unmapped))
+    record = (
+        f"source:prose;wash:{atm.palette.wash or ''};accent:{atm.palette.accent or ''};"
+        f"light:{atm.light.color or ''};kind:{atm.light.kind};direction:{atm.light.direction};"
+        f"nearest_enum:{atm.palette.nearest_enum or 'none'};unmapped:{unmapped}"
+    )
+    if not frags and not unmapped:
+        return []
+    return [f'<g data-palette-map="{xml_esc(record)}">' + "\n".join(frags) + "</g>"]
+
+
 def _apply_bg_detail_hints(svg_text: str, scene: Optional[dict], mood: str, rng: random.Random) -> str:
     if not scene:
         return svg_text
     hints = scene.get("bg_detail_hints")
-    if not isinstance(hints, dict) or not hints:
-        return svg_text
+    if not isinstance(hints, dict):
+        # R8-C: a missing / non-dict hints value still flows through.
+        # The prose palette/light atmosphere below needs only
+        # bg_description; every validation below accepts the empty
+        # values, the weather overlay emits nothing for "", there
+        # are no elements and no texture kit, so an absent hints
+        # dict behaves exactly like an empty one.
+        hints = {}
 
     # Stream C: unknown hint keys/values are flagged on the scene
     # (review_reasons) instead of being silently skipped. The closed
@@ -1133,11 +1327,26 @@ def _apply_bg_detail_hints(svg_text: str, scene: Optional[dict], mood: str, rng:
     if weather_svg:
         foreground.append(weather_svg)
 
-    pal_key = str(hints.get("color_palette") or "").strip().lower()
-    if pal_key in COLOR_SCRIPT_PALETTES:
-         base_c, rim_c, op = COLOR_SCRIPT_PALETTES[pal_key]
-         background.append(f'<rect x="0" y="0" width="1080" height="1920" fill="{base_c}" fill-opacity="{op}"/>')
-         background.append(f'<polygon points="0,0 1080,0 780,1920 0,1920" fill="{rim_c}" fill-opacity="0.06"/>')
+    # R8-C: palette/light wash (authored enum > spec enum > prose
+    # mapping > family default). The helper owns the whole wash
+    # decision, including its record; it never mutates the scene.
+    # Position (R8-INT correction of the R8-C foreground slot, see
+    # below): the wash is anchored immediately BEFORE the hero
+    # fragment — over the opaque backdrop, under the hero — never
+    # in the background list and never over the hero. An after-defs
+    # wash is covered by the opaque full-frame sky/water rect every
+    # preset painter draws first (0 of 129600 pixels changed on 5
+    # sampled real scenes), which is why the authored-enum wash
+    # never differentiated anything either; the R8-C foreground
+    # slot (before the vignette, after the hero) made the wash
+    # visible by painting it OVER the hero, breaking the alg_C
+    # section-3 pin (wash before hero, hero pixels identical with
+    # and without wash). The PIL actor is composited after
+    # rasterization, so it is never washed. Accepted consequence:
+    # the translucent wash also tints focal props (it is
+    # atmosphere, like the round-7 veil); weather and special
+    # elements still paint over it via the foreground list.
+    palette_frags = _palette_atmosphere_fragments(scene, hints)
 
     atm = ATMOSPHERE_OVERLAYS.get(str(hints.get("atmosphere") or "").strip().lower())
     if atm:
@@ -1153,6 +1362,24 @@ def _apply_bg_detail_hints(svg_text: str, scene: Optional[dict], mood: str, rng:
         svg_text = _inject_svg_defs(svg_text, tk_defs_inner)
     if background:
         svg_text = _insert_after_defs(svg_text, "\n".join(background) + "\n")
+    if palette_frags:
+        # R8-INT: anchor the wash immediately before the hero
+        # fragment's opening tag (fallback: first focal tag, then
+        # the vignette slot). See the position note above.
+        _wash_text = "\n".join(palette_frags) + "\n"
+        _hero_idx = svg_text.find('data-hero="')
+        _anchor = -1
+        if _hero_idx != -1:
+            _anchor = svg_text.rfind("<", 0, _hero_idx)
+        if _anchor == -1:
+            _focal_idx = svg_text.find('data-focal="')
+            if _focal_idx != -1:
+                _anchor = svg_text.rfind("<", 0, _focal_idx)
+        if _anchor != -1:
+            svg_text = svg_text[:_anchor] + _wash_text + svg_text[_anchor:]
+        else:
+            # No hero/focal: keep the foreground slot (before vignette).
+            foreground = palette_frags + foreground
     if not foreground:
         return svg_text
     marker = '<rect x="0" y="0" width="1080" height="1920" fill="url(#vignetteGrad)"/>'
@@ -4259,8 +4486,24 @@ def _bg_object_overlay(scene: dict, floor_y: int = 1460,
             _primary_in_props = any(
                 isinstance(_fp, dict) and _nak_ov(_fp.get("query")) == _primary_key
                 for _fp in props)
+            # R8-INT: "drawn here" must mean drawn BY THIS OVERLAY.
+            # A primary prop the render-time dedup suppresses (the
+            # hero draws the same subject, skipped two lines below
+            # in the draw loop) is not drawn here, even though it
+            # sits in ``props``: counting it as drawn clamped every
+            # support/carrier to the primary prop's scale — the
+            # carrier-transfer budget in reconcile (R8-INT) was
+            # silently re-clamped to 1.15 here. The hero_prop
+            # canonical skip in the draw loop is excluded the same
+            # way. When the primary is not drawn here, neither the
+            # support clamp nor the keep-out check applies, and the
+            # pre-existing ``primary_capped`` record fires, naming
+            # the hero-drawn primary.
             _primary_drawn_here = any(
                 isinstance(_fp, dict) and _nak_ov(_fp.get("query")) == _primary_key
+                and not (decision and _focal_suppressed(_fp, decision))
+                and not (hero_prop and _cq(str(_fp.get("query") or ""))
+                         and _cq(str(_fp.get("query") or "")) == _cq(hero_prop))
                 for _fp in props)
         except Exception:
             _primary_in_props = _primary_drawn_here = False
