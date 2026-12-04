@@ -9,6 +9,7 @@ Upgraded visual richness & unified pipeline:
   - render_theme_thumbnail(theme, out_path) for 360x640 JPEG theme previews
 """
 
+import logging
 import math
 import re
 from pathlib import Path
@@ -18,6 +19,8 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
 from modules.shot_contract import prepare_render_scene
+
+_logger = logging.getLogger(__name__)
 
 WORLD_THEMES = {
     "bedroom_night": "Phòng ngủ ánh trăng",
@@ -271,10 +274,9 @@ def post_crop_state(scene: dict, t: float, dur: float = 1.5,
     tr_out = str(scene.get("transition_out") or "cut_clean")
     anim = str(scene.get("stickman_anim") or "")
     _W, _H = int(stage_size[0]), int(stage_size[1])
-    _kx, _ky = _W / 1080.0, _H / 1920.0
     hero_cx, hero_cy, hero_s = _hero_placement(scene, framing, shot_type, hero_prop)
     _hb1080 = _hero_bbox(hero_prop, hero_cx, hero_cy, hero_s)
-    hero_box = (_hb1080[0] * _kx, _hb1080[1] * _ky, _hb1080[2] * _kx, _hb1080[3] * _ky)
+    hero_box = to_stage_box(_hb1080, (_W, _H))
     _prog = min(1.0, max(0.0, t / dur)) if dur else 0.0
     _t, (_ax, _ay), _ss, _face = _design_sample(scene, _prog, dur, _W, _H)
     if edge_x is not None:
@@ -344,9 +346,9 @@ def resolve_hero_actor_adjustment(
         _W, _H = int(ctx["stage_size"][0]), int(ctx["stage_size"][1])
     else:
         _W, _H = 1188, 2112
-    _kx, _ky = _W / 1080.0, _H / 1920.0
+    _kx, _ky = stage_scale((_W, _H))
     _hb1080 = _hero_bbox(hero_prop, hero_cx, hero_cy, hero_s)
-    hero_box = (_hb1080[0] * _kx, _hb1080[1] * _ky, _hb1080[2] * _kx, _hb1080[3] * _ky)
+    hero_box = to_stage_box(_hb1080, (_W, _H))
 
     # Evaluation samples: one exact frame (ctx) or a design-time grid.
     if ctx:
@@ -915,7 +917,15 @@ def _draw_cartoon_cloud(d: ImageDraw.ImageDraw, cx: float, cy: float, s: float, 
         d.ellipse([cx + bx * s - r, cy + (by - 5) * s - r, cx + bx * s + r, cy + (by - 5) * s + r], fill=col)
 
 
-def _draw_particles_and_vignette(img: Image.Image, eff_t: float, particle_col: tuple, count: int = 16) -> Image.Image:
+def _draw_particles_and_vignette(img: Image.Image, eff_t: float, particle_col: tuple, count: int = 16,
+                                 vignette: bool = True) -> Image.Image:
+    """Particles + edge darkening. ``vignette`` is the PIL top/bottom
+    bands. On the SVG-backed render path the vignette stage already ran
+    inside the raster (``_svg_wrap`` vignetteGrad, ATMOSPHERE_ORDER
+    stage "vignette"), so render_bg_layer passes vignette=False and
+    only the particles are added — the bands would darken the edges a
+    second time. The flat-stage fallback (_draw_world_stage) has no SVG
+    vignette, so it keeps the default True."""
     W, H = img.size
     s = W / 1080.0
     ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
@@ -928,11 +938,12 @@ def _draw_particles_and_vignette(img: Image.Image, eff_t: float, particle_col: t
         alpha = int(85 + 75 * abs(math.sin(eff_t * 2.5 + i)))
         od.ellipse([px - pr, py - pr, px + pr, py + pr], fill=(*particle_col, alpha))
 
-    for band in range(8):
-        a = int(52 * ((8 - band) / 8.0) ** 1.7)
-        bh = int(28 * s)
-        od.rectangle([0, band * bh, W, (band + 1) * bh], fill=(6, 8, 16, a))
-        od.rectangle([0, H - (band + 1) * bh, W, H - band * bh], fill=(6, 8, 16, a))
+    if vignette:
+        for band in range(8):
+            a = int(52 * ((8 - band) / 8.0) ** 1.7)
+            bh = int(28 * s)
+            od.rectangle([0, band * bh, W, (band + 1) * bh], fill=(6, 8, 16, a))
+            od.rectangle([0, H - (band + 1) * bh, W, H - band * bh], fill=(6, 8, 16, a))
 
     base = img.convert("RGBA") if img.mode != "RGBA" else img
     return Image.alpha_composite(base, ov)
@@ -1547,6 +1558,13 @@ def _apply_scene_vfx(stage: Image.Image, scene: dict, t: float) -> Image.Image:
     vfx = _resolve_scene_vfx(scene)
     if vfx == "none":
         return stage
+    # Stream C: smoke_mist is the PIL fog pass. When the SVG backlight
+    # already drew fog for this scene (ATMOSPHERE_ORDER "backlight"),
+    # a second mist here would double the fog — skip it, keeping the
+    # single backlight application. All other vfx tokens are distinct
+    # fx at their own stage and are untouched.
+    if vfx == "smoke_mist" and _scene_has_svg_fog(scene):
+        return stage
     base = stage.convert("RGBA") if stage.mode != "RGBA" else stage
     W, H = base.size
     s = W / 1080.0
@@ -2055,12 +2073,21 @@ def render_bg_layer(
             "lungs_airway": (253, 164, 175),
             "cellular_micro": (94, 234, 212),
         }.get(theme, (255, 248, 220))
-        stage = _draw_particles_and_vignette(stage, eff_t, pcol, 10)
+        stage = _draw_particles_and_vignette(stage, eff_t, pcol, 10,
+                                             vignette=not _svg_has_vignette(scene))
         if include_animated:
             stage = composite_animated_assets(stage, anim_assets, "front", t, dur, physics, cam_dx_norm=cam_dx_norm)
             stage = _draw_scene_props_layer(stage, scene, "mid", eff_t, cam_dx_norm=cam_dx_norm)
         stage = _apply_scene_vfx(stage, scene, eff_t)
-    except Exception:
+    except Exception as exc:
+        # Stream C: the flat-stage fallback is kept (same image as
+        # before), but the failure is no longer silent: log with
+        # traceback and flag the scene for review, naming the
+        # exception. (A rasterize failure inside is flagged there too,
+        # with its own reason; both reasons are kept.)
+        _logger.warning("render_bg_layer failed for theme=%s, falling back to flat stage",
+                        theme, exc_info=True)
+        _mark_scene_needs_review(scene, f"render_bg_layer_error:{type(exc).__name__}")
         stage = Image.new("RGBA", canvas_size, (18, 22, 38, 255))
         stage = _draw_world_stage(stage, theme, physics, t, (sx, sy), scene=scene)
 
@@ -2194,6 +2221,92 @@ def _apply_lens_fx(
     return framed
 
 
+# ── Stream C (algorithm round): ONE crop math + ONE atmosphere order ────
+# Design space is the SVG stage, 1080x1920. The PIL stage is 1188x2112.
+# The factor between them is exactly 1.1 on both axes, and every crop
+# computation is scale-covariant (all terms are fractions of W/H or
+# s_w = W/1080), so a window computed at design size converts to stage
+# size by multiplying by stage_scale — never by a hand-written 1.1.
+# compute_crop_window below is the SINGLE crop implementation:
+# _apply_shot_camera delegates to it, and the SVG-side solver samples
+# it at design size (design_crop_window) and converts with the helpers
+# here. No mirror copy of the framing math may exist anywhere else.
+DESIGN_WIDTH, DESIGN_HEIGHT = 1080, 1920
+
+
+def stage_scale(stage_size: tuple[int, int]) -> tuple[float, float]:
+    """(kx, ky) converting design (1080x1920) coordinates to stage size."""
+    return stage_size[0] / DESIGN_WIDTH, stage_size[1] / DESIGN_HEIGHT
+
+
+def to_stage_box(box: tuple[float, float, float, float],
+                 stage_size: tuple[int, int]) -> tuple[float, float, float, float]:
+    """Convert a design-space bbox (x0, y0, x1, y1) to stage coordinates."""
+    kx, ky = stage_scale(stage_size)
+    return (box[0] * kx, box[1] * ky, box[2] * kx, box[3] * ky)
+
+
+def to_design_box(box: tuple[float, float, float, float],
+                  stage_size: tuple[int, int]) -> tuple[float, float, float, float]:
+    """Convert a stage-space bbox (x0, y0, x1, y1) to design coordinates."""
+    kx, ky = stage_scale(stage_size)
+    return (box[0] / kx, box[1] / ky, box[2] / kx, box[3] / ky)
+
+
+def atmosphere_order() -> tuple[str, ...]:
+    """The single atmosphere order, defined once in svg_vector_engine.
+
+    Lazy import (the pattern this module already uses for the SVG
+    engine) so the two modules never form an import cycle. The order
+    is ATMOSPHERE_ORDER there; this accessor exists so PIL-side code
+    and probes read the same tuple instead of a second copy.
+    """
+    from modules.svg_vector_engine import ATMOSPHERE_ORDER
+    return ATMOSPHERE_ORDER
+
+
+def _scene_has_svg_fog(scene: dict) -> bool:
+    """True when the SVG backlight already drew fog for this scene.
+
+    Delegates to svg_vector_engine._intent_fog_drawn (one rule, no
+    copy): used by _apply_scene_vfx to skip its duplicate smoke_mist
+    pass when fog is already on the frame.
+    """
+    from modules.svg_vector_engine import _intent_fog_drawn
+    return _intent_fog_drawn(scene)
+
+
+def _svg_has_vignette(scene: dict) -> bool:
+    """True when the rasterized SVG already carries the vignette stage.
+
+    Every backdrop path goes through _svg_wrap, which appends the
+    vignetteGrad rect — except a custom scene_graph, whose SVG has no
+    vignette. Only the graph path keeps the PIL vignette bands in
+    render_bg_layer; every other path disables them (single vignette).
+    Pure scene-field rule, no topic names.
+    """
+    graph = scene.get("scene_graph") if isinstance(scene, dict) else None
+    return not (isinstance(graph, dict) and graph.get("mode") == "custom_scene_graph")
+
+
+def _mark_scene_needs_review(scene: dict, reason: str) -> None:
+    """Flag a scene for review, in the shape apply_background_qa uses.
+
+    Sets ``needs_review`` and appends ``reason`` to ``review_reasons``
+    (deduplicated). Never raises for a malformed scene dict.
+    """
+    try:
+        scene["needs_review"] = True
+        existing = scene.get("review_reasons")
+        if not isinstance(existing, list):
+            existing = []
+            scene["review_reasons"] = existing
+        if reason not in existing:
+            existing.append(reason)
+    except Exception:
+        pass
+
+
 def compute_crop_window(
     W: int,
     H: int,
@@ -2215,7 +2328,9 @@ def compute_crop_window(
     _apply_shot_camera crops (before resize) plus the transition state
     the post-crop lens/transition pipeline needs. This is the SINGLE
     source of crop truth — the SVG-side layout solver and the actor-side
-    adjustment both call it instead of maintaining a mirror copy.
+    adjustment both call it instead of maintaining a mirror copy, and
+    _apply_shot_camera itself delegates to it (Stream C algorithm
+    round: the former verbatim duplicate of sections 1-3 was removed).
     The math below is verbatim _apply_shot_camera sections 1-3.
     """
     prog = min(1.0, max(0.0, t / max(dur, 0.25)))
@@ -2472,240 +2587,21 @@ def _apply_shot_camera(
 ) -> Image.Image:
     W, H = stage.size
     out_w, out_h = out_size
-    prog = min(1.0, max(0.0, t / max(dur, 0.25)))
-    s_w = W / 1080.0
-
-    ax = actor_xy[0] * W
-    ay = actor_xy[1] * H
-    hx, hy = face_xy
-
-    # 1. Base framing & Live Face-Lock focus (True Pixel-Calibrated Multi-Angle Zoom)
-    tilt_deg = 0.0
-    if shot_type == "extreme_closeup":
-        base_zoom = 3.55
-        focus_x, focus_y = hx, hy - 2 * s_w
-    elif shot_type == "closeup":
-        base_zoom = 2.35
-        focus_x, focus_y = hx, hy + 18 * s_w
-    elif shot_type == "wide":
-        base_zoom = 1.00
-        focus_x, focus_y = W * 0.5, H * 0.50
-    elif shot_type == "over_the_shoulder":
-        base_zoom = 1.10
-        focus_x, focus_y = W * 0.52, H * 0.50
-    elif shot_type == "silhouette_backlit":
-        base_zoom = 1.18
-        focus_x, focus_y = ax, hy + 70 * s_w
-    elif shot_type == "low_angle":
-        base_zoom = 1.22
-        focus_x, focus_y = ax, hy + 135 * s_w
-        tilt_deg = 4.5
-    elif shot_type == "worm_eye_up":
-        base_zoom = 1.34
-        focus_x, focus_y = ax, hy + 180 * s_w
-        tilt_deg = 4.5
-    elif shot_type == "high_angle":
-        base_zoom = 1.08
-        focus_x, focus_y = W * 0.5, hy + 10 * s_w
-        tilt_deg = -3.5
-    elif shot_type == "bird_eye_down":
-        base_zoom = 1.24
-        focus_x, focus_y = ax, hy - 35 * s_w
-        tilt_deg = -4.5
-    elif shot_type == "rule_thirds_left":
-        base_zoom = 1.24
-        focus_x, focus_y = min(W * 0.78, ax + W * 0.14), hy + 72 * s_w
-    elif shot_type == "rule_thirds_right":
-        base_zoom = 1.24
-        focus_x, focus_y = max(W * 0.22, ax - W * 0.14), hy + 72 * s_w
-    elif shot_type == "tracking":
-        base_zoom = 1.24
-        focus_x = ax
-        focus_y = hy + 85 * s_w
-    elif shot_type == "dutch_zoom":
-        base_zoom = 1.44
-        focus_x, focus_y = hx, hy + 36 * s_w
-        tilt_deg = -10.5
-    else:
-        base_zoom = 1.18
-        focus_x, focus_y = ax, hy + 95 * s_w
-
-    # 2. Spring-eased & Multi-Beat camera motions (12 options)
-    motion_mult = 1.0
-    is_snap_moment = False
-    if camera_motion == "zoom_in":
-        motion_mult = 1.0 + 0.28 * _ease_out_cubic(prog)
-    elif camera_motion == "zoom_in_fast":
-        motion_mult = 1.0 + 0.40 * _ease_out_back(min(1.0, t / 0.36))
-    elif camera_motion == "zoom_out":
-        motion_mult = 1.34 - 0.34 * _ease_out_cubic(prog)
-    elif camera_motion == "zoom_out_fast":
-        motion_mult = 1.46 - 0.46 * _ease_out_cubic(min(1.0, t / 0.38))
-    elif camera_motion == "zoom_pulse":
-        motion_mult = 1.06 + 0.16 * abs(math.sin(t * 3.4))
-    elif camera_motion == "shake":
-        decay = math.exp(-t * 2.2)
-        motion_mult = 1.14 + 0.10 * decay
-        focus_x += 34 * math.sin(t * 46.0) * decay * s_w
-        focus_y += 26 * math.cos(t * 54.0) * decay * s_w
-    elif camera_motion == "pan_left":
-        motion_mult = 1.12
-        focus_x += (0.5 - _ease_out_cubic(prog)) * 190 * s_w
-    elif camera_motion == "pan_right":
-        motion_mult = 1.12
-        focus_x += (_ease_out_cubic(prog) - 0.5) * 190 * s_w
-    elif camera_motion == "face_snap_zoom":
-        # 2-beat OverSimplified style: steady medium -> spring snap onto face!
-        if prog < 0.36:
-            motion_mult = 1.0 + 0.04 * (prog / 0.36)
-        elif prog < 0.45:
-            sp = _ease_out_back((prog - 0.36) / 0.09)
-            motion_mult = 1.04 + 0.58 * sp
-            focus_x = focus_x * (1.0 - sp) + hx * sp
-            focus_y = focus_y * (1.0 - sp) + (hy + 12 * s_w) * sp
-            tilt_deg += -2.8 * sp
-            is_snap_moment = True
-        else:
-            motion_mult = 1.62 + 0.08 * ((prog - 0.45) / 0.55)
-            focus_x, focus_y = hx, hy + 12 * s_w
-            tilt_deg += -2.8
-    elif camera_motion == "double_punch":
-        # 3-beat stepped punch-in (0%, 35%, 70%)
-        if prog < 0.35:
-            motion_mult = 1.0 + 0.06 * (prog / 0.35)
-        elif prog < 0.70:
-            sp = _ease_out_back(min(1.0, (prog - 0.35) / 0.08))
-            motion_mult = 1.06 + 0.22 * sp
-            focus_x = focus_x * (1.0 - 0.5 * sp) + hx * (0.5 * sp)
-            focus_y = focus_y * (1.0 - 0.5 * sp) + (hy + 30 * s_w) * (0.5 * sp)
-            is_snap_moment = (prog - 0.35) < 0.08
-        else:
-            sp = _ease_out_back(min(1.0, (prog - 0.70) / 0.08))
-            motion_mult = 1.28 + 0.26 * sp
-            focus_x, focus_y = hx, hy + 20 * s_w
-            is_snap_moment = (prog - 0.70) < 0.08
-    elif camera_motion == "freeze_punch":
-        if prog >= 0.35 and prog <= 0.55:
-            sp = _ease_out_back(min(1.0, (prog - 0.35) / 0.06))
-            motion_mult = 1.0 + 0.52 * sp
-            focus_x, focus_y = hx, hy + 15 * s_w
-            is_snap_moment = True
-        elif prog > 0.55:
-            sp = 1.0 - _ease_out_cubic(min(1.0, (prog - 0.55) / 0.10))
-            motion_mult = 1.0 + 0.52 * sp
-    elif camera_motion == "handheld_cinematic":
-        motion_mult = 1.06 + 0.14 * _ease_out_cubic(prog)
-        focus_x += (18 * math.sin(t * 1.9) + 9 * math.sin(t * 4.3)) * s_w
-        focus_y += (14 * math.cos(t * 2.3) + 6 * math.sin(t * 5.1)) * s_w
-
-    # 3. Zero-Desync Matched-Momentum & Targeted Anatomical Dive Transitions
-    _DIVE_IN_TYPES = ("dive_head", "dive_chest", "dive_stomach", "dive_skin_micro", "zoom_out_reveal")
-    _DIVE_OUT_TYPES = ("dive_head", "dive_chest", "dive_stomach", "dive_skin_micro")
-    tr_win = 0.34 if transition_in in (*_DIVE_IN_TYPES, "pull_out_body") else 0.18
-    tr_out_win = 0.36 if transition_out in (*_DIVE_OUT_TYPES, "pull_out_body") else 0.18
-    tr_pan_dx = 0.0
-    iris_r_frac = None
-    flash_tr_alpha = 0.0
-    glitch_tr = False
-    dive_zoom_cap = 1.0
-
-    if t < tr_win and transition_in not in ("cut_clean", "auto", ""):
-        p_in = 1.0 - _ease_out_cubic(t / tr_win)
-        if transition_in in _DIVE_IN_TYPES:
-            motion_mult *= (1.0 + 0.92 * (p_in ** 1.4))
-            flash_tr_alpha = 0.28 * p_in
-            dive_zoom_cap = max(dive_zoom_cap, 3.2)
-        elif transition_in == "pull_out_body":
-            motion_mult *= (1.0 + 1.85 * (p_in ** 1.5))
-            dive_zoom_cap = max(dive_zoom_cap, 4.2)
-        elif transition_in == "zoom_through":
-            motion_mult *= (1.0 + 0.55 * p_in)
-        elif transition_in == "whip_pan_left":
-            tr_pan_dx = 420 * p_in * s_w
-        elif transition_in == "whip_pan_right":
-            tr_pan_dx = -420 * p_in * s_w
-        elif transition_in == "flash_cut":
-            flash_tr_alpha = 0.85 * p_in
-        elif transition_in == "glitch_cut":
-            glitch_tr = True
-        elif transition_in == "iris_wipe":
-            iris_r_frac = 1.0 - p_in
-
-    rem = dur - t
-    if rem < tr_out_win and transition_out not in ("cut_clean", "auto", ""):
-        p_out = _ease_in_out_quint(1.0 - max(0.0, rem) / tr_out_win)
-        if transition_out in _DIVE_OUT_TYPES:
-            tx, ty = _resolve_dive_anchor(transition_out, W, H, ax, ay, hx, hy, s_scale)
-            focus_x = focus_x * (1.0 - p_out) + tx * p_out
-            focus_y = focus_y * (1.0 - p_out) + ty * p_out
-            motion_mult *= (1.0 + 4.2 * (p_out ** 1.65))
-            dive_zoom_cap = 6.2 if transition_out == "dive_skin_micro" else 5.6
-            is_snap_moment = is_snap_moment or (p_out > 0.32)
-            if p_out > 0.78:
-                flash_tr_alpha = max(flash_tr_alpha, 0.22 * ((p_out - 0.78) / 0.22))
-        elif transition_out == "pull_out_body":
-            iris_r_frac = max(0.05, 1.0 - 0.88 * p_out)
-            motion_mult *= max(0.65, 1.0 - 0.28 * p_out)
-        elif transition_out == "zoom_through":
-            motion_mult *= (1.0 + 0.65 * p_out)
-        elif transition_out == "whip_pan_left":
-            tr_pan_dx -= 420 * p_out * s_w
-        elif transition_out == "whip_pan_right":
-            tr_pan_dx += 420 * p_out * s_w
-        elif transition_out == "flash_cut":
-            flash_tr_alpha = max(flash_tr_alpha, 0.78 * p_out)
-        elif transition_out == "glitch_cut":
-            glitch_tr = True
-        elif transition_out == "iris_wipe":
-            iris_r_frac = max(0.02, 1.0 - p_out)
-
-    focus_x += tr_pan_dx
-    if not actor_visible:
-        base_zoom = min(base_zoom, 1.16)
-        focus_x = focus_x * 0.2 + (W * 0.50) * 0.8
-        focus_y = focus_y * 0.2 + (H * 0.48) * 0.8
-        max_zoom = max(1.24, dive_zoom_cap)
-    elif dive_zoom_cap > 3.5:
-        max_zoom = dive_zoom_cap
-    elif shot_type == "extreme_closeup":
-        max_zoom = max(4.20, dive_zoom_cap)
-    elif shot_type == "closeup":
-        max_zoom = max(2.85, dive_zoom_cap)
-    elif camera_motion in ("face_snap_zoom", "freeze_punch", "double_punch"):
-        max_zoom = max(2.25, dive_zoom_cap)
-    else:
-        max_zoom = max(1.95, dive_zoom_cap)
-    zoom = max(1.0, min(max_zoom, base_zoom * motion_mult))
-
+    # Stream C (algorithm round): the crop geometry below used to be a
+    # verbatim duplicate of compute_crop_window sections 1-3. There is
+    # now ONE implementation: delegate to it. Geometry is identical
+    # (verified by diffing the two bodies line-for-line before the
+    # merge, and by pixel-identical renders on the probe grid); only
+    # the stage rotation + crop below remain here, as before.
+    _win = compute_crop_window(
+        W, H, shot_type, camera_motion, t, dur, actor_xy, face_xy,
+        s_scale, actor_visible, transition_in, transition_out)
+    (x1, y1, cw, ch, zoom, tilt_deg, is_snap_moment, glitch_tr,
+     flash_tr_alpha, iris_r_frac) = _win
     working = stage
     if abs(tilt_deg) > 0.1:
         working = stage.rotate(tilt_deg, resample=Image.Resampling.BILINEAR, expand=False)
         zoom = max(zoom, 1.32)
-
-    cw = min(W, W / zoom)
-    ch = min(H, H / zoom)
-    x1 = max(0.0, min(W - cw, focus_x - cw / 2.0))
-    y1 = max(0.0, min(H - ch, focus_y - ch / 2.0))
-
-    # Head safety margin (QA R2): when the actor is visible, keep the
-    # whole head circle inside the crop window. Without this, OTS /
-    # worm-eye / wide-giant framings push the head off the left/top
-    # edge (head radius grows with s_scale while the focus sits
-    # elsewhere). When the head is larger than the crop itself
-    # (extreme closeup) the crop is centred on the face instead —
-    # the closeup framing itself, not an edge cut.
-    if actor_visible:
-        head_r = 59.0 * (W / 1080.0) * max(s_scale, 0.0) * 1.15 + 0.02 * W
-
-        def _clamp_head_axis(c1: float, csize: float, f: float, total: float) -> float:
-            lo = max(0.0, f + head_r - csize)
-            hi = min(total - csize, f - head_r)
-            if lo <= hi:
-                return min(max(c1, lo), hi)
-            return max(0.0, min(total - csize, f - csize / 2.0))
-
-        x1 = _clamp_head_axis(x1, cw, hx, W)
-        y1 = _clamp_head_axis(y1, ch, hy, H)
 
     framed = working.crop((int(x1), int(y1), int(x1 + cw), int(y1 + ch)))
     if framed.size != (out_w, out_h):

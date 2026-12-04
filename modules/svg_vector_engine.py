@@ -12,6 +12,7 @@ from collections import OrderedDict
 import hashlib
 import io
 import json
+import logging
 import math
 from pathlib import Path
 import random
@@ -27,6 +28,8 @@ import resvg_py
 _SVG_RASTER_CACHE: OrderedDict[str, Image.Image] = OrderedDict()
 _SVG_CACHE_LOCK = threading.Lock()
 _MAX_CACHE_ITEMS = 72
+
+_logger = logging.getLogger(__name__)
 
 INK = "#141724"
 
@@ -268,6 +271,72 @@ def _atmosphere_layer(*, framing: str, intent_mood: str, subject: str,
     if green_glow:
         parts.append(_fx_fragment("green_glow", rng))
     return "\n".join(parts)
+
+
+# ── Stream C (algorithm round): ONE atmosphere order for both sides ──────
+# Canonical paint order of the single atmosphere mechanism, shared by the
+# SVG side (this module) and the PIL side (cartoon_engine, which reads
+# this tuple through atmosphere_order() — one source, no copy). Every
+# atmosphere effect appears at exactly ONE stage:
+#   backdrop        room lighting under the body (_atmosphere_backdrop)
+#   background_wash full-frame hint washes (palette / atmosphere / tk haze),
+#                   inserted right after <defs>, BEFORE any body content
+#   backlight       _atmosphere_layer, immediately before the hero:
+#                   fog -> flash bolt -> halo -> closeup dim -> veil+rim
+#                   -> green glow (fixed order, Stream B)
+#   content         hero, props, animated assets, bio fx (not atmosphere)
+#   vignette        _svg_wrap vignetteGrad, baked into the raster over
+#                   the shot-intent content (recipe-overlay heroes sit
+#                   above it by pre-existing construction, unchanged)
+#   particles       PIL particles only — the PIL top/bottom vignette
+#                   bands are disabled on the SVG-backed path because
+#                   the vignette stage above already darkens the edges
+#   scene_vfx       PIL weather/fx (_apply_scene_vfx); smoke_mist is
+#                   skipped when the backlight already drew fog
+#   physics         PIL world-physics overlays (time_freeze / spotlight)
+#   actor           the stickman
+#   rim             PIL rim-U + foreground framing, after the actor
+#   camera          lens fx inside _apply_shot_camera, after the crop
+# No stage is drawn twice: a wash, veil, fog band or rim that already
+# ran at its stage is never re-applied by the other side. Anything not
+# listed here (god rays, rain, bio cells, X-ray pulse) is content/fx,
+# not atmosphere, and keeps its own single position.
+ATMOSPHERE_ORDER: tuple[str, ...] = (
+    "backdrop", "background_wash", "backlight", "content", "vignette",
+    "particles", "scene_vfx", "physics", "actor", "rim", "camera",
+)
+
+
+def atmosphere_order() -> tuple[str, ...]:
+    """The single atmosphere order (see ATMOSPHERE_ORDER)."""
+    return ATMOSPHERE_ORDER
+
+
+def _intent_fog_drawn(scene: Optional[dict]) -> bool:
+    """True when the shot-intent/plan-view builder already drew fog.
+
+    Mirrors the fog conditions of _build_shot_intent_svg (fog in fx, or
+    mood fog/storm) and _build_plan_view_svg (fog in fx, or mood fog)
+    for scenes that actually reach those builders: a structured intent
+    with a hero, no explicit world_recipe and no custom scene_graph.
+    Recipe/preset scenes do NOT draw intent fog, so a hints weather
+    fog there is the only fog and must be kept. No topic names: the
+    rule is purely the scene's own intent/recipe/graph fields.
+    """
+    if not isinstance(scene, dict):
+        return False
+    intent = scene.get("shot_intent")
+    if not isinstance(intent, dict) or not str(intent.get("hero_prop") or ""):
+        return False
+    recipe = scene.get("world_recipe")
+    if isinstance(recipe, dict) and (recipe.get("shell") or recipe.get("arch_modules")):
+        return False
+    graph = scene.get("scene_graph")
+    if isinstance(graph, dict) and graph.get("mode") == "custom_scene_graph":
+        return False
+    fx = intent.get("fx") or []
+    mood = str(intent.get("mood") or "")
+    return ("fog" in fx) or mood in ("fog", "storm")
 
 
 
@@ -827,12 +896,104 @@ def _inject_svg_defs(svg_text: str, defs_inner: str) -> str:
     return svg_text[:idx + 1] + "<defs>" + defs_inner + "</defs>" + svg_text[idx + 1:]
 
 
+def _insert_after_defs(svg_text: str, fragment: str) -> str:
+    """Insert ``fragment`` at the background layer: right after ``</defs>``.
+
+    SVGs built through _svg_wrap (every backdrop path except a custom
+    scene_graph) carry their defs first, so the wash lands before all
+    body content — including the hero — and can never wash the hero.
+    A defs-less SVG (custom scene_graph) gets the fragment right after
+    the opening <svg> tag, which is the same background position.
+    """
+    idx = svg_text.find("</defs>")
+    if idx != -1:
+        cut = idx + len("</defs>")
+        return svg_text[:cut] + fragment + svg_text[cut:]
+    idx = svg_text.find(">")
+    if idx == -1:
+        return svg_text + fragment
+    return svg_text[:idx + 1] + fragment + svg_text[idx + 1:]
+
+
+def _flag_unknown_bg_hint(scene: dict, reason: str) -> None:
+    """Flag an unknown bg_detail_hints key/value — ONLY when the scene
+    already carries a ``review_reasons`` list.
+
+    The task's parenthetical ("khi scene có trường đó") is load-bearing:
+    build_scene_svg must never mutate an input scene (Phase 8 pin), so
+    a fresh scene gains no fields here; a scene already under review
+    (apply_background_qa created its review_reasons) gets the reason
+    appended (deduplicated) and needs_review set. Never raises.
+    """
+    try:
+        existing = scene.get("review_reasons")
+        if not isinstance(existing, list):
+            return
+        scene["needs_review"] = True
+        if reason not in existing:
+            existing.append(reason)
+    except Exception:
+        pass
+
+
+def _mark_scene_needs_review(scene: dict, reason: str) -> None:
+    """Flag a scene for review, in the shape apply_background_qa uses.
+
+    Unconditional — used ONLY by the rasterize error path (Stream C
+    item 4), where flagging the failed scene is explicitly required.
+    Sets ``needs_review`` and appends ``reason`` to ``review_reasons``
+    (deduplicated). Never raises for a malformed scene dict.
+    """
+    try:
+        scene["needs_review"] = True
+        existing = scene.get("review_reasons")
+        if not isinstance(existing, list):
+            existing = []
+            scene["review_reasons"] = existing
+        if reason not in existing:
+            existing.append(reason)
+    except Exception:
+        pass
+
+
+_BG_HINT_KNOWN_KEYS = frozenset(
+    {"special_elements", "weather", "atmosphere", "color_palette", "depth_focus",
+     # time_override is emitted by script_gen's own hint template; it
+     # has no render effect here, but it is producer vocabulary, not
+     # an unknown key.
+     "time_override"})
+_BG_HINT_WEATHERS = frozenset({"rain", "storm", "snow", "fog", "none", ""})
+_BG_HINT_DEPTHS = frozenset({"near", "mid", "far", ""})
+
+
 def _apply_bg_detail_hints(svg_text: str, scene: Optional[dict], mood: str, rng: random.Random) -> str:
     if not scene:
         return svg_text
     hints = scene.get("bg_detail_hints")
     if not isinstance(hints, dict) or not hints:
         return svg_text
+
+    # Stream C: unknown hint keys/values are flagged on the scene
+    # (review_reasons) instead of being silently skipped. The closed
+    # vocabulary is the one script_gen promises (see _BG_HINT_KNOWN_KEYS
+    # and the per-key tables); depth_focus is known but has no render
+    # effect, so only an out-of-vocabulary value is flagged.
+    for _key in hints:
+        if str(_key) not in _BG_HINT_KNOWN_KEYS:
+            _flag_unknown_bg_hint(
+                scene, f"unknown_bg_hint:{_key}={str(hints.get(_key))[:40]}")
+    _weather_val = str(hints.get("weather") or "").strip().lower()
+    if _weather_val not in _BG_HINT_WEATHERS:
+        _flag_unknown_bg_hint(scene, f"unknown_bg_hint:weather={_weather_val[:40]}")
+    _atm_val = str(hints.get("atmosphere") or "").strip().lower()
+    if _atm_val and _atm_val not in ATMOSPHERE_OVERLAYS:
+        _flag_unknown_bg_hint(scene, f"unknown_bg_hint:atmosphere={_atm_val[:40]}")
+    _pal_val = str(hints.get("color_palette") or "").strip().lower()
+    if _pal_val and _pal_val not in COLOR_SCRIPT_PALETTES:
+        _flag_unknown_bg_hint(scene, f"unknown_bg_hint:color_palette={_pal_val[:40]}")
+    _depth_val = str(hints.get("depth_focus") or "").strip().lower()
+    if _depth_val not in _BG_HINT_DEPTHS:
+        _flag_unknown_bg_hint(scene, f"unknown_bg_hint:depth_focus={_depth_val[:40]}")
 
     # Phase 2 texture_kit wiring (additive + gated): only scenes using the new
     # hint forms get the seeded filter defs + tk-haze depth overlay. Legacy
@@ -848,7 +1009,14 @@ def _apply_bg_detail_hints(svg_text: str, scene: Optional[dict], mood: str, rng:
             tk_defs_inner = ""
             tk_haze_rect = ""
 
-    extra: list[str] = []
+    # Stream C: the hint fragments split by ATMOSPHERE_ORDER stage.
+    # background_wash (full-frame washes) goes to the background layer,
+    # right after <defs> and BEFORE the hero, so it can never wash the
+    # hero. Foreground fragments (props + weather) keep the old
+    # position before the vignette, over the backdrop but under the
+    # vignette — weather falls in front of the scene, as before.
+    background: list[str] = []
+    foreground: list[str] = []
     raw_elems = hints.get("special_elements") or []
     if isinstance(raw_elems, (str, dict)):
         raw_elems = [raw_elems]
@@ -878,9 +1046,13 @@ def _apply_bg_detail_hints(svg_text: str, scene: Optional[dict], mood: str, rng:
                 escale = 1.0
             escale = min(3.0, max(0.25, escale))
         else:
+            _flag_unknown_bg_hint(
+                scene, f"unknown_bg_hint:special_elements={str(elem)[:40]}")
             continue
         renderer = SPECIAL_ELEMENT_RENDERERS.get(key)
         if not renderer:
+            _flag_unknown_bg_hint(
+                scene, f"unknown_bg_hint:special_elements={key[:40]}")
             continue
         frag = renderer(rng)
         if tx is not None or ty is not None or escale != 1.0:
@@ -891,36 +1063,45 @@ def _apply_bg_detail_hints(svg_text: str, scene: Optional[dict], mood: str, rng:
                 f'<g transform="translate({px:.1f},{py:.1f}) scale({escale:.2f}) '
                 f'translate({-ax},{-ay})">{frag}</g>'
             )
-        extra.append(frag)
+        foreground.append(frag)
 
-    weather_svg = _svg_weather_overlay(hints, mood, rng)
+    if _weather_val == "fog" and _intent_fog_drawn(scene):
+        # Fog dedupe (see ATMOSPHERE_ORDER): the intent builder already
+        # drew backlight fog for this scene, so the hints weather fog
+        # would be a second fog pass. Skip the weather overlay entirely
+        # here — it emits nothing but fog bands for weather=="fog".
+        weather_svg = ""
+    else:
+        weather_svg = _svg_weather_overlay(hints, mood, rng)
     if weather_svg:
-        extra.append(weather_svg)
+        foreground.append(weather_svg)
 
     pal_key = str(hints.get("color_palette") or "").strip().lower()
     if pal_key in COLOR_SCRIPT_PALETTES:
          base_c, rim_c, op = COLOR_SCRIPT_PALETTES[pal_key]
-         extra.append(f'<rect x="0" y="0" width="1080" height="1920" fill="{base_c}" fill-opacity="{op}"/>')
-         extra.append(f'<polygon points="0,0 1080,0 780,1920 0,1920" fill="{rim_c}" fill-opacity="0.06"/>')
+         background.append(f'<rect x="0" y="0" width="1080" height="1920" fill="{base_c}" fill-opacity="{op}"/>')
+         background.append(f'<polygon points="0,0 1080,0 780,1920 0,1920" fill="{rim_c}" fill-opacity="0.06"/>')
 
     atm = ATMOSPHERE_OVERLAYS.get(str(hints.get("atmosphere") or "").strip().lower())
     if atm:
-        extra.append(
+        background.append(
             f'<rect x="0" y="0" width="1080" height="1920" '
             f'fill="{atm["color"]}" fill-opacity="{atm["opacity"]}"/>'
         )
 
     if tk_haze_rect:
-        extra.append(tk_haze_rect)
+        background.append(tk_haze_rect)
 
-    if not extra:
-        return svg_text
     if tk_defs_inner:
         svg_text = _inject_svg_defs(svg_text, tk_defs_inner)
+    if background:
+        svg_text = _insert_after_defs(svg_text, "\n".join(background) + "\n")
+    if not foreground:
+        return svg_text
     marker = '<rect x="0" y="0" width="1080" height="1920" fill="url(#vignetteGrad)"/>'
     if marker in svg_text:
-        return svg_text.replace(marker, "\n".join(extra) + "\n" + marker, 1)
-    return svg_text.replace("</svg>", "\n".join(extra) + "\n</svg>", 1)
+        return svg_text.replace(marker, "\n".join(foreground) + "\n" + marker, 1)
+    return svg_text.replace("</svg>", "\n".join(foreground) + "\n</svg>", 1)
 
 
 def _svg_wrap(defs_inner: str, body: str) -> str:
@@ -1437,6 +1618,12 @@ def design_crop_window(scene: Optional[dict] = None,
     difference is ~6% at shot edges and is absorbed by the fit margin).
     Focus is taken from the mid-shot window. All coordinates are
     1080-wide stage coordinates.
+
+    Stream C (algorithm round): compute_crop_window is the ONE crop
+    implementation (cartoon_engine); this function only samples it at
+    design size. To compare this window with a real PIL-stage window,
+    convert it with design_to_stage_window (named conversion, factor
+    1188/1080 = 1.1 for the default stage) — never rescale by hand.
     """
     from modules.cartoon_engine import compute_crop_window, design_actor_anchor
     _sc = scene if isinstance(scene, dict) else {}
@@ -1478,6 +1665,29 @@ def design_crop_window(scene: Optional[dict] = None,
     if _lo <= _hi:
         _x1 = min(max(_x1, _lo), _hi)
     return (_x1, _x1 + _cw)
+
+
+def design_to_stage_window(window: tuple[float, float],
+                           stage_size: tuple[int, int] = (1188, 2112)) -> tuple[float, float]:
+    """Convert a design (1080-wide) x-window to PIL stage coordinates.
+
+    Single conversion, delegated to cartoon_engine's stage_scale so
+    the 1.1 factor (1188/1080) lives in exactly one place. The
+    y-extent converts identically (2112/1920 = 1.1); this helper only
+    carries the x-interval design_crop_window returns.
+    """
+    from modules.cartoon_engine import stage_scale
+    _kx, _ky = stage_scale(stage_size)
+    return (window[0] * _kx, window[1] * _kx)
+
+
+def design_crop_window_stage(scene: Optional[dict] = None,
+                             stage_size: tuple[int, int] = (1188, 2112),
+                             anchor_x: float = 540.0,
+                             hero_cx: float = 540.0) -> tuple[float, float]:
+    """design_crop_window expressed in PIL stage coordinates."""
+    return design_to_stage_window(
+        design_crop_window(scene, anchor_x=anchor_x, hero_cx=hero_cx), stage_size)
 
 
 def solve_hero_placement(hero_prop: str, hero_cx: float, hero_cy: float, hero_s: float,
@@ -4052,7 +4262,16 @@ def rasterize_scene_vector_base(
             return cached.copy()
 
     svg_text = build_scene_svg(scene, theme)
-    img = render_svg_string_to_pil(svg_text, W, H)
+    try:
+        img = render_svg_string_to_pil(svg_text, W, H)
+    except Exception as exc:
+        # Stream C: a rasterize failure must not slip through silently.
+        # Flag the scene (same shape as apply_background_qa), log with
+        # traceback, and re-raise so render_bg_layer still returns its
+        # flat-stage fallback — now also flagged there.
+        _mark_scene_needs_review(scene, f"rasterize_error:{type(exc).__name__}")
+        _logger.warning("rasterize_scene_vector_base failed for theme=%s", theme, exc_info=True)
+        raise
     img = _add_subtle_grain(img)
 
     with _SVG_CACHE_LOCK:
