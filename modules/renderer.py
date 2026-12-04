@@ -25,6 +25,7 @@ import imageio_ffmpeg
 from PIL import Image, ImageOps
 
 from modules.cartoon_engine import render_unified_2d_frame
+from modules.shot_contract import flag_scene_with_contract
 from modules.sfx_gen import ensure_sfx_library, premix_audio_bed_wav, resolve_scene_ambience
 from modules.stickman_rig import draw_stickman_on_image
 from modules.voice_sync import build_capcut_ass, get_media_duration
@@ -151,6 +152,16 @@ def _render_scene_segment(
     next_scene: Optional[dict] = None,
 ) -> tuple[str, float]:
     _check_cancel(cancel_event)
+    # Stream C (fix-6): contract-flagging runs in the render path
+    # itself, on the scene dict the caller owns. render_unified_2d_frame
+    # flags only the per-frame copy it renders from, so without this
+    # the flags never reached the episode (F3 S07 stayed needs_review
+    # null through a whole offline render). flag_scene_with_contract
+    # is idempotent and dedupes reasons, so the per-frame flagging
+    # below adds nothing new; each segment owns a distinct scene
+    # dict, so this is safe under the ThreadPoolExecutor in
+    # render_project_video.
+    flag_scene_with_contract(scene)
     audio_rel = scene.get("audio_file")
     audio_path = (project_dir / audio_rel) if audio_rel else None
     has_audio = bool(audio_path and audio_path.exists())

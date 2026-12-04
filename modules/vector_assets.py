@@ -1820,6 +1820,12 @@ def composite_animated_assets(
             _ok, _reason = object_allowed(scene, str(spec["asset"]), str(scene.get("world_theme") or ""))
             if not _ok:
                 continue
+            # Stream C (fix-6): the rig already draws the idea bulb
+            # for the idea_point anim (stickman_rig fx "idea_bulb",
+            # attached to the head). A second floating lightbulb
+            # sprite for the same idea is a duplicate subject.
+            if str(spec["asset"]) == "lightbulb_idea" and str(scene.get("stickman_anim") or "") == "idea_point":
+                continue
             if _top_down and str(spec["asset"]) not in PLAN_VIEW_FLAT_ASSETS:
                 continue
         aid = str(spec["asset"])
@@ -2272,7 +2278,11 @@ def infer_animated_assets(scene: dict) -> list[dict]:
         ],
         "volcano_lava": [
             ("lava_sparks", {"x": 0.50, "y": 0.68, "zone": "floor", "speed": 1.1}),
-            ("cloud_storm", {"x": 0.30, "y": 0.14, "zone": "sky", "speed": 0.7}),
+            # Stream C (fix-6): NO cloud_storm default. The storm-cloud
+            # sprite carries its own bolt, and as a theme default it
+            # put a bolt in nearly every volcano shot (F2) whose text
+            # never names lightning. The keyword trigger above still
+            # adds it when the shot itself names a thunderstorm.
         ],
         "arctic_snow": [
             ("snowflakes", {"x": 0.45, "y": 0.30, "zone": "free", "speed": 0.8}),
@@ -2307,7 +2317,10 @@ def infer_animated_assets(scene: dict) -> list[dict]:
         ],
         "forest_jungle": [
             ("prehistoric_fern", {"x": 0.16, "y": 0.74, "zone": "floor", "speed": 0.8}),
-            ("pterodactyl_fly", {"x": 0.72, "y": 0.24, "zone": "sky", "speed": 0.85}),
+            # Stream C (fix-6): NO pterodactyl default. As a theme
+            # default it flew in nearly every prehistoric shot (F4)
+            # whose text never mentions it. The keyword trigger below
+            # still adds it when the shot itself names a pterodactyl.
         ] if is_prehistoric_ep else [
             ("mosquito_bug", {"x": 0.22, "y": 0.36, "zone": "free", "speed": 0.9}),
             ("campfire_pit", {"x": 0.82, "y": 0.74, "zone": "floor", "speed": 1.0}),
@@ -2330,14 +2343,12 @@ def infer_animated_assets(scene: dict) -> list[dict]:
         ],
     }
 
-    # Fidelity Round 2: the unconditional underwater default put a
-    # submarine in 7/10 F1 shots. Keep it only when the shot mentions
-    # a submarine or is a wide establishing shot (F1 S01/S08/S10).
+    # Stream C (fix-6): a submarine is an *object*, not ambience.
+    # The old wide-shot exception put one in every wide underwater
+    # establishing shot (F1 S01/S08/S10) whose text never mentions a
+    # submarine. Keep it only when the shot itself names one.
     if theme == "underwater_ocean":
-        _sub_wanted = (
-            has_kw(f"{text} {topic_ctx}", ("submarine", "tàu ngầm", "periscope", "kính tiềm vọng", "tàu lặn", "u-boat"))
-            or str(scene.get("shot_type") or "").lower() == "wide"
-        )
+        _sub_wanted = has_kw(text, ("submarine", "tàu ngầm", "periscope", "kính tiềm vọng", "tàu lặn", "u-boat"))
         if not _sub_wanted:
             theme_defaults["underwater_ocean"] = [e for e in theme_defaults["underwater_ocean"] if e[0] != "submarine_periscope"]
 

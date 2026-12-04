@@ -126,6 +126,16 @@
     return ANIM_CYCLE_SECONDS[anim] || null;
   }
 
+  // Stream C (fix-6) mirror of Python stickman_rig._knee_bend: the
+  // knee eases between bent/straight over a swing window instead of
+  // snapping at the zero crossing. Keep the two in sync.
+  function kneeBend(swing, bent, straight) {
+    let u = (swing + 0.35) / 0.7;
+    u = u < 0 ? 0 : (u > 1 ? 1 : u);
+    const s = u * u * (3 - 2 * u);
+    return bent + (straight - bent) * s;
+  }
+
   function computePose(anim, t) {
     let dx = 0;
     let dy = 0;
@@ -208,9 +218,9 @@
       rot = 0.24;
       const swing = Math.sin(w);
       lHip = 1.54 + 0.78 * swing;
-      lKn = lHip + (swing < 0 ? 0.85 : 0.20);
+      lKn = lHip + kneeBend(swing, 0.85, 0.20);
       rHip = 1.54 - 0.78 * swing;
-      rKn = rHip + (-swing < 0 ? 0.85 : 0.20);
+      rKn = rHip + kneeBend(-swing, 0.85, 0.20);
       lSh = 1.57 - 0.86 * swing;
       lEl = lSh - 0.82;
       rSh = 1.57 + 0.86 * swing;
@@ -463,8 +473,8 @@
       mouthMode = "talk_pulse";
       const w = t * 5.4 + 0.85, sw = Math.sin(w);
       dy = -7 * Math.abs(sw); rot = 0.09; headTilt = 0.04 * sw;
-      lHip = 1.57 + 0.46 * sw; lKn = lHip + (sw < 0 ? 0.52 : 0.12);
-      rHip = 1.57 - 0.46 * sw; rKn = rHip + (-sw < 0 ? 0.52 : 0.12);
+      lHip = 1.57 + 0.46 * sw; lKn = lHip + kneeBend(sw, 0.52, 0.12);
+      rHip = 1.57 - 0.46 * sw; rKn = rHip + kneeBend(-sw, 0.52, 0.12);
       lSh = 1.62 - 0.38 * sw; lEl = lSh - 0.28;
       rSh = 1.52 + 0.38 * sw; rEl = rSh - 0.28;
       stringSwing = 0.12 * sw;
@@ -473,8 +483,8 @@
       const w = t * 4.0 + 0.90, sw = Math.sin(w);
       dy = 26 - 8 * Math.abs(sw); rot = 0.24; headTilt = -0.16 + 0.05 * Math.sin(t * 2.5);
       sxMod = 1.04; syMod = 0.95;
-      lHip = 1.32 + 0.54 * sw; lKn = lHip + (sw < 0 ? 0.72 : 0.44);
-      rHip = 1.32 - 0.54 * sw; rKn = rHip + (-sw < 0 ? 0.72 : 0.44);
+      lHip = 1.32 + 0.54 * sw; lKn = lHip + kneeBend(sw, 0.72, 0.44);
+      rHip = 1.32 - 0.54 * sw; rKn = rHip + kneeBend(-sw, 0.72, 0.44);
       lSh = 1.25 - 0.24 * sw; lEl = 0.38;
       rSh = 1.12 + 0.24 * sw; rEl = 0.28;
     } else if (anim === "jump_leap") {
@@ -610,8 +620,8 @@
       const w = t * 3.2 + 0.90, sw = Math.sin(w), sway = Math.sin(t * 1.9);
       dy = 16 + 7 * Math.abs(sw);
       dx = 8 * sway; rot = 0.24 + 0.08 * sway; headTilt = 0.28 + 0.10 * Math.cos(t * 2.2);
-      lHip = 1.56 + 0.50 * sw; lKn = lHip + (sw < 0 ? 0.62 : 0.22);
-      rHip = 1.56 - 0.50 * sw; rKn = rHip + (-sw < 0 ? 0.62 : 0.22);
+      lHip = 1.56 + 0.50 * sw; lKn = lHip + kneeBend(sw, 0.62, 0.22);
+      rHip = 1.56 - 0.50 * sw; rKn = rHip + kneeBend(-sw, 0.62, 0.22);
       lSh = 1.48 - 0.30 * sw; lEl = lSh + 0.32;
       rSh = 1.32 + 0.25 * sw; rEl = rSh - 0.28;
     } else if (anim === "slump_desk") {
@@ -1522,7 +1532,10 @@
       ctx.lineWidth = Math.max(1.8, 5 * s);
       ctx.beginPath();
       if (!isCreature || species === "reaper") {
-        ctx.arc(hx, hy + 6 * s, headR * 0.94, -0.25, Math.PI + 0.25);
+        // Stream C (fix-6): one uniform hood over the whole head —
+        // the old partial arc left a white crescent + diagonal seam
+        // (split white/red head). Mirror of Python.
+        ctx.arc(hx, hy, headR * 0.94, 0, Math.PI * 2);
         ctx.closePath();
         ctx.fill();
         ctx.stroke();
@@ -1553,7 +1566,7 @@
       const faceShift = sideDir * 14 * s;
       // Side Profile Snout / Beak / Smooth Cartoon Nose for clean 3/4 Side View!
       if (sideDir !== 0) {
-        const noseBaseX = ["eagle", "phoenix"].includes(species) || isCreature ? (headR + 6 * s) : (headR - 2 * s);
+        const noseBaseX = ["eagle", "phoenix"].includes(species) || isCreature ? (headR + 6 * s) : (headR - 12 * s);
         const [nx, ny] = rotPt(hx + sideDir * noseBaseX, hy + 6 * s, hx, hy, eyeAng);
         ctx.save();
         ctx.translate(nx, ny);
@@ -1573,8 +1586,11 @@
           ctx.lineTo(-sideDir * 14 * s, 18 * s);
           ctx.closePath();
         } else {
-          ctx.moveTo(-sideDir * 4 * s, -8 * s);
-          ctx.quadraticCurveTo(sideDir * 13 * s, 0, -sideDir * 4 * s, 7 * s);
+          // Stream C (fix-6): human nose is a short stroke, not a
+          // closed triangle (mirror of Python). An open 2-point path
+          // fills nothing and strokes as the tick.
+          ctx.moveTo(0, -8 * s);
+          ctx.lineTo(0, 3 * s);
         }
         ctx.fill();
         ctx.stroke();

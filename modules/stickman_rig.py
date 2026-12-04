@@ -217,6 +217,23 @@ def _resolve_hoodie_palette(color_val: Optional[str]) -> tuple[tuple, tuple, tup
     return main, dark, hi
 
 
+def _knee_bend(swing: float, bent: float, straight: float) -> float:
+    """Knee bend that follows the leg swing CONTINUOUSLY.
+
+    The old ``bent if swing < 0 else straight`` ternary jumped by
+    (bent - straight) radians the instant the swing crossed zero —
+    the knee snapped every half stride at any frame rate. This
+    smoothsteps the blend over a 0.7-wide swing window centred on
+    zero, so the knee eases between bent and straight with bounded
+    velocity. ``swing`` is the signed leg swing; the caller passes
+    ``-swing`` for the opposite leg, exactly as before.
+    """
+    u = (swing + 0.35) / 0.7
+    u = 0.0 if u < 0.0 else (1.0 if u > 1.0 else u)
+    s = u * u * (3.0 - 2.0 * u)
+    return bent + (straight - bent) * s
+
+
 def compute_pose(anim: str, t: float) -> dict:
     dx = 0.0
     dy = 0.0
@@ -301,9 +318,9 @@ def compute_pose(anim: str, t: float) -> dict:
         rot = 0.24
         swing = math.sin(w)
         l_hip = 1.54 + 0.78 * swing
-        l_kn = l_hip + (0.85 if swing < 0 else 0.20)
+        l_kn = l_hip + _knee_bend(swing, 0.85, 0.20)
         r_hip = 1.54 - 0.78 * swing
-        r_kn = r_hip + (0.85 if -swing < 0 else 0.20)
+        r_kn = r_hip + _knee_bend(-swing, 0.85, 0.20)
         l_sh = 1.57 - 0.86 * swing
         l_el = l_sh - 0.82
         r_sh = 1.57 + 0.86 * swing
@@ -695,9 +712,9 @@ def compute_pose(anim: str, t: float) -> dict:
         rot = 0.09
         head_tilt = 0.04 * swing
         l_hip = 1.57 + 0.46 * swing
-        l_kn = l_hip + (0.52 if swing < 0 else 0.12)
+        l_kn = l_hip + _knee_bend(swing, 0.52, 0.12)
         r_hip = 1.57 - 0.46 * swing
-        r_kn = r_hip + (0.52 if -swing < 0 else 0.12)
+        r_kn = r_hip + _knee_bend(-swing, 0.52, 0.12)
         l_sh = 1.62 - 0.38 * swing
         l_el = l_sh - 0.28
         r_sh = 1.52 + 0.38 * swing
@@ -715,9 +732,9 @@ def compute_pose(anim: str, t: float) -> dict:
         head_tilt = -0.16 + 0.05 * math.sin(t * 2.5)
         sx_mod, sy_mod = 1.04, 0.95
         l_hip = 1.32 + 0.54 * swing
-        l_kn = l_hip + (0.72 if swing < 0 else 0.44)
+        l_kn = l_hip + _knee_bend(swing, 0.72, 0.44)
         r_hip = 1.32 - 0.54 * swing
-        r_kn = r_hip + (0.72 if -swing < 0 else 0.44)
+        r_kn = r_hip + _knee_bend(-swing, 0.72, 0.44)
         l_sh, l_el = 1.25 - 0.24 * swing, 0.38
         r_sh, r_el = 1.12 + 0.24 * swing, 0.28
 
@@ -988,9 +1005,9 @@ def compute_pose(anim: str, t: float) -> dict:
         rot = 0.24 + 0.08 * sway
         head_tilt = 0.28 + 0.10 * math.cos(t * 2.2)
         l_hip = 1.56 + 0.50 * sw
-        l_kn = l_hip + (0.62 if sw < 0 else 0.22)
+        l_kn = l_hip + _knee_bend(sw, 0.62, 0.22)
         r_hip = 1.56 - 0.50 * sw
-        r_kn = r_hip + (0.62 if -sw < 0 else 0.22)
+        r_kn = r_hip + _knee_bend(-sw, 0.62, 0.22)
         l_sh, l_el = 1.48 - 0.30 * sw, 1.80 - 0.30 * sw
         r_sh, r_el = 1.32 + 0.25 * sw, 1.04 + 0.25 * sw
 
@@ -1938,8 +1955,17 @@ def draw_stickman_on_image(
 
     if facing == "back_ots":
         hood_back_r = head_r * 0.94
+        # Stream C (fix-6): the back of the head is ONE hood, not two
+        # tones. The old pieslice (345°→195°) covered only the lower
+        # ~210° of the head, leaving a white crescent on top and a
+        # diagonal seam — on screen the head read as split white/red
+        # with a stripe down the middle (F2/F4 S09). A full hood
+        # ellipse in the hoodie colour + the centre seam reads as the
+        # back of a hooded head. Mirrored in
+        # static/stickman_preview.js. (Creatures already used a full
+        # ellipse; only the fill differs.)
         if not is_creature or species == "reaper":
-            d.pieslice([hx - hood_back_r, hy - hood_back_r * 0.65, hx + hood_back_r, hy + hood_back_r * 1.08], start=345, end=195, fill=hoodie_main, outline=OUTLINE, width=max(2, int(5 * s)))
+            d.ellipse([hx - hood_back_r, hy - hood_back_r, hx + hood_back_r, hy + hood_back_r], fill=hoodie_main, outline=OUTLINE, width=max(2, int(5 * s)))
         else:
             d.ellipse([hx - hood_back_r, hy - hood_back_r, hx + hood_back_r, hy + hood_back_r], fill=hoodie_dark, outline=OUTLINE, width=max(2, int(5 * s)))
         d.line([(hx, hy - hood_back_r * 0.35), (hx, hy + hood_back_r * 0.98)], fill=hoodie_dark if not is_creature else OUTLINE, width=max(2, int(6 * s)))
@@ -1959,13 +1985,23 @@ def draw_stickman_on_image(
             if species in ("eagle", "phoenix") or is_creature:
                 n_pts = [_rot_pt(hx + side_dir * nose_base_x + px, hy + 6 * s + py, hx, hy, eye_ang) for px, py in [(-side_dir * 14 * s, -9 * s), (side_dir * 20 * s, 1 * s), (-side_dir * 12 * s, 12 * s)]]
             else:
-                # Fidelity Round 2: the human nose used to protrude past
-                # the head outline as a floating triangle on the cheek.
-                # It now sits INSIDE the head silhouette — a nose line on
-                # the face, not a spike sticking out of it.
-                n_pts = [_rot_pt(hx + side_dir * nose_base_x + px, hy + 6 * s + py, hx, hy, eye_ang) for px, py in [(-side_dir * 4 * s, -7 * s), (side_dir * 2 * s, 0 * s), (-side_dir * 4 * s, 6 * s)]]
-            d.polygon(n_pts, fill=n_col)
-            d.line(n_pts + [n_pts[0]], fill=OUTLINE, width=max(2, int(4 * s)), joint="curve")
+                # Stream C (fix-6): the human nose is a short stroke,
+                # not a closed triangle. The Round 2 triangle sat
+                # inside the silhouette but still read on screen as a
+                # stray dark triangle floating on the cheek (F1 S03),
+                # because a closed, outlined polygon at eye level,
+                # detached from the eyes/mouth, does not read as a
+                # nose. A single short vertical tick at a fixed inset
+                # from the head edge reads as a nose profile and can
+                # never protrude or float. Mirrored in
+                # static/stickman_preview.js.
+                _n1 = _rot_pt(hx + side_dir * (head_r - 12 * s), hy - 2 * s, hx, hy, eye_ang)
+                _n2 = _rot_pt(hx + side_dir * (head_r - 12 * s), hy + 9 * s, hx, hy, eye_ang)
+                d.line([_n1, _n2], fill=OUTLINE, width=max(2, int(4 * s)))
+                n_pts = []
+            if n_pts:
+                d.polygon(n_pts, fill=n_col)
+                d.line(n_pts + [n_pts[0]], fill=OUTLINE, width=max(2, int(4 * s)), joint="curve")
         elif species in ("eagle", "phoenix"):
             b_pts = [_rot_pt(hx + px, hy + 14 * s + py, hx, hy, eye_ang) for px, py in [(-14 * s, -6 * s), (14 * s, -6 * s), (0, 22 * s)]]
             d.polygon(b_pts, fill=(250, 204, 21, 255))

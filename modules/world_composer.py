@@ -18,6 +18,7 @@ from modules.context_gate import (
     NON_FOCAL_WORDS,
     match_described_objects,
     object_allowed,
+    scene_has_lightning_evidence,
 )
 
 INK = "#141724"
@@ -972,7 +973,8 @@ def compile_world_recipe_to_svg(
         except (TypeError, ValueError):
             _head_x = None
         parts.append(_svg_sky_v2(eff_mood, rng, hy if shell != "aerial_sky" else 1920,
-                                 theme=str((scene or {}).get("world_theme") or ""), head_x=_head_x))
+                                 theme=str((scene or {}).get("world_theme") or ""), head_x=_head_x,
+                                 lightning=scene_has_lightning_evidence(scene)))
         parts.append(_svg_horizon(str(rc.get("horizon") or "none"), hy, is_dark, rng))
 
     # 2. Floor / Deck / Ground Plane (calibrated to dynamic camera horizon hy!)

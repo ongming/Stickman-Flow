@@ -238,6 +238,41 @@ def _norm(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", str(text or "").lower()).strip()
 
 
+# ── Lightning evidence (Stream C, fix-6) ──────────────────────────────────
+# A lightning bolt is a *specific* object, not weather ambience: every
+# channel that can draw one (storm sky painter, flash atmosphere pass,
+# context-prop storm bolt, animated storm-cloud sprite) must ask this
+# one question before drawing it. Evidence is the shot's own text —
+# bg_description (all segments, palette included: a palette that names
+# "lightning hints" is the shot describing its own light), title and
+# narration — whole-word/phrase matched, mechanism-level, no topic
+# names. "Storm", "rain", "fog", "electric sparks" and "ash" are NOT
+# evidence: a stormy/foggy shot without a lightning word gets storm
+# clouds and rain, never a bolt. A bare "sét"/"sấm" counts (thunder
+# implies the strike); "giông bão" (thunderstorm) counts too.
+
+_LIGHTNING_PHRASES = (
+    "lightning", "thunderstorm", "thunder",
+    "sét", "sấm sét", "sấm", "tia chớp", "tia sét", "giông bão",
+)
+
+_LIGHTNING_RE = re.compile(
+    r"(?<!\w)(?:" + "|".join(re.escape(p) for p in _LIGHTNING_PHRASES) + r")(?!\w)",
+    flags=re.IGNORECASE,
+)
+
+
+def scene_has_lightning_evidence(scene) -> bool:
+    """True when the shot's own text names lightning/thunder."""
+    if not isinstance(scene, dict):
+        return False
+    text = " ".join(
+        str(scene.get(k) or "")
+        for k in ("bg_description", "title", "narration")
+    )
+    return bool(text and _LIGHTNING_RE.search(text))
+
+
 _KIND_PHRASES = (
     ("sky_object", ("flying ship", "sky ship", "sky whale", "flying whale",
                     "satellite", "ufo", "rocket", "drone", "airship", "blimp",

@@ -51,6 +51,10 @@ Design (see the Stream A report for the full note):
         Only specific-motion anims can conflict; neutral presentational
         anims (``idle_breathe``, ``present_explain``, ``idea_point``)
         never convict.
+    (g) a stored ``world_recipe``'s enclosure (interior shell / indoor
+        architecture) vs the openness of ``bg_description`` — warning
+        only, never auto-corrected (the F3 S07 interior-room-over-a-
+        storm-cloud case: the theme was right, the recipe was not).
 
 * Severity: ``severe`` is ONLY check (a) with strong foreground /
   midground evidence for a different place that has one canonical
@@ -709,6 +713,77 @@ def _check_theme_bg(scene: dict, theme: str) -> list[dict]:
     return conflicts
 
 
+# ---------------------------------------------------------------------------
+# (g) Stored world_recipe enclosure vs bg_description.
+# ---------------------------------------------------------------------------
+# The recipe compiler paints the recipe's shell/architecture literally:
+# an interior_room shell draws stone walls, columns and torches even
+# when bg_description describes open sky. Check (a) cannot see that —
+# it judges the theme, and the theme here is usually right (sky_clouds
+# over a storm-cloud bg). This check judges the RECIPE's enclosure
+# against the bg's openness, from the stored recipe only (an inferred
+# recipe is the reconciler's job, not the contract's). Warning only:
+# flagged, pixels unchanged, never auto-corrected.
+
+_RECIPE_ENCLOSED_SHELLS = frozenset({"interior_room", "corridor", "underwater", "organic_cavity"})
+_RECIPE_OPEN_SHELLS = frozenset({"outdoor_open", "aerial_sky", "elevated_deck"})
+_RECIPE_INDOOR_ARCH = frozenset({
+    "arched_window", "modern_window", "wooden_stairs", "bricked_door",
+    "chandelier", "torches_sconces", "cobwebs", "columns_pillars",
+    "bookshelves", "lab_screens", "vanity_mirror_crimson",
+})
+_OPEN_AIR_STRONG = (
+    "storm cloud", "storm sky", "dark storm sky", "open sky",
+    "in the clouds", "floating island", "night sky", "starry sky",
+    "clear sky", "blue sky", "bầu trời", "đám mây", "tầng mây",
+    "ngoài trời", "giữa không trung", "trên mây", "trên bầu trời",
+)
+_OPEN_AIR_WEAK = ("cloud", "clouds", "sky", "horizon", "storm", "rain", "wind", "birds", "mây")
+_ENCLOSURE_STRONG = (
+    "stone wall", "brick wall", "tường đá", "trong phòng",
+    "inside the", "interior", "stone hall", "đại sảnh", "hành lang",
+    "căn phòng", "phòng đá", "stone chamber", "underground hall",
+)
+
+
+def _check_recipe_bg(scene: dict) -> list[dict]:
+    recipe = scene.get("world_recipe")
+    if not isinstance(recipe, dict) or not recipe:
+        return []
+    shell = str(recipe.get("shell") or "").strip().lower()
+    arch = [str(m).strip().lower() for m in (recipe.get("arch_modules") or [])]
+    if shell in _RECIPE_ENCLOSED_SHELLS:
+        recipe_side = "enclosed"
+    elif shell in _RECIPE_OPEN_SHELLS:
+        recipe_side = "open"
+    elif sum(1 for m in arch if m in _RECIPE_INDOOR_ARCH) >= 2:
+        recipe_side = "enclosed"
+    else:
+        return []
+    bg = str(scene.get("bg_description") or scene.get("background") or "")
+    segments = _split_bg_segments(bg)
+    place_text = segments["fgmg"] + " " + segments["background"]
+    has_open = _has_kw(place_text, _OPEN_AIR_STRONG) or _count_kw(place_text, _OPEN_AIR_WEAK) >= 2
+    has_enclosed = _has_kw(place_text, _ENCLOSURE_STRONG) or _has_kw(place_text, _PLACE_STRONG["indoor"])
+    if has_open and not has_enclosed:
+        bg_side = "open"
+    elif has_enclosed and not has_open:
+        bg_side = "enclosed"
+    else:
+        return []
+    if recipe_side == bg_side:
+        return []
+    return [{
+        "code": "recipe_bg",
+        "severity": "warning",
+        "message": (
+            f"recipe_bg: world_recipe shell={shell or 'none'} draws an {recipe_side} "
+            f"place but bg_description describes an {bg_side} place "
+            f"(arch_modules={','.join(arch) or 'none'})"
+        ),
+    }]
+
+
 def _check_anim_physics(scene: dict) -> list[dict]:
     anim = str(scene.get("stickman_anim") or "").lower()
     physics = str(scene.get("world_physics") or "normal").lower()
@@ -912,6 +987,7 @@ def build_shot_contract(scene: dict) -> dict:
     framing = str(intent.get("framing") or "").lower() or _SHOT_TYPE_FRAMING.get(shot_type, "medium")
     conflicts: list[dict] = []
     conflicts.extend(_check_theme_bg(scene, theme))
+    conflicts.extend(_check_recipe_bg(scene))
     conflicts.extend(_check_anim_physics(scene))
     conflicts.extend(_check_framing(scene))
     conflicts.extend(_check_hidden_actor(scene))

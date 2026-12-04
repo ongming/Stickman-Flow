@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 from modules.shot_contract import prepare_render_scene
 
@@ -808,8 +808,24 @@ def _draw_context_props(
             rx = ((k * 163 + int(eff_t * 210)) % 1040 + 20) * s
             ry = ((k * 271 + int(eff_t * 620)) % 1420 + 40) * s
             od.line([(rx, ry), (rx - 14 * s, ry + 38 * s)], fill=(185, 224, 255, 145), width=max(2, int(3 * s)))
-        if int(eff_t * 4) % 5 == 0:
-            od.polygon([(W * 0.80, H * 0.06), (W * 0.74, H * 0.22), (W * 0.81, H * 0.22), (W * 0.73, H * 0.38)], fill=(255, 244, 128, 220))
+        # Stream C (fix-6): the bolt is lightning evidence only, and
+        # its flash is a smooth envelope, not a discrete on/off blink
+        # (the old int(eff_t*4)%5==0 made it pop in/out every 1.25s).
+        # Rain streaks above stay on every storm/rain shot; the bolt
+        # needs a lightning word in the shot's own text.
+        _lightning = False
+        try:
+            from modules.context_gate import scene_has_lightning_evidence as _has_lightning
+            _lightning = _has_lightning(scene)
+        except Exception:
+            _lightning = False
+        if _lightning:
+            _cyc = 1.25
+            _u = (eff_t % _cyc) / _cyc
+            _env = math.exp(-(((_u - 0.12) / 0.07) ** 2))
+            if _env > 0.02:
+                _al = int(220 * _env)
+                od.polygon([(W * 0.80, H * 0.06), (W * 0.74, H * 0.22), (W * 0.81, H * 0.22), (W * 0.73, H * 0.38)], fill=(255, 244, 128, _al))
         stage = Image.alpha_composite(stage, ov)
 
     return stage
@@ -1646,9 +1662,15 @@ def _apply_scene_vfx(stage: Image.Image, scene: dict, t: float) -> Image.Image:
             col = (253, 224, 71, 38) if k % 2 == 0 else (56, 189, 248, 34)
             od.ellipse([bx - rr, by - rr, bx + rr, by + rr], fill=col)
     elif vfx == "lightning_flash":
-        if int(t * 3.5) % 7 == 0:
-            od.rectangle([0, 0, W, H], fill=(224, 242, 254, 95))
-            od.polygon([(W * 0.72, 0), (W * 0.62, H * 0.22), (W * 0.70, H * 0.22), (W * 0.58, H * 0.45)], fill=(254, 240, 138, 220))
+        # Stream C (fix-6): smooth flash envelope over a 2s cycle —
+        # the old int(t*3.5)%7==0 step made the whole frame blink
+        # on/off abruptly. Explicit fx only (never auto-resolved), so
+        # a user who asks for a flash still gets one, without flicker.
+        _u = (t % 2.0) / 2.0
+        _env = math.exp(-(((_u - 0.06) / 0.055) ** 2))
+        if _env > 0.02:
+            od.rectangle([0, 0, W, H], fill=(224, 242, 254, int(95 * _env)))
+            od.polygon([(W * 0.72, 0), (W * 0.62, H * 0.22), (W * 0.70, H * 0.22), (W * 0.58, H * 0.45)], fill=(254, 240, 138, int(220 * _env)))
     elif vfx == "comic_pops":
         for k in range(4):
             px = (140 + (k % 2) * 800) * s
@@ -1787,6 +1809,82 @@ def _draw_bio_world_fx(stage: Image.Image, theme: str, t: float, cam_dx_norm: fl
     return Image.alpha_composite(base, ov)
 
 
+def _scene_has_collapse_fx(scene: dict) -> bool:
+    """True when the shot's intent carries a collapse overlay.
+
+    Mirrors the collapse half of ``svg_vector_engine._resolve_overlay_fx``
+    (fx token, or the collapse subject implying its own overlay): the
+    PIL falling-debris layer below must fire on exactly the same
+    shots the SVG collapse fragment fires on, and on no others.
+    """
+    if not isinstance(scene, dict):
+        return False
+    intent = scene.get("shot_intent")
+    if not isinstance(intent, dict):
+        return False
+    fx = intent.get("fx") or []
+    return "collapse" in fx or str(intent.get("subject") or "") == "collapse"
+
+
+def _draw_collapse_debris(stage: Image.Image, scene: dict, t: float) -> Image.Image:
+    """Falling debris for collapse shots — real motion, not a static
+    backdrop. The SVG collapse fragment bakes its rocks into the
+    background, so without this layer the debris visibly hangs frozen
+    while only the camera moves. Rocks fall continuously (seeded
+    positions, no per-frame randomness: the same instance every
+    frame), wrap with a fade so re-entry is invisible, and spin
+    slowly. Drawn in the bg layer, behind the actor. Skipped on
+    top-down plan views, where falling rocks would read wrong on a
+    map. ``t`` is already the frozen eff_t under time_freeze physics.
+    """
+    if not _scene_has_collapse_fx(scene):
+        return stage
+    intent = scene.get("shot_intent") if isinstance(scene.get("shot_intent"), dict) else {}
+    if str(intent.get("framing") or "").lower() == "top_down":
+        return stage
+    base = stage.convert("RGBA") if stage.mode != "RGBA" else stage
+    W, H = base.size
+    s = W / 1080.0
+    ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    od = ImageDraw.Draw(ov)
+    span = H * 1.15
+    # (x_frac, fall_speed px/s, size, spin rad/s, phase)
+    rocks = (
+        (0.14, 300.0, 46.0, 0.9, 0.0),
+        (0.31, 420.0, 30.0, -1.3, 0.35),
+        (0.47, 260.0, 58.0, 0.6, 0.62),
+        (0.62, 380.0, 36.0, 1.6, 0.18),
+        (0.78, 310.0, 52.0, -0.8, 0.5),
+        (0.88, 450.0, 28.0, 1.1, 0.77),
+        (0.22, 350.0, 24.0, -1.8, 0.44),
+        (0.69, 290.0, 40.0, 0.7, 0.9),
+    )
+    for x_frac, speed, size, spin, phase in rocks:
+        y = ((phase * span + speed * t) % span) - H * 0.08
+        # Fade in after re-entry, fade out before leaving the bottom.
+        fade = min(1.0, max(0.0, y / (110.0 * s)))
+        fade *= min(1.0, max(0.0, (H - y) / (130.0 * s)))
+        if fade <= 0.01:
+            continue
+        cx = x_frac * W + math.sin(t * 1.1 + phase * 6.0) * 14.0 * s
+        r = size * s
+        ang = spin * t + phase * 3.0
+        pts = [(cx + math.cos(ang + k * 2 * math.pi / 5 + 0.4) * r,
+                y + math.sin(ang + k * 2 * math.pi / 5 + 0.4) * r * 0.82)
+               for k in range(5)]
+        col = (71, 85, 105, int(235 * fade))
+        od.polygon(pts, fill=col)
+        od.line(pts + [pts[0]], fill=(20, 23, 36, int(235 * fade)), width=max(2, int(3 * s)), joint="curve")
+    # Dust puffs drifting down with the fall.
+    for k, (x_frac, speed) in enumerate(((0.20, 55.0), (0.45, 70.0), (0.66, 48.0), (0.84, 62.0))):
+        y = ((k * 0.23 * span + speed * t) % span) - H * 0.06
+        cx = x_frac * W + math.sin(t * 0.9 + k * 2.1) * 26.0 * s
+        rr = (34.0 + k * 8.0) * s
+        od.ellipse([cx - rr, y - rr * 0.6, cx + rr, y + rr * 0.6],
+                   fill=(148, 163, 184, 52))
+    return Image.alpha_composite(base, ov)
+
+
 def _draw_scene_props_layer(stage: Image.Image, scene: dict, layer_name: str, t: float, cam_dx_norm: float = 0.0) -> Image.Image:
     """Render AI/Script-driven open-vocabulary props (`scene_props`) at specific depth layers (`bg`, `mid`, `fg`)."""
     props = scene.get("scene_props")
@@ -1811,6 +1909,18 @@ def _draw_scene_props_layer(stage: Image.Image, scene: dict, layer_name: str, t:
         q = str(pr.get("query") or "").strip()
         if not q:
             continue
+        # Stream C (fix-6): open-vocabulary props are objects too —
+        # they pass the ONE shared context gate like every other
+        # channel. A prop the gate recognises as misplaced for this
+        # shot's place is skipped (same silent skip as an
+        # unresolvable query below), never drawn through a side door.
+        try:
+            from modules.context_gate import object_allowed as _obj_allowed
+            _ok, _ = _obj_allowed(scene, q, str(scene.get("world_theme") or ""))
+            if not _ok:
+                continue
+        except Exception:
+            pass
         px_norm = float(pr.get("x", 0.5))
         py_norm = float(pr.get("y", 0.45))
         psc = float(pr.get("scale", 1.0))
@@ -1829,7 +1939,11 @@ def _draw_scene_props_layer(stage: Image.Image, scene: dict, layer_name: str, t:
             dx = math.cos(t * 2.0 + idx) * 42.0 * s
             dy = math.sin(t * 2.0 + idx) * 28.0 * s
         elif motion == "shake":
-            dx = math.sin(t * 28.0 + idx) * 8.0 * s
+            # Stream C (fix-6): band-limited shake — the old
+            # sin(t*28) stepped ~0.93 rad/frame at 30fps and read as
+            # teleporting. Two low-frequency sines stay continuous
+            # (velocity-bounded) at every frame rate.
+            dx = (math.sin(t * 7.0 + idx) * 6.0 + math.sin(t * 11.3 + idx) * 2.0) * s
 
         base_w = 380 if any(k in q.lower() for k in ("trex", "dino", "raptor", "dragon", "whale", "elephant", "shark", "mammoth", "rocket", "submarine", "castle", "pyramid")) else 135
         base_h = base_w
@@ -2073,6 +2187,7 @@ def render_bg_layer(
             stage = _draw_scene_props_layer(stage, scene, "bg", eff_t, cam_dx_norm=cam_dx_norm)
             stage = composite_animated_assets(stage, anim_assets, "behind", t, dur, physics, cam_dx_norm=cam_dx_norm, scene=eff_scene)
             stage = _draw_bio_world_fx(stage, theme, eff_t, cam_dx_norm=cam_dx_norm)
+            stage = _draw_collapse_debris(stage, eff_scene, eff_t)
         pcol = {
             "bedroom_night": (185, 220, 255),
             "outer_space": (155, 220, 255),
@@ -2168,7 +2283,15 @@ def _apply_lens_fx(
     shot_type: str,
     camera_motion: str,
     is_snap_moment: bool = False,
+    face_disc: Optional[tuple[float, float, float]] = None,
 ) -> Image.Image:
+    """Lens fx. ``face_disc`` is an optional (cx, cy, r) head disc in
+    output coordinates: when given, the rgb_glitch channel shift is
+    composited back to the unshifted image inside the disc (feathered
+    edge), so the face keeps clean eyes/mouth while the rest of the
+    frame still fringes. Bare calls (no disc) keep the old whole-frame
+    behaviour exactly, pins included.
+    """
     out_w, out_h = framed.size
     eff_fx = fx or "auto"
     if eff_fx == "auto":
@@ -2188,7 +2311,21 @@ def _apply_lens_fx(
         out = arr.copy()
         out[:, shift:, 0] = arr[:, :-shift, 0]
         out[:, :-shift, 2] = arr[:, shift:, 2]
-        framed = Image.fromarray(out, mode="RGB")
+        shifted = Image.fromarray(out, mode="RGB")
+        if face_disc is not None:
+            # Stream C (fix-6): keep the fringe off the face. The
+            # disc is feathered so no hard seam shows at the head edge.
+            _cx, _cy, _r = face_disc
+            if _r > 4:
+                _mask = Image.new("L", (out_w, out_h), 0)
+                _md = ImageDraw.Draw(_mask)
+                _md.ellipse([_cx - _r, _cy - _r, _cx + _r, _cy + _r], fill=255)
+                _mask = _mask.filter(ImageFilter.GaussianBlur(radius=6.0))
+                framed = Image.composite(framed.convert("RGB"), shifted, _mask)
+            else:
+                framed = shifted
+        else:
+            framed = shifted
 
     elif eff_fx == "impact_flash" and t < 0.16:
         alpha = max(0.0, (1.0 - t / 0.16) * 0.72)
@@ -2214,7 +2351,10 @@ def _apply_lens_fx(
         s_out = out_w / 1080.0
         n_rays = 22
         for i in range(n_rays):
-            ang = (i / float(n_rays)) * math.pi * 2 + (0.06 if int(t * 14) % 2 == 0 else 0.0)
+            # Stream C (fix-6): continuous slow drift — the old
+            # (0.06 if int(t*14)%2==0 else 0.0) stepped the rays in
+            # alternating 1/14s blocks and read as flicker.
+            ang = (i / float(n_rays)) * math.pi * 2 + t * 0.35
             r_in = (440 + (i % 3) * 55) * s_out
             r_out = 1150 * s_out
             p1 = (cx + math.cos(ang) * r_in, cy + math.sin(ang) * r_in)
@@ -2419,8 +2559,15 @@ def compute_crop_window(
     elif camera_motion == "shake":
         decay = math.exp(-t * 2.2)
         motion_mult = 1.14 + 0.10 * decay
-        focus_x += 34 * math.sin(t * 46.0) * decay * s_w
-        focus_y += 26 * math.cos(t * 54.0) * decay * s_w
+        # Stream C (fix-6): band-limited shake. The old 46/54 rad/s
+        # sines stepped ~1.5-1.8 rad per 30fps frame, so the focus
+        # teleported pseudo-randomly (head "jumping" between 2fps
+        # samples, RGB fringing flicker). Two low-frequency sines
+        # (7.3 / 11.7 rad/s, normalised to the old 34/26px envelope)
+        # keep the same shake amplitude with bounded velocity: the
+        # focus moves smoothly at every frame rate.
+        focus_x += (34.0 * (0.62 * math.sin(t * 7.3) + 0.38 * math.sin(t * 11.7 + 1.3))) * decay * s_w
+        focus_y += (26.0 * (0.62 * math.cos(t * 8.1 + 0.6) + 0.38 * math.cos(t * 12.3))) * decay * s_w
     elif camera_motion == "pan_left":
         motion_mult = 1.12
         focus_x += (0.5 - _ease_out_cubic(prog)) * 190 * s_w
@@ -2619,7 +2766,16 @@ def _apply_shot_camera(
     if framed.size != (out_w, out_h):
         framed = framed.resize((out_w, out_h), Image.Resampling.BILINEAR)
 
-    framed = _apply_lens_fx(framed, camera_fx, t, dur, shot_type, camera_motion, is_snap_moment=is_snap_moment)
+    # Stream C (fix-6): head disc in output coordinates, so the lens
+    # fx can keep RGB fringing off the face (same head-radius rule as
+    # the head-safety clamp in compute_crop_window).
+    _face_disc = None
+    if actor_visible:
+        _head_r = 59.0 * (W / 1080.0) * max(s_scale, 0.0) * 1.15 + 0.02 * W
+        _sc_out = out_w / max(cw, 1.0)
+        _face_disc = ((face_xy[0] - x1) * _sc_out, (face_xy[1] - y1) * _sc_out,
+                      _head_r * _sc_out)
+    framed = _apply_lens_fx(framed, camera_fx, t, dur, shot_type, camera_motion, is_snap_moment=is_snap_moment, face_disc=_face_disc)
 
     if glitch_tr:
         arr = np.asarray(framed.convert("RGB"), dtype=np.uint8)
@@ -2742,17 +2898,18 @@ def render_unified_2d_frame(
         else:
             facing = str((character_cfg or {}).get("facing") or "front").lower()
 
-    # Stream C: hero/actor layout from post-crop bboxes. The solver gets
-    # the exact per-frame values (position/scale after the shot-type
-    # adjustments above, face anchor at this frame's eff_t) via ctx;
-    # hero-less shots keep the actor untouched.
-    _eff_t0 = (dur * 0.35) if (cam_motion == "freeze_punch" and 0.35 <= prog <= 0.55) else t
-    _face0 = _compute_face_anchor(anim, _eff_t0, (sx, sy), s_scale,
-                                  canvas_size[0], canvas_size[1])
-    hide_actor, actor_mult, actor_edge_x = resolve_hero_actor_adjustment(
-        scene, ctx={"t": t, "dur": dur, "actor_xy": (sx, sy),
-                    "face_xy": (_face0[0], _face0[1]), "s_scale": s_scale,
-                    "stage_size": canvas_size, "anim": anim, "eff_t": _eff_t0})
+    # Stream C: hero/actor layout from post-crop bboxes.
+    # Stream C (fix-6): the decision is SHOT-STABLE — it is taken
+    # once from the design-time sample grid (ctx=None), never from
+    # the live frame. The old per-frame ctx made the worst-sample
+    # evaluation follow the current camera zoom, so the scale
+    # multiplier / edge position could flip discretely mid-shot
+    # (the F2 S10 hard scale pop) as the zoom crossed an overlap
+    # threshold. The grid already mirrors the render-time anchor
+    # interpolation and face anchor, and decides from the worst
+    # sample over the whole shot, so one decision holds for every
+    # frame. The ctx path of the solver is kept for probes.
+    hide_actor, actor_mult, actor_edge_x = resolve_hero_actor_adjustment(scene)
     if actor_edge_x is not None and not has_fg_lock:
         sx = actor_edge_x
     if actor_mult != 1.0:

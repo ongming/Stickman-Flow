@@ -1137,14 +1137,15 @@ def _plan_symbol(canonical: str) -> str:
 def plan_view_fragment_for_query(query: str, cx: float, cy: float, s: float) -> tuple[str, str]:
     """Flat plan-view glyph for a focal query: (svg, source).
 
-    Source is "hand_drawn" for registry objects, "generic" for the
-    geometric footprint symbol used for unmapped queries (the query
-    is carried in ``data-plan-focal`` so the drawing is never silent),
-    "none" only when no drawing is possible (never, currently).
-    NOTE (Fix-6 Stream B): the plan-view builder drops "generic"
-    results with a recorded note instead of drawing the placeholder
-    square on the map; this function's contract is unchanged so the
-    alg-B pin on it still holds.
+    Source is "hand_drawn" for registry objects, or
+    "dropped:unmapped:<label>" when no registry glyph exists for the
+    query — in that case NO drawing is returned at all. A generic
+    dashed-circle + grey-square footprint used to be drawn for
+    unmapped queries; it read on screen as an unexplained placeholder
+    square (F1 S02 in the algverify render) and is deliberately gone:
+    drawing nothing, with the drop recorded by the caller in
+    ``data-plan-view-notes``, is the honest behaviour. "none" is never
+    returned: the drop reason is the record.
     """
     canonical = canonical_query(query)
     if canonical:
@@ -1152,6 +1153,4 @@ def plan_view_fragment_for_query(query: str, cx: float, cy: float, s: float) -> 
         if inner:
             return _wrap(canonical, inner, cx, cy, 200.0 * float(s), plan=True), "hand_drawn"
     label = _norm_query(query) or "prop"
-    inner = (f'<circle cx="100" cy="100" r="56" fill="none" stroke="{INK}" stroke-width="5" stroke-dasharray="14 10"/>'
-             f'<rect x="76" y="76" width="48" height="48" rx="8" fill="#e2e8f0" stroke="{INK}" stroke-width="4"/>')
-    return _wrap(label, inner, cx, cy, 200.0 * float(s), plan=True), "generic"
+    return "", f"dropped:unmapped:{label}"

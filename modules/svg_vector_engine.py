@@ -24,6 +24,7 @@ from xml.sax.saxutils import escape as xml_esc
 import numpy as np
 from PIL import Image
 import resvg_py
+from modules.context_gate import scene_has_lightning_evidence as _scene_has_lightning_evidence
 
 _SVG_RASTER_CACHE: OrderedDict[str, Image.Image] = OrderedDict()
 _SVG_CACHE_LOCK = threading.Lock()
@@ -235,6 +236,7 @@ def _atmosphere_layer(*, framing: str, intent_mood: str, subject: str,
                       head_x: Optional[float] = None,
                       strong_veil: bool = False, dark_veil: bool = False,
                       green_glow: bool = False,
+                      lightning: bool = False,
                       rng: random.Random) -> str:
     """THE single pre-hero atmosphere pass for shot-intent compositions.
 
@@ -247,6 +249,13 @@ def _atmosphere_layer(*, framing: str, intent_mood: str, subject: str,
     emit the same fragments by hand, so output is byte-identical to
     before the merge. No topic names, no topic keywords: every input
     is a mood / framing / intent field.
+
+    ``flash`` is a generic bright flash of light, NOT a lightning
+    strike: it always draws the halo, and draws the bolt only when
+    ``lightning`` (the shared ``context_gate.scene_has_lightning_evidence``
+    verdict for the shot) is true. A "flash" fx token on a shot whose
+    text never names lightning must not summon a sky bolt — that was
+    the F1 S07 / F2 S07 leak (flash bolt under water / in a cavern).
 
     Why the veil stays BEFORE the hero: a veil drawn after the hero
     washes the hero pale (the Round 2 ``glowing_eyes`` ghost-oval
@@ -261,9 +270,14 @@ def _atmosphere_layer(*, framing: str, intent_mood: str, subject: str,
         parts.append(_fog_bands("#e2e8f0", "0.14", (620, 920, 1240), 110))
     if flash:
         # Fidelity Round 5: flash bolt clear of the actor's head.
-        lx = _bolt_x(rng, head_x)
-        parts.append(_thick_lightning_bolt(lx, 120))
-        parts.append(f'<circle cx="{lx}" cy="200" r="150" fill="#fef9c3" fill-opacity="0.18"/>')
+        # Stream C: the bolt is lightning evidence only; the halo is
+        # the generic flash and is always drawn.
+        if lightning:
+            lx = _bolt_x(rng, head_x)
+            parts.append(_thick_lightning_bolt(lx, 120))
+            parts.append(f'<circle cx="{lx}" cy="200" r="150" fill="#fef9c3" fill-opacity="0.18"/>')
+        else:
+            parts.append(f'<circle cx="{hero_cx}" cy="200" r="150" fill="#fef9c3" fill-opacity="0.18"/>')
     if framing in ("closeup", "macro"):
         parts.append('<rect x="0" y="0" width="1080" height="1920" fill="#05070e" fill-opacity="0.34"/>')
     if framing == "silhouette":
@@ -455,10 +469,17 @@ def _thick_lightning_bolt(lx: float, y_top: float, height: float = 640.0) -> str
 
 
 def _svg_sky_v2(mood: str, rng: random.Random, floor_y: int = 1450, theme: Optional[str] = None,
-                head_x: Optional[float] = None) -> str:
+                head_x: Optional[float] = None, lightning: Optional[bool] = None) -> str:
     # Fidelity Round 4: sun/moon discs only under an open sky. With
     # theme=None (bare calls / legacy callers) the discs are kept, so
     # existing pins are unchanged.
+    # Stream C: the storm bolt is lightning evidence only. ``lightning``
+    # is None for bare/legacy calls (bolt kept, pins unchanged); a
+    # caller with a scene passes the shared
+    # ``context_gate.scene_has_lightning_evidence`` verdict, and
+    # lightning=False draws the storm cloud bank with NO bolt — a
+    # storm_overcast mood from a theme default or a "fog"/"storm"
+    # intent mood must not put a bolt in every shot of the episode.
     _celestial = str(theme or "").strip().lower() not in _NO_OPEN_SKY_THEMES
     top, mid, bot, is_dark = _sky_palette(mood)
     # Fix-6 Stream B: a fully-submerged camera has no sky at all. The
@@ -523,16 +544,17 @@ def _svg_sky_v2(mood: str, rng: random.Random, floor_y: int = 1450, theme: Optio
     elif mood == "storm_overcast":
         for cx, cy, rx, ry in [(200, 180, 340, 110), (500, 120, 420, 130), (800, 200, 360, 100), (350, 300, 500, 120)]:
             out.append(f'<ellipse cx="{cx}" cy="{cy}" rx="{rx}" ry="{ry}" fill="#334155" fill-opacity="0.82"/>')
-        lx = _bolt_x(rng, head_x)
-        out.append(_thick_lightning_bolt(lx, 180))
+        if lightning is not False:
+            lx = _bolt_x(rng, head_x)
+            out.append(_thick_lightning_bolt(lx, 180))
     elif mood == "red_emergency":
         out.append('<rect x="0" y="0" width="1080" height="1920" fill="#991b1b" fill-opacity="0.20"/>')
     return "\n".join(out)
 
 
 def _svg_sky_backdrop(mood: str, rng: random.Random, floor_y: int = 1450, theme: Optional[str] = None,
-                      head_x: Optional[float] = None) -> str:
-    return _svg_sky_v2(mood, rng, floor_y, theme=theme, head_x=head_x)
+                      head_x: Optional[float] = None, lightning: Optional[bool] = None) -> str:
+    return _svg_sky_v2(mood, rng, floor_y, theme=theme, head_x=head_x, lightning=lightning)
 
 
 def _svg_perspective_room(
@@ -2860,11 +2882,10 @@ def _build_plan_view_svg(scene: dict, theme: str, mood: str, rng: random.Random)
         except Exception:
             _recipe = None
     _arch_skipped: list[str] = []
-    # Fix-6 Stream B: one emit rule for both branches below. A focal
-    # prop with no flat glyph ("generic" source) is DROPPED with a
-    # recorded note — a dashed square on a map is an indeterminate
-    # placeholder, and the task requires dropping over drawing it.
-    # The registry function's own contract is unchanged (alg-B pin).
+    # Fix-6 (B+C merged): one emit rule for both branches below. A focal
+    # prop with no flat glyph is DROPPED with a recorded note — the
+    # registry returns source "dropped:unmapped:<label>" and no drawing,
+    # since a dashed square on a map is an indeterminate placeholder.
     # A flat asset whose canonical was already emitted as a recipe
     # prop is the SAME object (both derive from bg_description), so
     # the flat copy is dropped instead of drawing the object twice.
@@ -2881,15 +2902,17 @@ def _build_plan_view_svg(scene: dict, theme: str, mood: str, rng: random.Random)
         except (TypeError, ValueError):
             _sc = 1.15
         _frag, _src = _plan_focal(_q, _px_n * 1080.0, _py_n * 1920.0, (210.0 * _sc) / 200.0)
-        if _src == "generic":
-            plan_notes.append(f"plan_view_dropped:{_q}:no_flat_fragment")
-        elif _frag:
+        if _frag:
             parts.append(_frag)
             try:
                 from modules.focal_registry import canonical_query as _canon_q
                 _emitted_canonicals.add(_canon_q(_q))
             except Exception:
                 pass
+        elif str(_src).startswith("dropped:"):
+            # Unmapped query: nothing drawn (no placeholder glyph);
+            # the drop is recorded, never silent (Stream C).
+            plan_notes.append(f"plan_view_{_src}:{_q}")
 
     if isinstance(_recipe, dict) and _recipe:
         _arch_skipped = [str(m) for m in (_recipe.get("arch_modules") or [])]
@@ -2962,6 +2985,8 @@ def _build_plan_view_svg(scene: dict, theme: str, mood: str, rng: random.Random)
                         plan_notes.append(f"plan_view_dropped:{_it.get('plan_key')}:no_flat_fragment")
                     elif _frag2:
                         parts.append(_frag2)
+                    elif str(_src2).startswith("dropped:"):
+                        plan_notes.append(f"plan_view_{_src2}:{_it.get('plan_key')}")
         except Exception:
             pass
     if plan_notes:
@@ -3154,7 +3179,8 @@ def _build_recipe_hero_overlay(scene: dict, base_svg: str, mood: str, rng: rando
         head_x=anchor[0] if anchor else _head_x_from_scene(scene),
         strong_veil=_is_strong_veil(intent_mood, hero_prop, subject),
         dark_veil=(framing != "silhouette" and intent_mood in ("dark", "backlit")),
-        green_glow="green_glow" in overlay_fx, rng=rng)
+        green_glow="green_glow" in overlay_fx,
+        lightning=_scene_has_lightning_evidence(scene), rng=rng)
     if _atm:
         parts.append(_atm)
     if hero_prop:
@@ -3214,7 +3240,8 @@ def _build_shot_intent_svg(scene: dict, theme: str, mood: str, rng: random.Rando
         # this branch is normally unreachable through the core).
         return _build_plan_view_svg(scene, theme, mood, rng)
     else:
-        parts.append(_svg_sky_v2(sky_mood, rng, floor_y, theme=theme, head_x=_head_x))
+        parts.append(_svg_sky_v2(sky_mood, rng, floor_y, theme=theme, head_x=_head_x,
+                                 lightning=_scene_has_lightning_evidence(scene)))
         # Midground horizon: sea band + distant silhouette for sea subjects.
         if intent.get("subject") in ("ship", "island", "chest", "dust", "general"):
             parts.append(f'<path d="M0,{floor_y - 170} Q270,{floor_y - 230} 540,{floor_y - 160} T1080,{floor_y - 180} L1080,{floor_y} L0,{floor_y} Z" fill="#155e75" stroke="{INK}" stroke-width="4"/>')
@@ -3256,7 +3283,8 @@ def _build_shot_intent_svg(scene: dict, theme: str, mood: str, rng: random.Rando
         hero_cx=hero_cx, hero_cy=hero_cy,
         fog=("fog" in fx or intent_mood in ("fog", "storm")),
         flash="flash" in fx, head_x=_head_x,
-        green_glow="green_glow" in overlay_fx, rng=rng)
+        green_glow="green_glow" in overlay_fx,
+        lightning=_scene_has_lightning_evidence(scene), rng=rng)
     if _atm:
         parts.append(_atm)
     frag, _hero_w = _hero_fragment(hero_prop, hero_cx, hero_cy, hero_s, rng, anchor=anchor)
@@ -3412,7 +3440,7 @@ def _build_scene_svg_core(scene: Optional[dict], theme: str) -> str:
             top_s, mid_s, bot_s, is_dark = _sky_palette(mood)
             sky_defs = f'<linearGradient id="skyG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="{top_s}"/><stop offset="56%" stop-color="{mid_s}"/><stop offset="100%" stop-color="{bot_s}"/></linearGradient>'
         ground_y = 1450
-        parts = [_svg_sky_backdrop(mood, rng, ground_y, theme=theme, head_x=_head_x_from_scene(scene))]
+        parts = [_svg_sky_backdrop(mood, rng, ground_y, theme=theme, head_x=_head_x_from_scene(scene), lightning=_scene_has_lightning_evidence(scene))]
         if scale_mode == "giant":
             # Miniature City Skyline (buildings only 240-520px tall so giant Stickman towers over them!)
             b_cols = ("#d97757", "#548c9e", "#6c75a8", "#a86454", "#475569")
@@ -3498,7 +3526,7 @@ def _build_scene_svg_core(scene: Optional[dict], theme: str) -> str:
     # modern glass skyline and NO cars — those read as a modern city.
     if theme == "steampunk_city":
         ground_y = 1460
-        parts = [_svg_sky_backdrop("storm_overcast", rng, ground_y, theme=theme, head_x=_head_x_from_scene(scene))]
+        parts = [_svg_sky_backdrop("storm_overcast", rng, ground_y, theme=theme, head_x=_head_x_from_scene(scene), lightning=_scene_has_lightning_evidence(scene))]
         # Distant brick rooftops + chimneys with smoke
         parts.append(f'<path d="M0,1080 L0,700 L150,700 L150,620 L260,620 L260,780 L430,780 L430,600 L560,600 L560,740 L760,740 L760,640 L900,640 L900,780 L1080,780 L1080,1080 Z" fill="#57534e" stroke="{INK}" stroke-width="5"/>')
         for chx, chy in ((200, 560), (500, 540), (830, 580)):
@@ -3546,7 +3574,7 @@ def _build_scene_svg_core(scene: Optional[dict], theme: str) -> str:
     # ── 2. NATURE PARK & FOREST JUNGLE & SKY CLOUDS & ARCTIC SNOW & DESERT & RUINS
     if theme in ("nature_park", "forest_jungle", "sky_clouds", "arctic_snow", "desert_heat", "ancient_ruins", "volcano_lava"):
         ground_y = 1460
-        parts = [_svg_sky_backdrop(mood, rng, ground_y, theme=theme, head_x=_head_x_from_scene(scene))]
+        parts = [_svg_sky_backdrop(mood, rng, ground_y, theme=theme, head_x=_head_x_from_scene(scene), lightning=_scene_has_lightning_evidence(scene))]
         if theme == "forest_jungle":
             # 4 Layouts: Dense canopy (A), Swamp/stream (B), Vine clearing (C), Misty twilight jungle (D)
             bg_c = "#064e3b" if is_dark or layout == "D" else "#14532d"
@@ -3813,7 +3841,7 @@ def _build_scene_svg_core(scene: Optional[dict], theme: str) -> str:
 
     if theme == "rooftop_skyline":
         ground_y = 1460
-        parts = [_svg_sky_backdrop(mood, rng, ground_y, theme=theme, head_x=_head_x_from_scene(scene))]
+        parts = [_svg_sky_backdrop(mood, rng, ground_y, theme=theme, head_x=_head_x_from_scene(scene), lightning=_scene_has_lightning_evidence(scene))]
         is_balcony = layout == "D" or (scene and "balcony" in str(scene.get("narration") or "").lower())
         for bx in range(0, 1080, 130):
             bh = rng.randint(460, 920)
@@ -4274,7 +4302,7 @@ def _build_scene_svg_core(scene: Optional[dict], theme: str) -> str:
             '''
         elif theme == "swimming_pool":
             props = f'''
-              {_svg_sky_backdrop(mood, rng, 1060, theme=theme, head_x=_head_x_from_scene(scene))}
+              {_svg_sky_backdrop(mood, rng, 1060, theme=theme, head_x=_head_x_from_scene(scene), lightning=_scene_has_lightning_evidence(scene))}
               <rect x="0" y="1060" width="1080" height="400" fill="#e2e8f0" stroke="{INK}" stroke-width="5"/>
               <rect x="85" y="760" width="190" height="300" rx="10" fill="#334155" stroke="{INK}" stroke-width="5"/>
               <rect x="850" y="980" width="24" height="360" fill="#94a3b8" stroke="{INK}" stroke-width="4"/>
