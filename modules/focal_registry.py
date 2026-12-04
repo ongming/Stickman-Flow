@@ -34,6 +34,9 @@ _QUERY_ALIASES = {
     "chest": "treasure_chest",
     "ghost ship": "ghost_ship",
     "ghost_ship": "ghost_ship",
+    "ship": "ghost_ship",
+    "boat": "ghost_ship",
+    "sailboat": "ghost_ship",
     "pirate ship": "ghost_ship",
     "pirate_ship": "ghost_ship",
     "palm tree": "palm_tree",
@@ -79,6 +82,87 @@ _QUERY_ALIASES = {
     "gold bar": "gold_bars",
     "bullion": "gold_bars",
     "cannon": "cannon",
+    # Fix-6 Stream B: parameterised fragment families (tower / bridge /
+    # creature / group / settlement). Variants name the SAME fragment
+    # family with a different top/material/palette — never a per-topic
+    # drawing, and no topic name appears here.
+    "tower": "tower",
+    "clock tower": "clock_tower",
+    "clock_tower": "clock_tower",
+    "stone tower": "stone_tower",
+    "stone_tower": "stone_tower",
+    "cloud tower": "cloud_tower",
+    "cloud_tower": "cloud_tower",
+    "bell tower": "clock_tower",
+    "pillar": "pillar",
+    "pillars": "pillar",
+    "column": "pillar",
+    "columns": "pillar",
+    "chimney": "chimney",
+    "smokestack": "chimney",
+    "wall": "wall",
+    "stone wall": "wall",
+    "stone_wall": "wall",
+    "brick wall": "wall",
+    "coral wall": "coral_wall",
+    "coral_wall": "coral_wall",
+    "bridge": "bridge",
+    "stone bridge": "stone_bridge",
+    "stone_bridge": "stone_bridge",
+    "wooden bridge": "wooden_bridge",
+    "wooden_bridge": "wooden_bridge",
+    "cloud bridge": "cloud_bridge",
+    "cloud_bridge": "cloud_bridge",
+    "whale": "whale",
+    "giant whale": "whale",
+    "sky whale": "sky_whale",
+    "sky_whale": "sky_whale",
+    "flying whale": "sky_whale",
+    "golem": "golem",
+    "lava golem": "golem",
+    "stone golem": "golem",
+    "rock golem": "golem",
+    "robot": "robot",
+    "clockwork robot": "robot",
+    "monster": "monster",
+    "lava monster": "monster",
+    "sea monster": "monster",
+    "machine monster": "monster",
+    "dragon": "dragon",
+    "cloud dragon": "dragon",
+    "fire dragon": "dragon",
+    "dinosaur": "dinosaur",
+    "dinosaurs": "dinosaur",
+    "t-rex": "dinosaur",
+    "t rex": "dinosaur",
+    "trex": "dinosaur",
+    "herd": "herd",
+    "flock": "flock",
+    "swarm": "flock",
+    "pack": "herd",
+    "city": "city",
+    "town": "city",
+    "village": "city",
+    "castle": "castle",
+    "cloud castle": "cloud_castle",
+    "cloud_castle": "cloud_castle",
+    "palace": "castle",
+    "coral": "coral",
+    "volcano": "volcano",
+    "dome": "dome",
+    "temple": "temple",
+    "shrine": "temple",
+    "egg": "egg",
+    "nest": "nest",
+    "pearl": "pearl",
+    "airship": "airship",
+    "blimp": "airship",
+    "zeppelin": "airship",
+    "pedestal": "pedestal",
+    "jewel": "jewel",
+    "gem": "jewel",
+    "wind jewel": "jewel",
+    "fire jewel": "jewel",
 }
 
 
@@ -91,6 +175,19 @@ def canonical_query(query: str) -> str:
     q = _norm_query(query)
     if q in _QUERY_ALIASES:
         return _QUERY_ALIASES[q]
+    padded = f" {q} "
+    # A group word ("herd of dinosaurs") names the group, not one
+    # member: it outranks the longer member alias inside the phrase.
+    for group_word, group_canon in (("herd", "herd"), ("flock", "flock"),
+                                    ("swarm", "flock"), ("pack", "herd")):
+        if f" {group_word} " in padded:
+            return group_canon
+    # Any alias phrase contained as whole words names the object
+    # ("sunken city" -> city, "stone pillar" -> pillar); longest
+    # phrase first so "clock tower" beats bare "clock".
+    for alias in sorted(_QUERY_ALIASES, key=len, reverse=True):
+        if f" {alias} " in padded or padded.strip() == alias:
+            return _QUERY_ALIASES[alias]
     # Single-word queries that are themselves a registry key.
     if " " not in q and q in _FRAGMENTS:
         return q
@@ -363,6 +460,383 @@ def _cannon() -> str:
     )
 
 
+def _structure(body: str, trim: str, top: str, accent: str) -> str:
+    """One vertical-structure builder for tower/pillar/chimney.
+
+    ``top`` selects the crown (spire / clock / flat / capital / smoke /
+    dome) and the shaft proportions; every tower-like object in every
+    theme is the same shaft + crown + window + door, recoloured.
+    """
+    if top == "capital":
+        shaft = (f'<rect x="78" y="88" width="44" height="88" fill="{body}" stroke="{INK}" stroke-width="5"/>'
+                 f'<rect x="58" y="74" width="84" height="18" fill="{trim}" stroke="{INK}" stroke-width="5"/>'
+                 f'<rect x="66" y="172" width="68" height="14" fill="{trim}" stroke="{INK}" stroke-width="5"/>'
+                 f'<line x1="78" y1="118" x2="122" y2="118" stroke="{INK}" stroke-width="3"/>')
+        return shaft
+    if top == "smoke":
+        return (
+            f'<rect x="72" y="52" width="56" height="128" fill="{body}" stroke="{INK}" stroke-width="5"/>'
+            f'<rect x="64" y="38" width="72" height="18" fill="{trim}" stroke="{INK}" stroke-width="5"/>'
+            f'<line x1="72" y1="92" x2="128" y2="92" stroke="{INK}" stroke-width="3"/>'
+            f'<line x1="72" y1="128" x2="128" y2="128" stroke="{INK}" stroke-width="3"/>'
+            f'<circle cx="100" cy="24" r="14" fill="#e2e8f0" fill-opacity="0.85" stroke="{INK}" stroke-width="3"/>'
+            f'<circle cx="118" cy="12" r="9" fill="#e2e8f0" fill-opacity="0.7" stroke="{INK}" stroke-width="3"/>'
+        )
+    shaft = (f'<polygon points="76,62 124,62 134,180 66,180" fill="{body}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+             f'<line x1="72" y1="98" x2="128" y2="98" stroke="{INK}" stroke-width="3"/>'
+             f'<line x1="70" y1="134" x2="130" y2="134" stroke="{INK}" stroke-width="3"/>'
+             f'<rect x="90" y="106" width="20" height="26" rx="10" fill="{INK}"/>'
+             f'<path d="M88,180 L88,156 Q100,146 112,156 L112,180 Z" fill="{accent}" stroke="{INK}" stroke-width="4"/>')
+    if top == "spire":
+        crown = (f'<polygon points="62,64 138,64 100,12" fill="{trim}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+                 f'<line x1="100" y1="12" x2="100" y2="2" stroke="{INK}" stroke-width="3"/>')
+    elif top == "clock":
+        crown = (f'<rect x="64" y="26" width="72" height="40" fill="{trim}" stroke="{INK}" stroke-width="5"/>'
+                 f'<polygon points="58,28 142,28 100,6" fill="{trim}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+                 f'<circle cx="100" cy="46" r="15" fill="#fef3c7" stroke="{INK}" stroke-width="3"/>'
+                 f'<line x1="100" y1="46" x2="100" y2="36" stroke="{INK}" stroke-width="3" stroke-linecap="round"/>'
+                 f'<line x1="100" y1="46" x2="108" y2="49" stroke="{INK}" stroke-width="3" stroke-linecap="round"/>')
+    elif top == "dome":
+        crown = (f'<path d="M64,62 Q100,6 136,62 Z" fill="{accent}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+                 f'<circle cx="100" cy="8" r="5" fill="{accent}" stroke="{INK}" stroke-width="3"/>')
+    else:  # flat: crenellated parapet
+        crown = (f'<rect x="64" y="48" width="72" height="16" fill="{trim}" stroke="{INK}" stroke-width="5"/>'
+                 f'<rect x="64" y="34" width="16" height="16" fill="{trim}" stroke="{INK}" stroke-width="4"/>'
+                 f'<rect x="92" y="34" width="16" height="16" fill="{trim}" stroke="{INK}" stroke-width="4"/>'
+                 f'<rect x="120" y="34" width="16" height="16" fill="{trim}" stroke="{INK}" stroke-width="4"/>')
+    return shaft + crown
+
+
+def _wall_fragment(body: str, trim: str, coral: bool) -> str:
+    """One broad-wall builder: stone courses + crenellation + cracks.
+
+    The coral variant keeps the same wall geometry and adds coral
+    branches growing from its base, so a "coral wall" reads as a wall
+    first and coral second.
+    """
+    out = (f'<rect x="14" y="96" width="172" height="76" fill="{body}" stroke="{INK}" stroke-width="5"/>'
+           f'<rect x="14" y="80" width="24" height="18" fill="{body}" stroke="{INK}" stroke-width="4"/>'
+           f'<rect x="62" y="80" width="24" height="18" fill="{body}" stroke="{INK}" stroke-width="4"/>'
+           f'<rect x="110" y="80" width="24" height="18" fill="{body}" stroke="{INK}" stroke-width="4"/>'
+           f'<rect x="158" y="80" width="24" height="18" fill="{body}" stroke="{INK}" stroke-width="4"/>'
+           f'<line x1="14" y1="124" x2="186" y2="124" stroke="{INK}" stroke-width="3"/>'
+           f'<polyline points="60,98 70,118 64,134 74,150" fill="none" stroke="{INK}" stroke-width="3"/>'
+           f'<polyline points="140,98 132,116 140,132" fill="none" stroke="{INK}" stroke-width="3"/>')
+    if coral:
+        out += (f'<path d="M36,172 C30,150 44,142 40,128 C48,138 44,152 52,172 Z" fill="#ec4899" stroke="{INK}" stroke-width="3.5"/>'
+                f'<path d="M164,172 C158,148 172,140 168,124 C176,136 172,152 180,172 Z" fill="#f97316" stroke="{INK}" stroke-width="3.5"/>'
+                f'<circle cx="40" cy="124" r="6" fill="#f472b6" stroke="{INK}" stroke-width="2.5"/>'
+                f'<circle cx="168" cy="120" r="6" fill="#fb923c" stroke="{INK}" stroke-width="2.5"/>')
+    return out
+
+
+def _bridge_fragment(deck: str, rail: str, cloud: bool) -> str:
+    """One bridge builder: arched deck + piers + rails.
+
+    The cloud variant floats (mist puffs instead of piers); stone and
+    wood share the same deck/pier geometry with different colours.
+    """
+    out = (f'<path d="M18,138 Q100,100 182,138 L182,154 Q100,118 18,154 Z" fill="{deck}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+           f'<line x1="28" y1="128" x2="28" y2="104" stroke="{INK}" stroke-width="4"/>'
+           f'<line x1="100" y1="118" x2="100" y2="94" stroke="{INK}" stroke-width="4"/>'
+           f'<line x1="172" y1="128" x2="172" y2="104" stroke="{INK}" stroke-width="4"/>'
+           f'<path d="M28,104 Q100,82 172,104" fill="none" stroke="{rail}" stroke-width="5" stroke-linecap="round"/>'
+           f'<line x1="52" y1="142" x2="52" y2="128" stroke="{INK}" stroke-width="2.5"/>'
+           f'<line x1="76" y1="136" x2="76" y2="122" stroke="{INK}" stroke-width="2.5"/>'
+           f'<line x1="124" y1="136" x2="124" y2="122" stroke="{INK}" stroke-width="2.5"/>'
+           f'<line x1="148" y1="142" x2="148" y2="128" stroke="{INK}" stroke-width="2.5"/>')
+    if cloud:
+        out += (f'<ellipse cx="60" cy="168" rx="34" ry="14" fill="#ffffff" fill-opacity="0.9" stroke="#cbd5e1" stroke-width="3"/>'
+                f'<ellipse cx="140" cy="168" rx="34" ry="14" fill="#f1f5f9" fill-opacity="0.9" stroke="#cbd5e1" stroke-width="3"/>')
+    else:
+        out += (f'<polygon points="46,154 62,154 58,186 50,186" fill="{deck}" stroke="{INK}" stroke-width="4"/>'
+                f'<polygon points="138,154 154,154 150,186 142,186" fill="{deck}" stroke="{INK}" stroke-width="4"/>'
+                f'<path d="M62,186 Q100,168 138,186" fill="none" stroke="{INK}" stroke-width="3"/>')
+    return out
+
+
+def _creature(kind: str) -> str:
+    """One creature builder: shared body/head/eye/limb primitives.
+
+    ``kind`` selects silhouette + palette + features (horns, spikes,
+    wings, gear chest, cracks, tail) — a golem, robot, monster,
+    dragon or dinosaur is the same set of blocks, re-posed.
+    """
+    eye = (f'<circle cx="86" cy="76" r="7" fill="#ffffff" stroke="{INK}" stroke-width="3"/>'
+           f'<circle cx="86" cy="76" r="3" fill="{INK}"/>'
+           f'<circle cx="116" cy="76" r="7" fill="#ffffff" stroke="{INK}" stroke-width="3"/>'
+           f'<circle cx="116" cy="76" r="3" fill="{INK}"/>')
+    if kind == "golem":
+        return (
+            f'<rect x="52" y="88" width="96" height="66" rx="10" fill="#78716c" stroke="{INK}" stroke-width="6"/>'
+            f'<rect x="74" y="48" width="52" height="44" rx="8" fill="#57534e" stroke="{INK}" stroke-width="5"/>'
+            f'<rect x="28" y="96" width="22" height="52" rx="8" fill="#57534e" stroke="{INK}" stroke-width="5"/>'
+            f'<rect x="150" y="96" width="22" height="52" rx="8" fill="#57534e" stroke="{INK}" stroke-width="5"/>'
+            f'<rect x="62" y="152" width="26" height="30" fill="#44403c" stroke="{INK}" stroke-width="5"/>'
+            f'<rect x="112" y="152" width="26" height="30" fill="#44403c" stroke="{INK}" stroke-width="5"/>'
+            f'<polyline points="78,100 92,118 84,136" fill="none" stroke="#f97316" stroke-width="4"/>'
+            f'<polyline points="122,100 112,120 124,138" fill="none" stroke="#f97316" stroke-width="4"/>'
+            + eye.replace("76", "66")
+        )
+    if kind == "robot":
+        return (
+            f'<rect x="58" y="86" width="84" height="64" rx="10" fill="#b45309" stroke="{INK}" stroke-width="6"/>'
+            f'<rect x="72" y="42" width="56" height="44" rx="10" fill="#d97706" stroke="{INK}" stroke-width="5"/>'
+            f'<line x1="100" y1="42" x2="100" y2="26" stroke="{INK}" stroke-width="4"/>'
+            f'<circle cx="100" cy="22" r="7" fill="#dc2626" stroke="{INK}" stroke-width="3"/>'
+            f'<rect x="80" y="54" width="40" height="14" rx="7" fill="#fef3c7" stroke="{INK}" stroke-width="3"/>'
+            f'<circle cx="100" cy="118" r="16" fill="#facc15" stroke="{INK}" stroke-width="4"/>'
+            f'<circle cx="100" cy="118" r="7" fill="#92400e" stroke="{INK}" stroke-width="3"/>'
+            f'<rect x="36" y="94" width="20" height="44" rx="8" fill="#92400e" stroke="{INK}" stroke-width="5"/>'
+            f'<rect x="144" y="94" width="20" height="44" rx="8" fill="#92400e" stroke="{INK}" stroke-width="5"/>'
+            f'<rect x="66" y="148" width="24" height="32" fill="#78350f" stroke="{INK}" stroke-width="5"/>'
+            f'<rect x="110" y="148" width="24" height="32" fill="#78350f" stroke="{INK}" stroke-width="5"/>'
+            f'<circle cx="66" cy="96" r="3" fill="{INK}"/><circle cx="134" cy="96" r="3" fill="{INK}"/>'
+        )
+    if kind == "monster":
+        return (
+            f'<path d="M48,150 Q36,84 100,64 Q164,84 152,150 Q126,168 100,168 Q74,168 48,150 Z" fill="#312e81" stroke="{INK}" stroke-width="6" stroke-linejoin="round"/>'
+            f'<polygon points="66,70 58,40 82,58" fill="#e2e8f0" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+            f'<polygon points="134,70 142,40 118,58" fill="#e2e8f0" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+            f'<polygon points="86,64 100,44 114,64" fill="#e2e8f0" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+            f'<circle cx="78" cy="100" r="13" fill="#fef9c3" stroke="{INK}" stroke-width="4"/>'
+            f'<circle cx="78" cy="100" r="5" fill="#dc2626"/>'
+            f'<circle cx="122" cy="100" r="13" fill="#fef9c3" stroke="{INK}" stroke-width="4"/>'
+            f'<circle cx="122" cy="100" r="5" fill="#dc2626"/>'
+            f'<path d="M74,132 Q100,146 126,132" fill="none" stroke="{INK}" stroke-width="4"/>'
+            f'<polygon points="82,134 88,146 94,135" fill="#ffffff" stroke="{INK}" stroke-width="2.5"/>'
+            f'<polygon points="106,135 112,146 118,134" fill="#ffffff" stroke="{INK}" stroke-width="2.5"/>'
+            f'<path d="M152,140 Q178,150 176,176" fill="none" stroke="{INK}" stroke-width="6" stroke-linecap="round"/>'
+            f'<rect x="66" y="164" width="24" height="18" rx="6" fill="#312e81" stroke="{INK}" stroke-width="4"/>'
+            f'<rect x="110" y="164" width="24" height="18" rx="6" fill="#312e81" stroke="{INK}" stroke-width="4"/>'
+        )
+    if kind == "dragon":
+        return (
+            f'<polygon points="52,86 96,52 108,74 70,104" fill="#15803d" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+            f'<polygon points="108,78 150,48 142,92" fill="#16a34a" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+            f'<ellipse cx="104" cy="118" rx="52" ry="40" fill="#22c55e" stroke="{INK}" stroke-width="6"/>'
+            f'<path d="M148,118 Q178,108 182,84" fill="none" stroke="#15803d" stroke-width="10" stroke-linecap="round"/>'
+            f'<polygon points="182,84 194,72 190,92" fill="#15803d" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+            f'<path d="M62,118 Q40,128 30,148 Q52,146 62,138 Z" fill="#16a34a" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+            f'<path d="M96,156 Q104,118 100,92 L118,92 Q116,120 112,156 Z" fill="#86efac" stroke="{INK}" stroke-width="4"/>'
+            f'<polygon points="88,100 108,88 118,104 96,114" fill="#16a34a" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+            f'<polygon points="104,88 112,70 120,88" fill="#fef9c3" stroke="{INK}" stroke-width="3.5" stroke-linejoin="round"/>'
+            f'<circle cx="112" cy="98" r="4" fill="{INK}"/>'
+            f'<polygon points="96,110 100,118 106,111" fill="#ffffff" stroke="{INK}" stroke-width="2"/>'
+            f'<rect x="86" y="154" width="16" height="26" fill="#15803d" stroke="{INK}" stroke-width="4"/>'
+            f'<rect x="118" y="154" width="16" height="26" fill="#15803d" stroke="{INK}" stroke-width="4"/>'
+        )
+    # dinosaur: biped with a big toothed head, small arms, long tail.
+    return (
+        f'<ellipse cx="98" cy="120" rx="48" ry="38" fill="#16a34a" stroke="{INK}" stroke-width="6"/>'
+        f'<polygon points="58,116 22,100 30,128 58,132" fill="#15803d" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+        f'<polygon points="128,96 168,76 164,104 132,110" fill="#22c55e" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+        f'<polygon points="164,104 172,112 158,112" fill="#ffffff" stroke="{INK}" stroke-width="2"/>'
+        f'<polygon points="150,108 154,116 144,112" fill="#ffffff" stroke="{INK}" stroke-width="2"/>'
+        f'<circle cx="142" cy="90" r="5" fill="{INK}"/>'
+        f'<polygon points="132,84 138,68 146,82" fill="#fef9c3" stroke="{INK}" stroke-width="3" stroke-linejoin="round"/>'
+        f'<polygon points="96,82 104,68 112,82" fill="#fef9c3" stroke="{INK}" stroke-width="3" stroke-linejoin="round"/>'
+        f'<polygon points="76,86 84,72 92,86" fill="#fef9c3" stroke="{INK}" stroke-width="3" stroke-linejoin="round"/>'
+        f'<rect x="96" y="132" width="12" height="18" rx="5" fill="#15803d" stroke="{INK}" stroke-width="4"/>'
+        f'<rect x="78" y="152" width="20" height="30" fill="#15803d" stroke="{INK}" stroke-width="5"/>'
+        f'<rect x="112" y="152" width="20" height="30" fill="#15803d" stroke="{INK}" stroke-width="5"/>'
+    )
+
+
+def _whale_fragment(sky: bool) -> str:
+    """Whale body from shared primitives; the sky variant adds clouds."""
+    out = (
+        f'<ellipse cx="100" cy="104" rx="72" ry="34" fill="#38bdf8" stroke="{INK}" stroke-width="6"/>'
+        f'<ellipse cx="100" cy="116" rx="58" ry="20" fill="#bae6fd" stroke="{INK}" stroke-width="3"/>'
+        f'<polygon points="164,96 188,74 186,104 188,124 164,112" fill="#0284c7" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+        f'<path d="M96,134 Q112,152 128,136" fill="#0284c7" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+        f'<circle cx="58" cy="96" r="6" fill="{INK}"/>'
+        f'<path d="M44,104 Q52,112 62,108" fill="none" stroke="{INK}" stroke-width="3" stroke-linecap="round"/>'
+        f'<circle cx="96" cy="56" r="7" fill="#e0f2fe" stroke="{INK}" stroke-width="3"/>'
+        f'<circle cx="108" cy="44" r="5" fill="#e0f2fe" stroke="{INK}" stroke-width="3"/>'
+        f'<circle cx="86" cy="42" r="4" fill="#e0f2fe" stroke="{INK}" stroke-width="3"/>'
+    )
+    if sky:
+        out += (f'<ellipse cx="52" cy="168" rx="36" ry="13" fill="#ffffff" fill-opacity="0.9" stroke="#cbd5e1" stroke-width="3"/>'
+                f'<ellipse cx="152" cy="168" rx="36" ry="13" fill="#f1f5f9" fill-opacity="0.9" stroke="#cbd5e1" stroke-width="3"/>')
+    return out
+
+
+def _group_fragment(member: str) -> str:
+    """A herd/flock is a repeated miniature member, not one big animal."""
+    if member == "flock":
+        birds = ""
+        for i, (bx, by, s) in enumerate(((100, 60, 1.0), (56, 88, 0.8), (144, 88, 0.8), (30, 116, 0.6), (170, 116, 0.6))):
+            w = 26 * s
+            birds += (f'<path d="M{bx - w:.0f},{by} Q{bx},{by - 14 * s:.0f} {bx},{by} Q{bx},{by - 14 * s:.0f} {bx + w:.0f},{by}" '
+                      f'fill="none" stroke="{INK}" stroke-width="4" stroke-linecap="round"/>')
+        return birds + f'<circle cx="100" cy="150" r="5" fill="{INK}"/><circle cx="70" cy="162" r="4" fill="{INK}"/><circle cx="130" cy="162" r="4" fill="{INK}"/>'
+    dinos = ""
+    for bx, by, s in ((100, 118, 1.0), (48, 138, 0.72), (152, 138, 0.72), (74, 160, 0.55), (126, 160, 0.55)):
+        dinos += (f'<g transform="translate({bx},{by}) scale({s}) translate(-100,-100)">'
+                  f'<ellipse cx="100" cy="112" rx="34" ry="24" fill="#16a34a" stroke="{INK}" stroke-width="5"/>'
+                  f'<polygon points="126,96 150,84 148,104 128,108" fill="#22c55e" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+                  f'<polygon points="72,108 48,98 54,118 74,118" fill="#15803d" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+                  f'<circle cx="138" cy="94" r="3.5" fill="{INK}"/></g>')
+    return (f'<ellipse cx="100" cy="176" rx="80" ry="10" fill="#d6c29f" fill-opacity="0.7"/>'
+            + dinos)
+
+
+def _city_fragment() -> str:
+    """A miniature settlement: house row + one tower, shared geometry."""
+    houses = ""
+    for hx, hw, hh, col in ((24, 30, 44, "#b45309"), (58, 34, 58, "#92400e"), (96, 30, 40, "#78716c"), (130, 34, 52, "#a16207")):
+        houses += (f'<rect x="{hx}" y="{150 - hh}" width="{hw}" height="{hh}" fill="{col}" stroke="{INK}" stroke-width="4"/>'
+                   f'<polygon points="{hx - 4},{150 - hh} {hx + hw / 2:.0f},{150 - hh - 22} {hx + hw + 4},{150 - hh}" fill="#7c2d12" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+                   f'<rect x="{hx + hw // 2 - 5}" y="{150 - hh + 16}" width="10" height="12" fill="#fef9c3" stroke="{INK}" stroke-width="2.5"/>')
+    return (houses
+            + f'<rect x="168" y="66" width="20" height="84" fill="#57534e" stroke="{INK}" stroke-width="4"/>'
+            f'<polygon points="164,68 178,44 192,68" fill="#7c2d12" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+            f'<line x1="178" y1="44" x2="178" y2="32" stroke="{INK}" stroke-width="3"/>'
+            f'<circle cx="100" cy="30" r="8" fill="#e2e8f0" fill-opacity="0.85" stroke="{INK}" stroke-width="2.5"/>'
+            f'<line x1="0" y1="150" x2="200" y2="150" stroke="{INK}" stroke-width="4"/>')
+
+
+def _castle_fragment(cloud: bool) -> str:
+    """Keep + two side towers + gate; the cloud variant is pale + misty."""
+    body, trim, accent = ("#f8fafc", "#dbeafe", "#93c5fd") if cloud else ("#94a3b8", "#64748b", "#facc15")
+    mist = (f'<ellipse cx="46" cy="172" rx="34" ry="12" fill="#ffffff" fill-opacity="0.9" stroke="#cbd5e1" stroke-width="3"/>'
+            f'<ellipse cx="156" cy="172" rx="34" ry="12" fill="#f1f5f9" fill-opacity="0.9" stroke="#cbd5e1" stroke-width="3"/>') if cloud else ""
+    return (
+        f'<rect x="64" y="86" width="72" height="86" fill="{body}" stroke="{INK}" stroke-width="5"/>'
+        f'<rect x="64" y="72" width="16" height="16" fill="{body}" stroke="{INK}" stroke-width="4"/>'
+        f'<rect x="92" y="72" width="16" height="16" fill="{body}" stroke="{INK}" stroke-width="4"/>'
+        f'<rect x="120" y="72" width="16" height="16" fill="{body}" stroke="{INK}" stroke-width="4"/>'
+        f'<rect x="24" y="56" width="28" height="116" fill="{trim}" stroke="{INK}" stroke-width="5"/>'
+        f'<polygon points="20,58 38,28 56,58" fill="{trim}" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+        f'<rect x="148" y="56" width="28" height="116" fill="{trim}" stroke="{INK}" stroke-width="5"/>'
+        f'<polygon points="144,58 162,28 180,58" fill="{trim}" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+        f'<line x1="38" y1="28" x2="38" y2="16" stroke="{INK}" stroke-width="3"/>'
+        f'<polygon points="38,16 54,20 38,25" fill="{accent}" stroke="{INK}" stroke-width="3"/>'
+        f'<line x1="162" y1="28" x2="162" y2="16" stroke="{INK}" stroke-width="3"/>'
+        f'<polygon points="162,16 178,20 162,25" fill="{accent}" stroke="{INK}" stroke-width="3"/>'
+        f'<rect x="86" y="104" width="16" height="18" rx="8" fill="{INK}"/>'
+        f'<path d="M88,172 L88,146 Q100,136 112,146 L112,172 Z" fill="{INK}"/>'
+        + mist)
+
+
+def _coral_fragment() -> str:
+    return (
+        f'<path d="M100,178 C96,150 104,138 100,118 C108,132 104,150 112,178 Z" fill="#ec4899" stroke="{INK}" stroke-width="4"/>'
+        f'<path d="M100,150 C80,140 66,128 62,106 C80,116 92,128 100,142 Z" fill="#f97316" stroke="{INK}" stroke-width="4"/>'
+        f'<path d="M100,150 C120,140 134,128 138,106 C120,116 108,128 100,142 Z" fill="#22c55e" stroke="{INK}" stroke-width="4"/>'
+        f'<path d="M100,120 C92,106 88,92 90,76 C98,88 102,102 104,116 Z" fill="#f472b6" stroke="{INK}" stroke-width="4"/>'
+        f'<circle cx="62" cy="102" r="8" fill="#fb923c" stroke="{INK}" stroke-width="3"/>'
+        f'<circle cx="138" cy="102" r="8" fill="#4ade80" stroke="{INK}" stroke-width="3"/>'
+        f'<circle cx="90" cy="72" r="7" fill="#f9a8d4" stroke="{INK}" stroke-width="3"/>'
+        f'<ellipse cx="100" cy="182" rx="52" ry="8" fill="#eab308" stroke="{INK}" stroke-width="3"/>'
+    )
+
+
+def _volcano_fragment() -> str:
+    return (
+        f'<polygon points="38,178 84,64 116,64 162,178" fill="#57534e" stroke="{INK}" stroke-width="6" stroke-linejoin="round"/>'
+        f'<ellipse cx="100" cy="64" rx="18" ry="8" fill="#f97316" stroke="{INK}" stroke-width="4"/>'
+        f'<path d="M92,70 Q88,110 78,150 Q96,130 92,178 L108,178 Q104,130 108,100 Q104,80 108,70 Z" fill="#f97316" stroke="{INK}" stroke-width="3"/>'
+        f'<circle cx="100" cy="42" r="13" fill="#e2e8f0" fill-opacity="0.85" stroke="{INK}" stroke-width="3"/>'
+        f'<circle cx="116" cy="28" r="9" fill="#e2e8f0" fill-opacity="0.7" stroke="{INK}" stroke-width="3"/>'
+        f'<polyline points="52,120 66,112 74,122" fill="none" stroke="{INK}" stroke-width="3"/>'
+        f'<polyline points="130,140 142,132 150,142" fill="none" stroke="{INK}" stroke-width="3"/>'
+    )
+
+
+def _dome_fragment() -> str:
+    return (
+        f'<path d="M30,150 Q100,58 170,150 Z" fill="#bae6fd" fill-opacity="0.55" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+        f'<path d="M100,58 L100,150 M58,86 L142,86 M44,118 L156,118" fill="none" stroke="{INK}" stroke-width="3"/>'
+        f'<rect x="72" y="120" width="18" height="30" fill="#78716c" stroke="{INK}" stroke-width="3.5"/>'
+        f'<rect x="110" y="120" width="18" height="30" fill="#78716c" stroke="{INK}" stroke-width="3.5"/>'
+        f'<rect x="20" y="150" width="160" height="14" fill="#64748b" stroke="{INK}" stroke-width="4"/>'
+        f'<path d="M52,92 Q70,70 92,64" fill="none" stroke="#ffffff" stroke-width="5" stroke-linecap="round"/>'
+    )
+
+
+def _temple_fragment() -> str:
+    return (
+        f'<polygon points="30,74 100,30 170,74" fill="#d6c29f" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+        f'<circle cx="100" cy="58" r="8" fill="#facc15" stroke="{INK}" stroke-width="3"/>'
+        f'<rect x="30" y="74" width="140" height="10" fill="#c08e44" stroke="{INK}" stroke-width="4"/>'
+        + "".join(f'<rect x="{cx}" y="84" width="14" height="66" fill="#e6be7a" stroke="{INK}" stroke-width="4"/>' for cx in (40, 72, 114, 146))
+        + f'<rect x="88" y="110" width="24" height="40" fill="{INK}"/>'
+        f'<rect x="30" y="150" width="140" height="10" fill="#c08e44" stroke="{INK}" stroke-width="4"/>'
+        f'<rect x="22" y="160" width="156" height="10" fill="#a16207" stroke="{INK}" stroke-width="4"/>'
+    )
+
+
+def _egg_fragment() -> str:
+    return (
+        f'<path d="M100,42 Q142,96 138,140 Q134,176 100,176 Q66,176 62,140 Q58,96 100,42 Z" fill="#fef3c7" stroke="{INK}" stroke-width="6"/>'
+        f'<circle cx="84" cy="104" r="5" fill="#d97706"/><circle cx="116" cy="118" r="5" fill="#d97706"/>'
+        f'<circle cx="98" cy="142" r="5" fill="#d97706"/><circle cx="110" cy="84" r="4" fill="#d97706"/>'
+        f'<polyline points="72,128 86,118 96,130 110,120" fill="none" stroke="{INK}" stroke-width="3"/>'
+    )
+
+
+def _nest_fragment() -> str:
+    eggs = "".join(
+        f'<ellipse cx="{cx}" cy="{cy}" rx="13" ry="17" fill="#fef3c7" stroke="{INK}" stroke-width="3.5"/>'
+        for cx, cy in ((78, 118), (100, 106), (122, 118)))
+    return (
+        f'<path d="M44,132 Q100,108 156,132 L148,166 Q100,182 52,166 Z" fill="#92400e" stroke="{INK}" stroke-width="5"/>'
+        f'<path d="M52,140 Q100,124 148,140 M58,152 Q100,138 142,152" fill="none" stroke="#78350f" stroke-width="3"/>'
+        + eggs
+        + f'<path d="M60,108 Q70,92 84,90 M140,108 Q130,92 116,90" fill="none" stroke="#16a34a" stroke-width="4" stroke-linecap="round"/>'
+    )
+
+
+def _pearl_fragment() -> str:
+    return (
+        f'<path d="M52,128 Q100,96 148,128 L140,166 Q100,182 60,166 Z" fill="#f472b6" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+        f'<path d="M60,136 Q100,112 140,136" fill="none" stroke="#be185d" stroke-width="3"/>'
+        f'<circle cx="100" cy="84" r="38" fill="#fdf4ff" stroke="{INK}" stroke-width="5"/>'
+        f'<ellipse cx="86" cy="70" rx="12" ry="8" fill="#ffffff" transform="rotate(-24 86 70)"/>'
+        f'<circle cx="114" cy="96" r="5" fill="#f0abfc"/>'
+    )
+
+
+def _airship_fragment() -> str:
+    return (
+        f'<ellipse cx="100" cy="76" rx="72" ry="30" fill="#e2e8f0" stroke="{INK}" stroke-width="6"/>'
+        f'<path d="M36,70 Q100,52 164,70" fill="none" stroke="#dc2626" stroke-width="6"/>'
+        f'<path d="M36,84 Q100,66 164,84" fill="none" stroke="#dc2626" stroke-width="6"/>'
+        f'<polygon points="164,66 182,76 164,86" fill="#dc2626" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+        f'<rect x="76" y="112" width="48" height="30" rx="8" fill="#92400e" stroke="{INK}" stroke-width="5"/>'
+        f'<line x1="86" y1="106" x2="86" y2="112" stroke="{INK}" stroke-width="3"/>'
+        f'<line x1="114" y1="106" x2="114" y2="112" stroke="{INK}" stroke-width="3"/>'
+        f'<circle cx="136" cy="128" r="10" fill="none" stroke="{INK}" stroke-width="3"/>'
+        f'<line x1="136" y1="116" x2="136" y2="140" stroke="{INK}" stroke-width="3" stroke-linecap="round"/>'
+        f'<line x1="128" y1="128" x2="144" y2="128" stroke="{INK}" stroke-width="3" stroke-linecap="round"/>'
+        f'<rect x="84" y="120" width="10" height="12" fill="#fef9c3" stroke="{INK}" stroke-width="2.5"/>'
+        f'<rect x="106" y="120" width="10" height="12" fill="#fef9c3" stroke="{INK}" stroke-width="2.5"/>'
+    )
+
+
+def _pedestal_fragment() -> str:
+    return (
+        f'<rect x="56" y="166" width="88" height="14" fill="#475569" stroke="{INK}" stroke-width="5"/>'
+        f'<polygon points="72,166 128,166 118,84 82,84" fill="#64748b" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+        f'<rect x="66" y="68" width="68" height="18" rx="4" fill="#94a3b8" stroke="{INK}" stroke-width="5"/>'
+        f'<line x1="80" y1="110" x2="120" y2="110" stroke="{INK}" stroke-width="3"/>'
+        f'<line x1="78" y1="138" x2="122" y2="138" stroke="{INK}" stroke-width="3"/>'
+    )
+
+
+def _jewel_fragment() -> str:
+    return (
+        f'<polygon points="100,44 140,84 118,158 82,158 60,84" fill="#38bdf8" stroke="{INK}" stroke-width="6" stroke-linejoin="round"/>'
+        f'<polygon points="100,44 140,84 100,104 60,84" fill="#7dd3fc" stroke="{INK}" stroke-width="3"/>'
+        f'<line x1="100" y1="104" x2="100" y2="158" stroke="{INK}" stroke-width="3"/>'
+        f'<line x1="82" y1="158" x2="100" y2="104" stroke="{INK}" stroke-width="3"/>'
+        f'<line x1="118" y1="158" x2="100" y2="104" stroke="{INK}" stroke-width="3"/>'
+        f'<polygon points="152,52 156,62 166,66 156,70 152,80 148,70 138,66 148,62" fill="#fef9c3" stroke="{INK}" stroke-width="2"/>'
+    )
+
+
 _FRAGMENTS = {
     "treasure_chest": _chest,
     "ghost_ship": _ship,
@@ -386,6 +860,42 @@ _FRAGMENTS = {
     "gold_coins": _gold_coins,
     "gold_bars": _gold_bars,
     "cannon": _cannon,
+    # Fix-6 Stream B families: one parameterised builder per family,
+    # recoloured/re-crowned by variant — no per-topic drawings.
+    "tower": lambda: _structure("#94a3b8", "#64748b", "spire", "#facc15"),
+    "clock_tower": lambda: _structure("#94a3b8", "#b45309", "clock", "#facc15"),
+    "stone_tower": lambda: _structure("#78716c", "#57534e", "flat", "#44403c"),
+    "cloud_tower": lambda: _structure("#f8fafc", "#dbeafe", "spire", "#93c5fd"),
+    "pillar": lambda: _structure("#d6c29f", "#c08e44", "capital", "#a16207"),
+    "chimney": lambda: _structure("#b45309", "#78350f", "smoke", "#451a03"),
+    "wall": lambda: _wall_fragment("#94a3b8", "#64748b", False),
+    "coral_wall": lambda: _wall_fragment("#78716c", "#57534e", True),
+    "bridge": lambda: _bridge_fragment("#94a3b8", "#64748b", False),
+    "stone_bridge": lambda: _bridge_fragment("#78716c", "#57534e", False),
+    "wooden_bridge": lambda: _bridge_fragment("#92400e", "#78350f", False),
+    "cloud_bridge": lambda: _bridge_fragment("#f8fafc", "#cbd5e1", True),
+    "whale": lambda: _whale_fragment(False),
+    "sky_whale": lambda: _whale_fragment(True),
+    "golem": lambda: _creature("golem"),
+    "robot": lambda: _creature("robot"),
+    "monster": lambda: _creature("monster"),
+    "dragon": lambda: _creature("dragon"),
+    "dinosaur": lambda: _creature("dinosaur"),
+    "herd": lambda: _group_fragment("herd"),
+    "flock": lambda: _group_fragment("flock"),
+    "city": _city_fragment,
+    "castle": lambda: _castle_fragment(False),
+    "cloud_castle": lambda: _castle_fragment(True),
+    "coral": _coral_fragment,
+    "volcano": _volcano_fragment,
+    "dome": _dome_fragment,
+    "temple": _temple_fragment,
+    "egg": _egg_fragment,
+    "nest": _nest_fragment,
+    "pearl": _pearl_fragment,
+    "airship": _airship_fragment,
+    "pedestal": _pedestal_fragment,
+    "jewel": _jewel_fragment,
 }
 
 HAND_DRAWN_QUERIES = frozenset(_FRAGMENTS)
@@ -527,6 +1037,100 @@ def _plan_symbol(canonical: str) -> str:
         return (f'<rect x="46" y="84" width="108" height="32" rx="10" fill="#334155" stroke="{INK}" stroke-width="5"/>'
                 f'<circle cx="74" cy="116" r="22" fill="#92400e" stroke="{INK}" stroke-width="4"/>'
                 f'<circle cx="126" cy="116" r="22" fill="#92400e" stroke="{INK}" stroke-width="4"/>')
+    # Fix-6 Stream B: flat glyphs for the new families, in the same
+    # footprint style (outline + one identifying mark). Sky objects
+    # deliberately have NO glyph here: a sun/moon/cloud has no
+    # footprint on a map, and the plan builder drops it with a note
+    # instead of drawing a placeholder square.
+    if canonical in ("tower", "stone_tower", "cloud_tower"):
+        return (f'<rect x="62" y="62" width="76" height="76" fill="#94a3b8" stroke="{INK}" stroke-width="6"/>'
+                f'<polygon points="100,62 78,40 122,40" fill="#64748b" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+                f'<circle cx="100" cy="100" r="14" fill="#f1f5f9" stroke="{INK}" stroke-width="3"/>')
+    if canonical == "clock_tower":
+        return (f'<rect x="62" y="62" width="76" height="76" fill="#94a3b8" stroke="{INK}" stroke-width="6"/>'
+                f'<circle cx="100" cy="100" r="30" fill="#fef3c7" stroke="{INK}" stroke-width="5"/>'
+                f'<line x1="100" y1="100" x2="100" y2="80" stroke="{INK}" stroke-width="4" stroke-linecap="round"/>'
+                f'<line x1="100" y1="100" x2="116" y2="106" stroke="{INK}" stroke-width="4" stroke-linecap="round"/>')
+    if canonical == "pillar":
+        return (f'<rect x="72" y="72" width="56" height="56" fill="#d6c29f" stroke="{INK}" stroke-width="6"/>'
+                f'<circle cx="100" cy="100" r="14" fill="#c08e44" stroke="{INK}" stroke-width="3"/>')
+    if canonical == "chimney":
+        return (f'<rect x="70" y="70" width="60" height="60" fill="#b45309" stroke="{INK}" stroke-width="6"/>'
+                f'<circle cx="100" cy="46" r="10" fill="#e2e8f0" stroke="{INK}" stroke-width="3"/>')
+    if canonical in ("wall", "coral_wall"):
+        dots = (f'<circle cx="60" cy="100" r="8" fill="#ec4899" stroke="{INK}" stroke-width="3"/>'
+                f'<circle cx="140" cy="100" r="8" fill="#f97316" stroke="{INK}" stroke-width="3"/>') if canonical == "coral_wall" else ""
+        return (f'<rect x="30" y="82" width="140" height="36" fill="#94a3b8" stroke="{INK}" stroke-width="6"/>'
+                f'<rect x="30" y="66" width="20" height="18" fill="#94a3b8" stroke="{INK}" stroke-width="4"/>'
+                f'<rect x="90" y="66" width="20" height="18" fill="#94a3b8" stroke="{INK}" stroke-width="4"/>'
+                f'<rect x="150" y="66" width="20" height="18" fill="#94a3b8" stroke="{INK}" stroke-width="4"/>' + dots)
+    if canonical in ("bridge", "stone_bridge", "wooden_bridge", "cloud_bridge"):
+        return (f'<rect x="24" y="84" width="152" height="32" fill="#94a3b8" stroke="{INK}" stroke-width="6"/>'
+                f'<line x1="24" y1="84" x2="176" y2="84" stroke="{INK}" stroke-width="4"/>'
+                f'<path d="M70,116 Q100,96 130,116" fill="none" stroke="{INK}" stroke-width="4"/>')
+    if canonical in ("golem", "robot", "monster", "dragon", "dinosaur"):
+        col = {"golem": "#78716c", "robot": "#b45309", "monster": "#312e81", "dragon": "#22c55e", "dinosaur": "#16a34a"}[canonical]
+        return (f'<ellipse cx="100" cy="104" rx="62" ry="40" fill="{col}" stroke="{INK}" stroke-width="6"/>'
+                f'<circle cx="148" cy="84" r="22" fill="{col}" stroke="{INK}" stroke-width="5"/>'
+                f'<circle cx="154" cy="80" r="5" fill="{INK}"/>')
+    if canonical in ("whale", "sky_whale"):
+        return (f'<ellipse cx="100" cy="100" rx="70" ry="28" fill="#38bdf8" stroke="{INK}" stroke-width="6"/>'
+                f'<polygon points="162,92 186,74 186,126 162,108" fill="#0284c7" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+                f'<circle cx="58" cy="94" r="5" fill="{INK}"/>')
+    if canonical == "herd":
+        return "".join(
+            f'<ellipse cx="{cx}" cy="{cy}" rx="20" ry="13" fill="#16a34a" stroke="{INK}" stroke-width="4"/>'
+            for cx, cy in ((100, 78), (62, 108), (138, 108), (76, 138), (124, 138)))
+    if canonical == "flock":
+        return "".join(
+            f'<path d="M{cx - 14},{cy} Q{cx},{cy - 10} {cx},{cy} Q{cx},{cy - 10} {cx + 14},{cy}" fill="none" stroke="{INK}" stroke-width="4" stroke-linecap="round"/>'
+            for cx, cy in ((100, 70), (62, 100), (138, 100), (76, 130), (124, 130)))
+    if canonical == "city":
+        grid = "".join(
+            f'<rect x="{46 + (i % 3) * 38}" y="{52 + (i // 3) * 38}" width="26" height="26" fill="#b45309" stroke="{INK}" stroke-width="3"/>'
+            for i in range(9))
+        return grid + f'<circle cx="100" cy="100" r="12" fill="#facc15" stroke="{INK}" stroke-width="3"/>'
+    if canonical in ("castle", "cloud_castle"):
+        return (f'<rect x="56" y="56" width="88" height="88" fill="#94a3b8" stroke="{INK}" stroke-width="6"/>'
+                f'<circle cx="56" cy="56" r="16" fill="#64748b" stroke="{INK}" stroke-width="4"/>'
+                f'<circle cx="144" cy="56" r="16" fill="#64748b" stroke="{INK}" stroke-width="4"/>'
+                f'<circle cx="56" cy="144" r="16" fill="#64748b" stroke="{INK}" stroke-width="4"/>'
+                f'<circle cx="144" cy="144" r="16" fill="#64748b" stroke="{INK}" stroke-width="4"/>'
+                f'<circle cx="100" cy="100" r="12" fill="#facc15" stroke="{INK}" stroke-width="3"/>')
+    if canonical == "coral":
+        return "".join(
+            f'<circle cx="{cx}" cy="{cy}" r="16" fill="{col}" stroke="{INK}" stroke-width="4"/>'
+            for (cx, cy), col in (((72, 84), "#ec4899"), ((128, 84), "#f97316"), ((100, 124), "#22c55e")))
+    if canonical == "volcano":
+        return (f'<circle cx="100" cy="100" r="56" fill="#57534e" stroke="{INK}" stroke-width="6"/>'
+                f'<circle cx="100" cy="100" r="20" fill="#f97316" stroke="{INK}" stroke-width="4"/>')
+    if canonical == "dome":
+        return (f'<circle cx="100" cy="100" r="56" fill="#bae6fd" stroke="{INK}" stroke-width="6"/>'
+                f'<rect x="80" y="84" width="40" height="32" fill="#78716c" stroke="{INK}" stroke-width="3"/>')
+    if canonical == "temple":
+        return (f'<rect x="48" y="60" width="104" height="80" fill="#e6be7a" stroke="{INK}" stroke-width="6"/>'
+                f'<line x1="72" y1="60" x2="72" y2="140" stroke="{INK}" stroke-width="4"/>'
+                f'<line x1="100" y1="60" x2="100" y2="140" stroke="{INK}" stroke-width="4"/>'
+                f'<line x1="128" y1="60" x2="128" y2="140" stroke="{INK}" stroke-width="4"/>')
+    if canonical == "egg":
+        return f'<ellipse cx="100" cy="100" rx="36" ry="48" fill="#fef3c7" stroke="{INK}" stroke-width="6"/>'
+    if canonical == "nest":
+        return (f'<circle cx="100" cy="100" r="48" fill="none" stroke="#92400e" stroke-width="14"/>'
+                f'<circle cx="84" cy="96" r="10" fill="#fef3c7" stroke="{INK}" stroke-width="3"/>'
+                f'<circle cx="112" cy="96" r="10" fill="#fef3c7" stroke="{INK}" stroke-width="3"/>'
+                f'<circle cx="98" cy="110" r="10" fill="#fef3c7" stroke="{INK}" stroke-width="3"/>')
+    if canonical == "pearl":
+        return (f'<circle cx="100" cy="100" r="34" fill="#fdf4ff" stroke="{INK}" stroke-width="6"/>'
+                f'<circle cx="88" cy="88" r="8" fill="#ffffff"/>')
+    if canonical == "airship":
+        return (f'<ellipse cx="100" cy="84" rx="58" ry="26" fill="#e2e8f0" stroke="{INK}" stroke-width="6"/>'
+                f'<rect x="80" y="118" width="40" height="22" rx="6" fill="#92400e" stroke="{INK}" stroke-width="4"/>')
+    if canonical == "pedestal":
+        return (f'<rect x="58" y="58" width="84" height="84" fill="#64748b" stroke="{INK}" stroke-width="6"/>'
+                f'<rect x="76" y="76" width="48" height="48" fill="#94a3b8" stroke="{INK}" stroke-width="4"/>')
+    if canonical == "jewel":
+        return (f'<polygon points="100,46 140,84 118,154 82,154 60,84" fill="#38bdf8" stroke="{INK}" stroke-width="6" stroke-linejoin="round"/>'
+                f'<polygon points="100,46 140,84 100,102 60,84" fill="#7dd3fc" stroke="{INK}" stroke-width="3"/>')
     return ""
 
 
@@ -537,6 +1141,10 @@ def plan_view_fragment_for_query(query: str, cx: float, cy: float, s: float) -> 
     geometric footprint symbol used for unmapped queries (the query
     is carried in ``data-plan-focal`` so the drawing is never silent),
     "none" only when no drawing is possible (never, currently).
+    NOTE (Fix-6 Stream B): the plan-view builder drops "generic"
+    results with a recorded note instead of drawing the placeholder
+    square on the map; this function's contract is unchanged so the
+    alg-B pin on it still holds.
     """
     canonical = canonical_query(query)
     if canonical:

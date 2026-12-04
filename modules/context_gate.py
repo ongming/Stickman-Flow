@@ -290,6 +290,18 @@ def classify_object(query_or_asset: str) -> frozenset:
             if f" {ph} " in padded or padded.strip() == ph:
                 kinds.add(kind)
                 break
+    # Fix-6 Stream B: a sky-modified object is a sky object only. The
+    # bare word inside the phrase ("whale" in "sky whale", "ship" in
+    # "flying ship") must not also add the "sea" kind, or the gate
+    # would demand water for a creature that lives in the sky (F3
+    # sky-whale shots were gated out of their own sky).
+    if "sky_object" in kinds:
+        kinds.discard("sea")
+    # A tower is a structure, not a wall hanging: "clock tower"
+    # must not inherit the wall kind from "clock" (a wall clock),
+    # or every clock tower outside an interior would be gated out.
+    if "tower" in q.split():
+        kinds.discard("wall")
     # Bare "earth" as a focal query names the planet (a globe icon).
     # "cracked earth" is ground debris, not a planet: the whole-word
     # check below must not fire on it, so only the exact query counts.
@@ -465,6 +477,26 @@ OBJECT_VOCABULARY: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("dome", ("dome", "mái vòm", "vòm")),
     ("tent", ("tent", "lều")),
     ("well", ("well", "giếng")),
+    # Fix-6 Stream B: concrete objects the narration names but no
+    # fragment/gate knew about, so they never took shape (tower,
+    # bridge, city, herd, whale, golem, monster, wall, pillar,
+    # chimney, temple, pedestal, jewel, dinosaur). Phrases are
+    # generic English/Vietnamese object words — never topic names.
+    # Single-token Vietnamese words that normalise to a bare letter
+    # are deliberately NOT listed (they would match any chunk).
+    ("whale", ("whale", "sky whale", "flying whale", "giant whale", "cá voi")),
+    ("golem", ("golem", "lava golem", "stone golem", "rock golem", "người đá")),
+    ("monster", ("monster", "lava monster", "sea monster", "machine monster", "quái vật", "quái thú")),
+    ("dinosaur", ("dinosaur", "dinosaurs", "t-rex", "trex", "khủng long")),
+    ("herd", ("herd", "pack", "bầy")),
+    ("flock", ("flock", "swarm")),
+    ("city", ("city", "town", "village", "thành phố", "thị trấn")),
+    ("wall", ("wall", "stone wall", "coral wall", "brick wall", "tường", "bức tường", "tường đá")),
+    ("pillar", ("pillar", "pillars", "column", "columns", "cột đá", "trụ đá")),
+    ("chimney", ("chimney", "smokestack", "ống khói")),
+    ("temple", ("temple", "shrine", "ngôi đền")),
+    ("pedestal", ("pedestal", "bệ đá", "bệ")),
+    ("jewel", ("jewel", "gem", "viên ngọc")),
 )
 
 # Described things that are places / surfaces / atmosphere, never focal
@@ -491,6 +523,13 @@ def match_described_objects(chunk: str) -> list[str]:
     One chunk can name two objects ("a desk with a burning candle"),
     so every whole-word vocabulary phrase in the chunk counts, in
     order of first appearance. An exact whole-chunk alias wins alone.
+
+    Two span rules keep one phrase from spawning two props (Fix-6
+    Stream B): a hit strictly contained in another hit's phrase is
+    dropped ("ghost ship" must not also yield "ship"), and a
+    single-word MATERIAL hit immediately before another object is a
+    modifier, not a second object ("stone bridge" is a bridge, not
+    a bridge plus a rock; the bridge fragment is stone already).
     """
     c = _norm(chunk)
     if not c:
@@ -499,21 +538,43 @@ def match_described_objects(chunk: str) -> list[str]:
         for ph in phrases:
             if _norm(ph) == c:
                 return [canonical]
+    tokens = c.split()
     padded = f" {c} "
-    hits: list[tuple[int, str]] = []
+    hits: list[tuple[int, int, int, str]] = []  # (start, end, -len, canonical)
     for canonical, phrases in OBJECT_VOCABULARY:
-        best: Optional[int] = None
+        best: Optional[tuple[int, int]] = None
         for ph in phrases:
             pos = padded.find(f" {_norm(ph)} ")
-            if pos >= 0 and (best is None or pos < best):
-                best = pos
+            if pos >= 0:
+                start = len(padded[:pos].split())
+                end = start + len(_norm(ph).split())
+                if best is None or (start, -end) < (best[0], -best[1]):
+                    best = (start, end)
         if best is not None:
-            hits.append((best, canonical))
+            hits.append((best[0], best[1], -(best[1] - best[0]), canonical))
     hits.sort()
+    kept: list[tuple[int, int, str]] = []
+    for start, end, _neglen, canonical in hits:
+        # Contained in a longer hit's span?
+        if any(os_ <= start and end <= oe and (os_, oe) != (start, end) for os_, oe, _c in kept):
+            continue
+        kept.append((start, end, canonical))
+    # Material modifier: single-token hit whose word is a material
+    # and which sits directly before another object's phrase.
+    _materials = {"stone", "stones", "rock", "rocks", "wood", "wooden",
+                  "iron", "brass", "gold", "golden", "coral", "cloud",
+                  "glass", "marble", "brick"}
     out: list[str] = []
-    for _, canonical in hits:
+    for i, (start, end, canonical) in enumerate(kept):
+        if end - start == 1 and tokens[start] in _materials:
+            if any(os_ == end for os_, _oe, _c in kept):
+                continue
         if canonical not in out:
             out.append(canonical)
+    # A group subsumes its member species in the same chunk: a herd
+    # of dinosaurs is one group prop, not a group plus one dinosaur.
+    if "herd" in out or "flock" in out:
+        out = [c for c in out if c not in ("dinosaur", "fish")]
     return out
 
 

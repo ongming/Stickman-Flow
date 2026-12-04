@@ -108,7 +108,11 @@ def _detect_lighting_mood(scene: Optional[dict], theme: str) -> str:
             return "morning_sun"
         if has_kw(text, ("neon", "cyber", "cyberpunk", "hologram", "club", "arcade", "rực rỡ")):
             return "cyber_neon"
-        if has_kw(text, ("morning", "tomorrow morning", "woke up", "sunrise", "daylight", "buổi sáng", "sáng mai", "ban ngày", "thức dậy", "dawn", "bình minh")):
+        if has_kw(text, ("morning", "tomorrow morning", "woke up", "sunrise", "daylight", "buổi sáng", "sáng mai", "ban ngày", "thức dậy", "dawn", "bình minh")) and not has_kw(text, ("red dawn", "bình minh đỏ", "red sunrise", "crimson dawn")):
+            # Fix-6 Stream B: a RED dawn ("red dawn sky", "bình minh
+            # đỏ") is not a bright day — it must fall through to the
+            # lava/emergency branch below, or a volcano shot gets a
+            # blue daytime sky that kills its red light (F2 S10).
             return "day_sunny"
         # QA Round 1: an explicit bright-day cue in the background wins
         # over a "night" word in the narration's tense ("sau một đêm" =
@@ -457,6 +461,25 @@ def _svg_sky_v2(mood: str, rng: random.Random, floor_y: int = 1450, theme: Optio
     # existing pins are unchanged.
     _celestial = str(theme or "").strip().lower() not in _NO_OPEN_SKY_THEMES
     top, mid, bot, is_dark = _sky_palette(mood)
+    # Fix-6 Stream B: a fully-submerged camera has no sky at all. The
+    # old code suppressed only the discs, so clouds (day_sunny),
+    # stars (starry_night) and lightning (storm_overcast) still
+    # painted over the seabed. Underwater, every mood paints the
+    # same water column — gradient + god rays + bubbles — tinted by
+    # the mood palette, with no cloud/star/bolt of any other family.
+    if str(theme or "").strip().lower() == "underwater_ocean":
+        rays = "".join(
+            f'<polygon points="{rx - 60},0 {rx + 60},0 {rx + 190},{floor_y} {rx - 130},{floor_y}" fill="#bae6fd" fill-opacity="0.10"/>'
+            for rx in (240, 620, 900))
+        bubbles = "".join(
+            f'<circle cx="{rng.randint(60, 1020)}" cy="{rng.randint(80, floor_y - 60)}" r="{rng.randint(3, 10)}" fill="#e0f2fe" fill-opacity="0.30" stroke="#bae6fd" stroke-width="1.5"/>'
+            for _ in range(16))
+        motes = "".join(
+            f'<circle cx="{rng.randint(30, 1050)}" cy="{rng.randint(40, floor_y - 40)}" r="2.5" fill="#e0f2fe" fill-opacity="0.35"/>'
+            for _ in range(24))
+        return (f'<g data-water-column="underwater_ocean">'
+                f'<rect x="0" y="0" width="1080" height="{floor_y}" fill="url(#skyG)"/>'
+                f"{rays}{bubbles}{motes}</g>")
     out = [
         f'<rect x="0" y="0" width="1080" height="{floor_y}" fill="url(#skyG)"/>',
     ]
@@ -2837,6 +2860,37 @@ def _build_plan_view_svg(scene: dict, theme: str, mood: str, rng: random.Random)
         except Exception:
             _recipe = None
     _arch_skipped: list[str] = []
+    # Fix-6 Stream B: one emit rule for both branches below. A focal
+    # prop with no flat glyph ("generic" source) is DROPPED with a
+    # recorded note — a dashed square on a map is an indeterminate
+    # placeholder, and the task requires dropping over drawing it.
+    # The registry function's own contract is unchanged (alg-B pin).
+    # A flat asset whose canonical was already emitted as a recipe
+    # prop is the SAME object (both derive from bg_description), so
+    # the flat copy is dropped instead of drawing the object twice.
+    _emitted_canonicals: set[str] = set()
+
+    def _emit_plan_prop(_fp: dict) -> None:
+        _q = str(_fp.get("query") or "").strip()
+        if not _q:
+            return
+        _slot = str(_fp.get("slot") or "right_floor")
+        _px_n, _py_n = _slot_xy(_slot, 1460)
+        try:
+            _sc = max(0.5, min(2.6, float(_fp.get("scale") or 1.15)))
+        except (TypeError, ValueError):
+            _sc = 1.15
+        _frag, _src = _plan_focal(_q, _px_n * 1080.0, _py_n * 1920.0, (210.0 * _sc) / 200.0)
+        if _src == "generic":
+            plan_notes.append(f"plan_view_dropped:{_q}:no_flat_fragment")
+        elif _frag:
+            parts.append(_frag)
+            try:
+                from modules.focal_registry import canonical_query as _canon_q
+                _emitted_canonicals.add(_canon_q(_q))
+            except Exception:
+                pass
+
     if isinstance(_recipe, dict) and _recipe:
         _arch_skipped = [str(m) for m in (_recipe.get("arch_modules") or [])]
         if _arch_skipped:
@@ -2847,20 +2901,23 @@ def _build_plan_view_svg(scene: dict, theme: str, mood: str, rng: random.Random)
             _rc_eff, _rc_reasons = _reconcile(_recipe, scene)
             plan_notes.extend(f"recipe_bg:{r}" for r in _rc_reasons)
             for _fp in (_rc_eff.get("focal_props") or [])[:4]:
-                if not isinstance(_fp, dict):
-                    continue
-                _q = str(_fp.get("query") or "").strip()
-                if not _q:
-                    continue
-                _slot = str(_fp.get("slot") or "right_floor")
-                _px_n, _py_n = _slot_xy(_slot, 1460)
-                try:
-                    _sc = max(0.5, min(2.6, float(_fp.get("scale") or 1.15)))
-                except (TypeError, ValueError):
-                    _sc = 1.15
-                _frag, _src = _plan_focal(_q, _px_n * 1080.0, _py_n * 1920.0, (210.0 * _sc) / 200.0)
-                if _frag:
-                    parts.append(_frag)
+                if isinstance(_fp, dict):
+                    _emit_plan_prop(_fp)
+        except Exception:
+            pass
+    else:
+        # No recipe at all (and offline inference returned nothing):
+        # the SAME shared helper as the recipe branch, so
+        # bg_description objects still become flat glyphs on the map
+        # instead of the map staying empty (F1/F2 plan-view cities).
+        try:
+            from modules.world_composer import _resolve_prop_slot_xy as _slot_xy, focal_props_for_description as _fpd
+            from modules.focal_registry import plan_view_fragment_for_query as _plan_focal
+            _props, _fpd_reasons = _fpd(scene)
+            plan_notes.extend(f"recipe_bg:{r}" for r in _fpd_reasons)
+            for _fp in _props[:4]:
+                if isinstance(_fp, dict):
+                    _emit_plan_prop(_fp)
         except Exception:
             pass
     _flat_items = scene.get("_plan_view_flat_assets")
@@ -2892,8 +2949,18 @@ def _build_plan_view_svg(scene: dict, theme: str, mood: str, rng: random.Random)
                     if _frag2:
                         parts.append(_frag2)
                 else:
+                    try:
+                        from modules.focal_registry import canonical_query as _canon_q2
+                        _dup_canon = _canon_q2(str(_it.get("plan_key") or ""))
+                    except Exception:
+                        _dup_canon = ""
+                    if _dup_canon and _dup_canon in _emitted_canonicals:
+                        plan_notes.append(f"plan_view_dropped:{_it.get('plan_key')}:dup_of_recipe_prop")
+                        continue
                     _frag2, _src2 = _plan_focal2(str(_it.get("plan_key") or ""), _cx, _cy, 1.05 * _sm)
-                    if _frag2:
+                    if _src2 == "generic":
+                        plan_notes.append(f"plan_view_dropped:{_it.get('plan_key')}:no_flat_fragment")
+                    elif _frag2:
                         parts.append(_frag2)
         except Exception:
             pass
@@ -2961,6 +3028,66 @@ def _build_plan_view_svg(scene: dict, theme: str, mood: str, rng: random.Random)
                 '<ellipse cx="540" cy="960" rx="190" ry="150" fill="#4ade80" fill-opacity="0.3"/>'
                 '</g>')
     return _svg_wrap("", "\n".join(parts))
+
+
+def _bg_object_overlay(scene: dict, floor_y: int = 1460) -> str:
+    """Midground objects from bg_description for no-recipe backdrops.
+
+    Fix-6 Stream B: shots with no world_recipe (preset painter /
+    shot-intent hero) used to skip reconcile entirely, so the objects
+    named in bg_description never took shape. This runs the SAME
+    shared helper the recipe path uses
+    (``focal_props_for_description``) and draws the props behind the
+    hero at their reconcile slots. A prop that duplicates the hero
+    is suppressed with a reason (the render-time dedup decision);
+    a prop no fragment or Iconify icon can draw is dropped with a
+    reason instead of an indeterminate placeholder square. Reasons
+    ride in ``data-bg-object-notes`` so QA extraction can see them
+    without mutating the scene.
+    """
+    bg = str(scene.get("bg_description") or "").strip()
+    if not bg:
+        return ""
+    try:
+        from modules.world_composer import focal_props_for_description as _fpd, _resolve_prop_slot_xy as _slot_xy
+        from modules.focal_registry import canonical_query as _cq, resolve_focal_fragment as _rff
+        props, reasons = _fpd(scene)
+    except Exception:
+        return ""
+    intent = scene.get("shot_intent") if isinstance(scene.get("shot_intent"), dict) else {}
+    hero_prop = str(intent.get("hero_prop") or "")
+    decision = _dedup_decision(hero_prop, str(intent.get("subject") or ""), list(intent.get("fx") or []))
+    drawn: list[str] = []
+    queries: list[str] = []
+    for fp in props[:4]:
+        if not isinstance(fp, dict):
+            continue
+        q = str(fp.get("query") or "").strip()
+        if not q:
+            continue
+        if decision and _focal_suppressed(fp, decision):
+            reasons.append(f"bg_object_hero_dup:{q}")
+            continue
+        if hero_prop and _cq(q) and _cq(q) == _cq(hero_prop):
+            reasons.append(f"bg_object_hero_dup:{q}")
+            continue
+        slot_name = str(fp.get("slot") or "right_floor")
+        px, py = _slot_xy(slot_name, floor_y)
+        try:
+            sc_f = max(0.5, min(2.6, float(fp.get("scale") or 1.15)))
+        except (TypeError, ValueError):
+            sc_f = 1.15
+        g_xml, _src = _rff(q, px, py, size_px=210.0 * sc_f, flip_x=bool(fp.get("flip_x", False)))
+        if g_xml:
+            drawn.append(g_xml)
+            queries.append(q)
+        else:
+            reasons.append(f"bg_object_undrawn:{q}:no_fragment_or_iconify")
+    if not drawn and not reasons:
+        return ""
+    notes = f' data-bg-object-notes="{xml_esc(" | ".join(reasons))}"' if reasons else ""
+    inner = "\n".join(drawn)
+    return (f'<g data-bg-objects="{xml_esc(", ".join(queries))}"{notes}>\n{inner}\n</g>')
 
 
 def _build_recipe_hero_overlay(scene: dict, base_svg: str, mood: str, rng: random.Random) -> str:
@@ -3098,6 +3225,11 @@ def _build_shot_intent_svg(scene: dict, theme: str, mood: str, rng: random.Rando
         ground_col = "#e7c27a" if theme == "nature_park" else ("#78716c" if theme == "steampunk_city" else ("#1e293b" if is_dark else "#94a3b8"))
         parts.append(f'<rect x="0" y="{floor_y}" width="1080" height="{1920 - floor_y}" fill="{ground_col}" stroke="{INK}" stroke-width="6"/>')
         parts.append(f'<line x1="0" y1="{floor_y}" x2="1080" y2="{floor_y}" stroke="{INK}" stroke-width="6"/>')
+        # Fix-6 Stream B: bg_description objects on the no-recipe
+        # path, behind the hero, via the shared reconcile helper.
+        _bg_ov = _bg_object_overlay(scene, floor_y)
+        if _bg_ov:
+            parts.append(_bg_ov)
 
     # Architecture (Stream B): fog, flash, closeup dim, veil + rim and
     # pre-hero green glow are emitted by the single _atmosphere_layer
@@ -3161,6 +3293,31 @@ def build_scene_svg(scene: Optional[dict], theme: str) -> str:
     _, seed = _resolve_layout_and_seed(scene)
     rng = random.Random(seed)
     svg_text = _build_scene_svg_core(scene, theme)
+    # Fix-6 Stream B: when the core took the generic preset painter
+    # (no recipe, no scene graph, no hero, and no auto-inferred
+    # recipe), bg_description objects still have to take shape. The
+    # overlay goes under any fx overlay below and under the actor
+    # (drawn later by the raster stage). Recipe / graph / hero /
+    # top-down paths are excluded: they already carry their objects
+    # through reconcile, the graph compiler, the hero builder, or
+    # the plan-view compiler, so nothing is drawn twice.
+    if scene:
+        _intent = scene.get("shot_intent") if isinstance(scene.get("shot_intent"), dict) else {}
+        _recipe = scene.get("world_recipe")
+        _has_recipe = isinstance(_recipe, dict) and bool(_recipe.get("shell") or _recipe.get("arch_modules"))
+        _graph = scene.get("scene_graph")
+        _has_graph = isinstance(_graph, dict) and _graph.get("mode") == "custom_scene_graph"
+        if (not _has_recipe and not _has_graph and not _intent.get("hero_prop")
+                and not _is_top_down_scene(scene)):
+            from modules.world_composer import infer_offline_world_recipe as _infer_rc
+            if not _infer_rc(scene, str(scene.get("_topic") or "")):
+                _ov = _bg_object_overlay(scene, 1460)
+                if _ov:
+                    _vig = '<rect x="0" y="0" width="1080" height="1920" fill="url(#vignetteGrad)"/>'
+                    if _vig in svg_text:
+                        svg_text = svg_text.replace(_vig, _ov + "\n" + _vig, 1)
+                    elif "</svg>" in svg_text:
+                        svg_text = svg_text.replace("</svg>", _ov + "\n</svg>", 1)
     # QA Round 1: _build_scene_svg_core overlays the shot-intent hero/fx
     # in the explicit-recipe, auto-recipe, and hero branches — but when
     # NO recipe exists at all (infer_offline_world_recipe returns None
@@ -3583,17 +3740,19 @@ def _build_scene_svg_core(scene: Optional[dict], theme: str) -> str:
               <circle cx="895" cy="1190" r="22" fill="#22d3ee" stroke="{INK}" stroke-width="4"/>
             '''
         else:
-            # Layout D: Crystal Lake Cross-Section (Sky & distant mountain shoreline at top + Deep Lakebed below)
+            # Layout D: deep-water cross-section seen FROM BELOW the
+            # surface. Fix-6 Stream B: the old layout painted a sky
+            # gradient + mountain triangles at the top of the frame —
+            # sky and mountains under the sea (F1 S08). A submerged
+            # camera never sees sky: the top band is the water
+            # surface seen from below (shimmer line) over a distant
+            # submerged ridge, in the same water gradient.
             defs = '<linearGradient id="ocG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#0ea5e9"/><stop offset="55%" stop-color="#0369a1"/><stop offset="100%" stop-color="#082f49"/></linearGradient>'
-            sky_top, sky_mid, sky_bot, _ = _sky_palette(mood)
-            defs += f'<linearGradient id="lkSky" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="{sky_top}"/><stop offset="100%" stop-color="{sky_bot}"/></linearGradient>'
             body = f'''
-              <rect x="0" y="0" width="1080" height="440" fill="url(#lkSky)"/>
-              <polygon points="0,440 240,250 480,440" fill="#475569" stroke="{INK}" stroke-width="4"/>
-              <polygon points="320,440 620,210 920,440" fill="#64748b" stroke="{INK}" stroke-width="4"/>
-              <polygon points="740,440 960,275 1080,440" fill="#475569" stroke="{INK}" stroke-width="4"/>
-              <rect x="0" y="425" width="1080" height="1495" fill="url(#ocG)"/>
-              <path d="M0,425 Q180,395 360,425 T720,425 T1080,425" fill="none" stroke="#e0f2fe" stroke-width="7"/>
+              <rect x="0" y="0" width="1080" height="1920" fill="url(#ocG)"/>
+              <path d="M0,60 Q180,30 360,60 T720,60 T1080,60" fill="none" stroke="#e0f2fe" stroke-width="7" stroke-opacity="0.7"/>
+              <path d="M0,96 Q240,66 480,96 T1080,88" fill="none" stroke="#bae6fd" stroke-width="4" stroke-opacity="0.4"/>
+              <path d="M0,440 Q260,360 540,430 T1080,410 L1080,460 L0,460 Z" fill="#0c4a6e" fill-opacity="0.6"/>
               <polygon points="220,425 460,425 600,1480 120,1480" fill="#bae6fd" fill-opacity="0.14"/>
               <path d="M0,1480 Q320,1425 620,1480 T1080,1460 L1080,1920 L0,1920 Z" fill="#b45309" stroke="{INK}" stroke-width="5"/>
               <ellipse cx="210" cy="1490" rx="95" ry="44" fill="#475569" stroke="{INK}" stroke-width="4.5"/>

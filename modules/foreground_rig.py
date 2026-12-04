@@ -139,24 +139,68 @@ def resolve_fg_container(scene: dict) -> str:
 def resolve_water_level(scene: dict, fg_container: str) -> str:
     explicit = str(scene.get("water_level") or "auto").strip().lower()
     if explicit in WATER_LEVELS and explicit != "auto":
-        return explicit
-    theme = str(scene.get("world_theme") or "").lower()
-    text = f"{scene.get('bg_description', '')} {scene.get('narration', '')}".lower()
-    recipe = scene.get("world_recipe") if isinstance(scene.get("world_recipe"), dict) else {}
-    is_ship_deck = (recipe.get("shell") == "elevated_deck") or has_kw(text, ("ship", "pirate", "deck", "ghost ship", "sail", "tàu ma", "thuyền trưởng", "mũi tàu"))
-    if is_ship_deck and not has_kw(text, ("underwater", "submerged", "sinking", "dưới nước", "đáy biển", "chìm")):
+        level = explicit
+    else:
+        theme = str(scene.get("world_theme") or "").lower()
+        text = f"{scene.get('bg_description', '')} {scene.get('narration', '')}".lower()
+        recipe = scene.get("world_recipe") if isinstance(scene.get("world_recipe"), dict) else {}
+        is_ship_deck = (recipe.get("shell") == "elevated_deck") or has_kw(text, ("ship", "pirate", "deck", "ghost ship", "sail", "tàu ma", "thuyền trưởng", "mũi tàu"))
+        if is_ship_deck and not has_kw(text, ("underwater", "submerged", "sinking", "dưới nước", "đáy biển", "chìm")):
+            return "none"
+        # Fix-6 Stream B: "lặn" alone is NOT submersion evidence —
+        # "mặt trời lặn" (the setting sun) used to flood every sunset
+        # shot with a full_submerged wash (F3/F4/F5 S10). It counts
+        # only outside a sunset context.
+        _is_sunset = has_kw(text, ("mặt trời lặn", "hoàng hôn", "sunset", "setting sun", "chiều tà"))
+        _submerged = has_kw(text, ("underwater", "submerged", "bottom of", "lakebed", "seabed",
+                                   "dưới nước", "đáy hồ", "đáy biển")) or (
+            has_kw(text, ("lặn",)) and not _is_sunset)
+        if theme == "underwater_ocean" or _submerged:
+            level = "full_submerged"
+        elif theme == "swimming_pool":
+            level = "chest"
+        elif theme == "flooded_room":
+            level = "waist"
+        elif fg_container in ("bathtub", "pool_edge", "glass_tank"):
+            level = "chest"
+        elif has_kw(text, ("soak", "soaking", "waist-deep", "chest-deep", "flood", "flooded", "ngâm mình", "ngâm nước", "ngập nước")):
+            level = "chest"
+        else:
+            return "none"
+    # Fix-6 Stream B: theme-family gate on EVERY level, explicit ones
+    # included. A scene whose family + bg carry no water evidence must
+    # never wear another family's water overlay — one scene cannot
+    # have the sky of one family and the water wash of another.
+    if level != "none" and not _water_level_allowed(scene, fg_container, level):
+        if isinstance(scene, dict) and not scene.get("_water_level_gated"):
+            scene["_water_level_gated"] = f"water_level:{level}->none:family_gate"
         return "none"
-    if theme == "underwater_ocean" or has_kw(text, ("underwater", "submerged", "bottom of", "lakebed", "seabed", "dưới nước", "đáy hồ", "đáy biển", "lặn")):
-        return "full_submerged"
-    if theme == "swimming_pool":
-        return "chest"
-    if theme == "flooded_room":
-        return "waist"
-    if fg_container in ("bathtub", "pool_edge", "glass_tank"):
-        return "chest"
-    if has_kw(text, ("soak", "soaking", "waist-deep", "chest-deep", "flood", "flooded", "ngâm mình", "ngâm nước", "ngập nước")):
-        return "chest"
-    return "none"
+    return level
+
+
+def _water_level_allowed(scene: dict, fg_container: str, level: str) -> bool:
+    """Water overlay licence: water/coastal family, a water container,
+    water place evidence, or immersion wording in bg/narration."""
+    try:
+        from modules.context_gate import location_evidence, theme_family_for_scene
+    except Exception:
+        return True
+    theme = str(scene.get("world_theme") or "").lower()
+    fam = theme_family_for_scene(scene, theme)
+    if fam in ("water", "coastal"):
+        return True
+    if theme in ("swimming_pool", "flooded_room", "bathroom_bathtub"):
+        return True
+    if str(fg_container or "").lower() in ("bathtub", "glass_tank", "pool_edge"):
+        return True
+    try:
+        if location_evidence(scene, fam)["has_water"]:
+            return True
+    except Exception:
+        pass
+    text = f"{scene.get('bg_description', '')} {scene.get('narration', '')}".lower()
+    return has_kw(text, ("soak", "soaking", "swim", "swimming", "flood", "flooded",
+                         "bath", "bơi", "tắm", "ngâm", "ngập", "pool", "hồ bơi"))
 
 
 def resolve_liquid_style(scene: dict) -> str:

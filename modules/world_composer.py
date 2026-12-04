@@ -370,7 +370,7 @@ def _resolve_prop_slot_xy(slot: str, hy: int) -> tuple[float, float]:
 _LEADING_ADJECTIVES = (
     "a", "an", "the", "some", "several", "two", "three", "four", "five",
     "many", "scattered", "old", "broken", "giant", "huge", "massive",
-    "dark", "wooden", "iron", "golden", "glowing", "fiery", "ancient",
+    "dark", "iron", "golden", "glowing", "fiery", "ancient",
     "weathered", "towering", "shimmering", "rough", "jagged", "tall",
     "small", "big", "empty", "abandoned", "rusty", "dusty", "mossy",
     "porous", "flickering", "burning", "churning", "swirling",
@@ -384,16 +384,34 @@ _CHUNK_VERBS = frozenset({
 })
 
 # Described things the painters already draw (horizon / sky / shell),
-# so they must never become focal props of their own.
+# so they must never become focal props of their own. NOTE (Fix-6
+# Stream B): "castle" was removed — no painter draws a castle, so a
+# described castle vanished entirely; it now has a hand-drawn
+# fragment and is a focal prop like any other concrete object.
 _NON_FOCAL_CANONICALS = frozenset({
-    "castle", "cave", "tree", "mountain", "river", "star", "moon",
+    "cave", "tree", "mountain", "river", "star", "moon",
     "sun", "cloud",
+})
+
+# Words that name an effect / atmosphere, not a drawable object.
+# The raw-noun fallback in extract_bg_objects must never turn them
+# into props: "rings spreading" is a water effect, not a thing, and
+# it used to reach the plan view as a dashed placeholder square.
+_EFFECT_WORDS = frozenset({
+    "spreading", "rising", "falling", "swirling", "pulsing",
+    "shimmering", "rippling", "waves", "wave", "ring", "rings",
+    "glow", "glowing", "light", "lights", "shadow", "shadows",
+    "mist", "fog", "dust", "smoke", "flare", "flares", "spark",
+    "sparks", "ripple", "ripples", "beam", "beams", "ray", "rays",
+    "haze", "steam", "bubbles", "bubble", "embers", "ash",
+    "sunlight", "sunbeam", "sunbeams", "moonlight", "starlight",
 })
 
 # Arch modules / horizons that already draw a described object.
 _ARCH_COVERAGE = {
     "ship_mast_sail": {"ship", "ghost_ship"},
     "bookshelves": {"bookshelf", "book"},
+    "columns_pillars": {"pillar"},
 }
 _HORIZON_COVERAGE = {
     "starfield_planet": {"planet", "star"},
@@ -401,6 +419,7 @@ _HORIZON_COVERAGE = {
     "mountain_peaks": {"mountain"},
     "dense_forest": {"tree"},
     "storm_clouds": {"cloud"},
+    "city_skyline": {"city"},
 }
 
 
@@ -415,9 +434,23 @@ def _clean_bg_chunk(chunk: str) -> str:
                 c = c[len(adj) + 1:].strip()
                 changed = True
                 break
-    m = re.search(r"\s+(on|in|under|behind|near|beside|above|below|against|around|across|through|within)\s+", c)
-    if m:
+    # Location tails ("a chest on the floor") are cut at the first
+    # preposition. "of" is special: cut only when the head before it
+    # already names an object ("tower of stone" -> tower; "herd of
+    # dinosaurs" -> herd). When it does not ("silhouette of a cloud
+    # dragon", "school of fish"), the object lives AFTER "of" and
+    # cutting would lose it — keep scanning for a later preposition
+    # instead. A "full of" head keeps both sides (a chest full of
+    # coins is two objects).
+    for m in re.finditer(r"\s+(on|in|under|behind|near|beside|above|below|against|around|across|through|within|of)\s+", c):
+        if m.group(1) == "of":
+            head = c[:m.start()].strip()
+            if "full" in head.split():
+                continue
+            if not match_described_objects(head):
+                continue
         c = c[:m.start()].strip()
+        break
     return c
 
 
@@ -456,6 +489,31 @@ def extract_bg_objects(bg_description: str) -> list[dict]:
                     continue
                 canonicals = match_described_objects(cleaned)
                 if canonicals:
+                    # Fix-6 Stream B: a two-word phrase that names ONE
+                    # registry fragment ("clock tower", "stone bridge",
+                    # "cloud castle") is one object, not two props.
+                    # A pair counts only when it canonicalises to
+                    # something neither word names alone.
+                    from modules.focal_registry import canonical_query as _cq2
+                    _words = cleaned.split()
+                    _pairs: list[tuple[int, str]] = []
+                    _covered: set[str] = set()
+                    for _i in range(len(_words) - 1):
+                        _pair = f"{_words[_i]} {_words[_i + 1]}"
+                        _pc = _cq2(_pair)
+                        if _pc and _pc != _cq2(_words[_i]) and _pc != _cq2(_words[_i + 1]):
+                            _pairs.append((_i, _pc))
+                            _covered.update(_words[_i:_i + 2])
+                    _merged: list[str] = [pc for _i, pc in _pairs]
+                    for canonical in canonicals:
+                        _qw = canonical.replace("_", " ").split()
+                        if _qw and all(w in _covered for w in _qw):
+                            continue
+                        _merged.append(canonical)
+                    canonicals = []
+                    for _c in _merged:
+                        if _c not in canonicals:
+                            canonicals.append(_c)
                     for canonical in canonicals:
                         key: tuple = ("c", canonical)
                         if key in seen:
@@ -466,6 +524,8 @@ def extract_bg_objects(bg_description: str) -> list[dict]:
                     continue
                 words = cleaned.split()
                 if len(words) > 3 or any(w in _CHUNK_VERBS for w in words):
+                    continue
+                if any(w in _EFFECT_WORDS or w.rstrip("s") in _EFFECT_WORDS for w in words):
                     continue
                 if any(w in NON_FOCAL_WORDS or w.rstrip("s") in NON_FOCAL_WORDS for w in words):
                     continue
@@ -478,6 +538,171 @@ def extract_bg_objects(bg_description: str) -> list[dict]:
                 seen.add(key)
                 objects.append({"query": raw, "canonical": None, "layer": layer, "mapped": False})
     return objects
+
+
+def _bg_names_interior(bg: str) -> bool:
+    return bool(re.search(
+        r"\b(interior|inside|indoors|indoor|room|hall|chamber|vault|corridor|phòng|bên trong|trong nhà|sảnh)\b",
+        str(bg or ""), flags=re.IGNORECASE))
+
+
+def _bg_names_outdoor(bg: str) -> bool:
+    return bool(re.search(
+        r"\b(storm|cloud|clouds|sky|sun|moon|star|stars|outdoor|outside|thunder|lightning|bầu trời|mây|ngoài trời|ánh nắng|giông|bão)\b",
+        str(bg or ""), flags=re.IGNORECASE))
+
+
+# ── Fix-6 Stream B: recipe geometry repair ────────────────────────────────
+# A ready-made recipe (LLM / offline blueprint) can carry a shell, sky,
+# horizon or floor that contradicts the shot's own theme family +
+# bg_description (an interior stone room for an outdoor storm-cloud
+# shot, an underwater wash over a sunset sky). The gate below repairs
+# the geometry to the family's evidence and records every repair in
+# ``reasons``. Rules are evidence-gated, never topic-gated: a repair
+# fires only when the theme family and the bg_description agree
+# against the recipe, so a deliberate interior shot keeps its room.
+
+_INTERIOR_SHELLS = ("interior_room", "corridor")
+_OUTDOOR_FAMILIES = frozenset({"sky", "water", "lava", "forest", "city", "desert", "ruins", "coastal", "space"})
+_WALL_BOUND_ARCH = frozenset({
+    "arched_window", "torches_sconces", "chandelier", "bookshelves",
+    "lab_screens", "vanity_mirror_crimson", "cobwebs", "bricked_door",
+    "modern_window", "wooden_stairs",
+})
+_SKY_GROUP = {
+    "day_sunny": "day", "morning_sun": "day",
+    "starry_night": "night", "backlit_nightmare": "night", "3am_dark": "night",
+    "storm_overcast": "storm", "golden_sunset": "sunset",
+    "red_emergency": "red", "cyber_neon": "neon",
+}
+_MOOD_TO_SKY = {
+    "day_sunny": "day_sunny", "morning_sun": "day_sunny",
+    "starry_night": "starry_night", "backlit_nightmare": "starry_night",
+    "3am_dark": "starry_night", "storm_overcast": "storm_overcast",
+    "golden_sunset": "golden_sunset", "red_emergency": "red_emergency",
+    "cyber_neon": "cyber_neon",
+}
+_BG_SKY_PHRASES = (
+    ("storm", ("storm", "thunder", "overcast", "bão", "giông", "mưa bão")),
+    ("night", ("starry", "stars", "milky way", "midnight", "moonlit", "ngàn sao", "nửa đêm", "trăng")),
+    ("sunset", ("sunset", "setting sun", "golden hour", "dusk", "hoàng hôn", "chiều tà", "mặt trời lặn")),
+    ("day", ("bright sunlight", "sunlight", "scorching sun", "midday", "daylight", "blue sky", "nắng gắt", "giữa trưa", "ban ngày")),
+    ("red", ("red dawn", "red glow", "lava glow", "ember sky", "bình minh đỏ", "ánh đỏ", "lava", "magma", "dung nham", "núi lửa")),
+    ("neon", ("neon", "cyber", "hologram")),
+)
+_HORIZON_FAMILIES = {
+    "starfield_planet": {"space"},
+    "ocean_waves": {"water", "coastal", "sky", "generic"},
+    "mountain_peaks": {"forest", "city", "ruins", "desert", "ice", "lava", "sky", "generic", "coastal"},
+    "dense_forest": {"forest", "generic", "ruins"},
+    "desert_dunes": {"desert", "generic"},
+    "city_skyline": {"city", "ruins", "generic", "coastal"},
+    "volcano_crater": {"lava", "generic"},
+    "storm_clouds": {"sky", "water", "coastal", "lava", "ice", "desert", "forest", "city", "ruins", "generic"},
+    "sunset_hills": {"sky", "forest", "city", "ruins", "desert", "generic", "coastal"},
+}
+_HORIZON_BG_PHRASES = {
+    "starfield_planet": ("planet", "starfield", "outer space", "vũ trụ"),
+    "ocean_waves": ("ocean", "sea", "waves", "biển", "sóng", "island", "isle", "đảo", "shore", "beach", "coast", "bờ biển"),
+    "mountain_peaks": ("mountain", "peak", "núi"),
+    "dense_forest": ("forest", "jungle", "rừng"),
+    "desert_dunes": ("desert", "dune", "sa mạc"),
+    "city_skyline": ("city", "skyline", "thành phố"),
+    "volcano_crater": ("volcano", "crater", "núi lửa"),
+    "storm_clouds": ("storm", "cloud", "bão", "mây"),
+    "sunset_hills": ("sunset", "hill", "hoàng hôn"),
+}
+_FLOOR_DEFAULTS = {
+    "city": "asphalt_road", "ruins": "stone_brick", "forest": "grass_earth",
+    "desert": "sand_dune", "ice": "snow_ice", "sky": "clouds_floor",
+    "interior": "wood_planks", "generic": "asphalt_road", "space": "concrete",
+    "lava": "stone_brick", "underground": "stone_brick",
+    "water": "water_surface", "coastal": "sand_dune", "void": "concrete",
+    "anatomical": "flesh_tissue",
+}
+
+
+def _repair_recipe_geometry(rc: dict, scene: dict, theme: str, reasons: list[str]) -> None:
+    """Repair shell/sky/horizon/floor contradicting family + bg.
+
+    Mutates the reconcile-owned copy ``rc`` in place and appends
+    ``recipe_repaired:<field>:<old>-><new>:<why>`` reasons. Pure with
+    respect to the caller: ``rc`` is reconcile's own copy. Idempotent:
+    re-reconciling a repaired recipe repairs nothing further.
+    """
+    from modules.context_gate import location_evidence, theme_family_for_scene
+    bg = str(scene.get("bg_description") or "")
+    if not (theme or bg):
+        return
+    fam = theme_family_for_scene(scene, theme)
+    # 1. An interior shell for an outdoor family (and no interior
+    #    wording in the bg) is a stray recipe: open it up and drop
+    #    the wall-bound architecture that only made sense indoors.
+    #    The flip needs POSITIVE outdoor evidence in the bg, not
+    #    merely the absence of interior wording — with no bg at all
+    #    there is no evidence to contradict the recipe, and the
+    #    recipe stands (this keeps stripped/evidence-free renders
+    #    stable, as the QA harnesses require).
+    shell = str(rc.get("shell") or "outdoor_open").lower()
+    if (shell in _INTERIOR_SHELLS and fam in _OUTDOOR_FAMILIES
+            and _bg_names_outdoor(bg) and not _bg_names_interior(bg)):
+        rc["shell"] = "outdoor_open"
+        reasons.append(f"recipe_repaired:shell:{shell}->outdoor_open:family={fam}")
+        wall_mat = str(rc.get("wall_mat") or "").lower()
+        if wall_mat and wall_mat != "none":
+            rc["wall_mat"] = "none"
+            reasons.append(f"recipe_repaired:wall_mat:{wall_mat}->none:interior_shell_dropped")
+        arch = [str(m) for m in (rc.get("arch_modules") or [])]
+        kept_arch = [m for m in arch if m not in _WALL_BOUND_ARCH]
+        for m in arch:
+            if m in _WALL_BOUND_ARCH:
+                reasons.append(f"recipe_repaired:arch_dropped:{m}:interior_shell_dropped")
+        rc["arch_modules"] = kept_arch
+    # 2. Sky: repair only when the lighting mood and the bg agree
+    #    with each other and both disagree with the recipe sky.
+    sky = str(rc.get("sky") or "").lower()
+    if sky:
+        mood = str(scene.get("lighting_mood") or "auto").lower()
+        mood_group = _SKY_GROUP.get(mood)
+        bg_low = bg.lower()
+        bg_groups = {g for g, phrases in _BG_SKY_PHRASES if any(p in bg_low for p in phrases)}
+        if mood_group and len(bg_groups) == 1 and mood_group in bg_groups and _SKY_GROUP.get(sky) != mood_group:
+            new_sky = _MOOD_TO_SKY[mood]
+            rc["sky"] = new_sky
+            reasons.append(f"recipe_repaired:sky:{sky}->{new_sky}:mood+bg_agree:{mood_group}")
+    # 3. Horizon: a horizon module from another family is dropped
+    #    unless the bg itself names that horizon's subject. With no
+    #    bg there is no evidence to contradict the recipe.
+    horizon = str(rc.get("horizon") or "").lower()
+    allowed = _HORIZON_FAMILIES.get(horizon)
+    if bg.strip() and allowed is not None and fam not in allowed:
+        phrases = _HORIZON_BG_PHRASES.get(horizon, ())
+        if not any(p in bg.lower() for p in phrases):
+            rc["horizon"] = "none"
+            reasons.append(f"recipe_repaired:horizon:{horizon}->none:family={fam}")
+    # 4. Floor: a water floor with no water evidence, a flesh floor
+    #    outside an anatomical shot, or snow in lava/desert, is
+    #    replaced by the family's ground material. With no bg the
+    #    recipe stands (see the shell rule above).
+    floor_mat = str(rc.get("floor_mat") or "").lower()
+    if bg.strip() and floor_mat:
+        # Evidence must not come from the recipe's own floor/horizon:
+        # a water floor cannot license itself, or the repair below
+        # would never fire on a dry-family recipe carrying one.
+        _ev_rc = dict(rc)
+        _ev_rc["floor_mat"] = "none"
+        _ev_rc["horizon"] = "none"
+        ev = location_evidence({**scene, "world_recipe": _ev_rc}, fam)
+        new_floor = None
+        if floor_mat == "water_surface" and not ev["has_water"]:
+            new_floor = _FLOOR_DEFAULTS.get(fam, "asphalt_road")
+        elif floor_mat == "flesh_tissue" and fam != "anatomical":
+            new_floor = "concrete"
+        elif floor_mat == "snow_ice" and fam in ("lava", "desert"):
+            new_floor = "stone_brick" if fam == "lava" else "sand_dune"
+        if new_floor and new_floor != floor_mat:
+            rc["floor_mat"] = new_floor
+            reasons.append(f"recipe_repaired:floor_mat:{floor_mat}->{new_floor}:family={fam}")
 
 
 def reconcile_recipe_with_description(recipe, scene: Optional[dict] = None) -> tuple[dict, list[str]]:
@@ -504,12 +729,24 @@ def reconcile_recipe_with_description(recipe, scene: Optional[dict] = None) -> t
     theme = str(scene.get("world_theme") or "")
     reasons: list[str] = []
 
+    # Fix-6 Stream B: repair stray geometry (shell/sky/horizon/floor
+    # contradicting the theme family + bg_description) BEFORE gating
+    # focal props, so the gate sees the repaired place, not the leak.
+    _repair_recipe_geometry(rc, scene, theme, reasons)
+
     kept: list[dict] = []
     for fp in (rc.get("focal_props") or []):
         if not isinstance(fp, dict):
             continue
         q = str(fp.get("query") or "").strip()
         if not q:
+            continue
+        from modules.focal_registry import canonical_query as _cq
+        if not _cq(q) and any(w in _EFFECT_WORDS for w in q.lower().split()):
+            # An effect phrase ("rings spreading") is not a drawable
+            # object: drop it with a reason instead of letting it
+            # become an indeterminate placeholder downstream.
+            reasons.append(f"focal_undrawable:{q}:effect_not_object")
             continue
         ok, reason = object_allowed(gate_scene, q, theme)
         if ok:
@@ -528,39 +765,130 @@ def reconcile_recipe_with_description(recipe, scene: Optional[dict] = None) -> t
         for fp in kept:
             cq = canonical_query(str(fp.get("query") or ""))
             existing.add(cq or str(fp.get("query") or "").strip().lower().replace(" ", "_"))
-        fg_i = bg_i = 0
+        # Fix-6 Stream B: slots are a shared resource — a new prop
+        # must take the first FREE slot in its layer's preference
+        # order, or two background objects stack exactly on top of
+        # each other (a city drawn through a clock tower). The first
+        # preference equals the old assignment, so free-slot cases
+        # render exactly as before.
+        _slot_prefs = {
+            "foreground": ("left_floor", "right_floor", "center_back", "back_wall_left", "back_wall_right"),
+            "background": ("center_back", "back_wall_left", "back_wall_right", "left_floor", "right_floor"),
+            "midground": ("center_back", "left_floor", "right_floor", "back_wall_left", "back_wall_right"),
+        }
+        _used_slots = {str(fp.get("slot") or "") for fp in kept}
         for obj in extract_bg_objects(bg):
             canon = obj["canonical"]
             if canon is not None:
                 if canon in _NON_FOCAL_CANONICALS or canon in covered:
                     continue
-                ident = canon
+                # The duplicate check must compare FRAGMENT keys, not
+                # vocabulary canonicals: extract's canonical for a
+                # ship is "ship", but the recipe prop's fragment key
+                # is "ghost_ship" — comparing the raw words let the
+                # same object be added twice (two ships on the map).
+                ident = canonical_query(obj["query"]) or canon
             else:
                 ident = obj["query"].strip().lower().replace(" ", "_")
             if ident in existing:
                 continue
             if canon is None and obj["query"] in _NON_FOCAL_CANONICALS:
                 continue
+            # A standalone wall prop duplicates the wall the shell
+            # painter already draws in an interior room (a
+            # crenellated wall section floating over the wall
+            # texture). Outdoors the shell paints no wall, so the
+            # prop stays.
+            if canon == "wall" and str(rc.get("shell") or "").lower() in _INTERIOR_SHELLS:
+                reasons.append(f"bg_object_covered:{obj['query']}:interior_wall_painted")
+                continue
+            # A component already covered by a combined prop present
+            # in the recipe ("clock" when a "clock tower" stands)
+            # adds nothing: skip it with a reason.
+            if canon is not None:
+                from modules.focal_registry import canonical_query as _cq2
+                _covered_by = [ _cq2(str(fp.get("query") or ""))
+                                for fp in kept ]
+                if any(_cb in _COMBINED_PARTS and canon in _COMBINED_PARTS[_cb]
+                       for _cb in _covered_by):
+                    reasons.append(f"bg_object_covered:{obj['query']}")
+                    continue
             ok, reason = object_allowed(gate_scene, obj["query"], theme)
             if not ok:
                 reasons.append(f"bg_object_gated:{obj['query']}:{reason}")
                 continue
-            if len(kept) >= 4:
+            # A combined object replaces its components instead of
+            # growing the list, so it is exempt from the 4-prop cap
+            # when its components are already present.
+            _merge_victims: list[dict] = []
+            if canon in _COMBINED_PARTS:
+                from modules.focal_registry import canonical_query as _cq3
+                _merge_victims = [fp for fp in kept
+                                  if _cq3(str(fp.get("query") or "")) in _COMBINED_PARTS[canon]]
+            if len(kept) >= 4 and not _merge_victims:
                 reasons.append(f"bg_object_cap:{obj['query']}")
                 continue
             layer = obj["layer"]
-            if layer == "foreground":
-                slot = "left_floor" if fg_i % 2 == 0 else "right_floor"
-                fg_i += 1
-            elif layer == "background":
-                slot = "center_back" if bg_i == 0 else ("back_wall_left" if bg_i % 2 == 1 else "back_wall_right")
-                bg_i += 1
-            else:
-                slot = "center_back"
+            slot = next((s for s in _slot_prefs.get(layer, _slot_prefs["midground"])
+                         if s not in _used_slots), _slot_prefs.get(layer, _slot_prefs["midground"])[0])
+            _used_slots.add(slot)
+            if _merge_victims:
+                _first = _merge_victims[0]
+                slot = str(_first.get("slot") or slot)
+                _scale = _first.get("scale") or 1.15
+                kept = [fp for fp in kept if fp not in _merge_victims]
+                reasons.append(
+                    "bg_object_merged:" + ",".join(str(v.get("query")) for v in _merge_victims)
+                    + f"->{obj['query']}")
+                kept.append({"query": obj["query"], "slot": slot, "scale": _scale})
+                existing.add(ident)
+                continue
             kept.append({"query": obj["query"], "slot": slot, "scale": 1.15})
             existing.add(ident)
     rc["focal_props"] = kept
     return rc, reasons
+
+
+# A combined fragment (a clock TOWER, a stone BRIDGE, a coral
+# WALL) already contains its component objects: when the bg names
+# the combined object and the recipe already holds a component, the
+# component is REPLACED by the combined drawing at its slot instead
+# of stacking both at the same slot (a clock face with a tower
+# drawn inside it). The reverse also holds: a component named later
+# is covered by a combined prop already present.
+_COMBINED_PARTS = {
+    "clock_tower": {"clock", "tower"},
+    "stone_tower": {"tower"},
+    "cloud_tower": {"tower"},
+    "stone_bridge": {"bridge"},
+    "wooden_bridge": {"bridge"},
+    "cloud_bridge": {"bridge"},
+    "coral_wall": {"wall", "coral"},
+    "cloud_castle": {"castle"},
+    "sky_whale": {"whale"},
+}
+
+
+def focal_props_for_description(scene: dict, existing_props=None) -> tuple[list[dict], list[str]]:
+    """Focal props for a shot with NO world_recipe, via the SAME helper.
+
+    The null-recipe branch used to skip reconcile entirely, so
+    ``bg_description`` objects never took shape on preset / shot-intent
+    backdrops. This runs the shared reconcile over a neutral synthetic
+    recipe (no shell/floor/horizon of its own), so the null branch and
+    the recipe branch agree on gating, the 4-prop cap, slots and
+    reasons. ``existing_props`` (already-deduped props, if any) are
+    kept and not duplicated.
+    """
+    synthetic = {
+        "shell": "outdoor_open",
+        "floor_mat": "none",
+        "horizon": "none",
+        "arch_modules": [],
+        "focal_props": [dict(fp) for fp in (existing_props or []) if isinstance(fp, dict)],
+    }
+    rc, reasons = reconcile_recipe_with_description(synthetic, scene)
+    return list(rc.get("focal_props") or []), reasons
 
 
 def compile_world_recipe_to_svg(
@@ -576,6 +904,14 @@ def compile_world_recipe_to_svg(
     # Stream B: reconcile against bg_description (adds missing objects,
     # gates misplaced ones) before any layer is painted.
     rc, _reconcile_reasons = reconcile_recipe_with_description(recipe, scene)
+    # Surface reconcile reasons on scenes that already carry a review
+    # channel (the same pattern as _flag_unknown_bg_hint): a stray
+    # recipe that was repaired must not be silent. Fresh scenes with
+    # no review_reasons list are left untouched (no mutation).
+    if isinstance(scene, dict) and isinstance(scene.get("review_reasons"), list):
+        for _r in _reconcile_reasons:
+            if _r not in scene["review_reasons"]:
+                scene["review_reasons"].append(_r)
     shell = str(rc.get("shell") or "outdoor_open").lower()
     if shell not in SPACE_SHELLS:
         shell = "outdoor_open"
