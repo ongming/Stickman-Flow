@@ -1883,6 +1883,34 @@ def solve_hero_placement(hero_prop: str, hero_cx: float, hero_cy: float, hero_s:
                         _cx = min(max(_cand, _lo2), _hi2)
                         _placed = True
                         break
+                if not _placed and _fr in ("ots", "over_the_shoulder"):
+                    # OTS fallback (Fix-6 Stream A): at giant scale
+                    # the actor's design box can be wider than the crop
+                    # window, so no push target clears it and the hero
+                    # would stay centred behind the actor's head. Put
+                    # the hero in the open side of the window — the
+                    # third opposite the actor anchor — shrunk (floor
+                    # _floor_eff, the OTS 0.35x) only enough to fit
+                    # the window, so the runtime solver's edge-shifted
+                    # actor leaves the hero's main mass uncovered.
+                    # Only fires when the push above failed; the
+                    # fidelity2 OTS ground-prop pin (push succeeds at
+                    # default scale) is untouched.
+                    _open_right = _ax * 1080.0 < (_win_left + _win_right) / 2.0
+                    _third = (_win_left + (2.0 / 3.0) * _win_w if _open_right
+                              else _win_left + (1.0 / 3.0) * _win_w)
+                    _sc_fit, _dx0f, _dx1f, _wf = _scale, _dx0, _dx1, _hero_w
+                    if _wf > _win_w - 16.0 and _wf > 0:
+                        _need = (_win_w - 16.0) / _wf
+                        if _sc_fit * _need >= _floor_eff:
+                            _sc_fit *= _need
+                            _dx0f, _dx1f, _wf = _extents(_sc_fit)
+                    _lo_f = _win_left - _dx0f + 8.0
+                    _hi_f = _win_right - _dx1f - 8.0
+                    if _lo_f <= _hi_f:
+                        _scale, _dx0, _dx1, _hero_w = _sc_fit, _dx0f, _dx1f, _wf
+                        _cx = min(max(_third, _lo_f), _hi_f)
+                        _placed = True
                 if not _placed:
                     _cx = min(max(_cx, _lo), _hi) if _lo <= _hi else _cx
     except Exception:

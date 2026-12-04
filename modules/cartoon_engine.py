@@ -405,8 +405,10 @@ def resolve_hero_actor_adjustment(
         return _win_box, _ab, _hb_vis, _ov, _fill
 
     _best = None
+    _sample_states = []
     for _t, (_ax, _ay), _ss, _face in _samples:
         _st = _sample_state(_t, _ax, _ay, _ss, _face, 1.0)
+        _sample_states.append((_t, _ax, _ay, _ss, _face, _st))
         _key = (_st[3], _st[4])
         if _best is None or _key > _best[0]:
             _best = (_key, _t, _ax, _ay, _ss, _face, _st)
@@ -416,116 +418,189 @@ def resolve_hero_actor_adjustment(
     _actor_area = max(1.0, (_ab[2] - _ab[0]) * (_ab[3] - _ab[1]))
     _mult = 1.0
     _edge: Optional[float] = None
-    if _ov > 0.05 * _actor_area:
-        if _fill > 0.75 and hero_prop not in _HERO_DISCRETE_OBJECTS:
-            # Backdrop regime: a giant non-discrete hero stands behind
-            # the actor by depth. Discrete objects always go through
-            # the geometry below (at max zoom they can fill >75% of
-            # the crop yet still need separating in the wider frames).
-            pass
-        else:
-            _m, _e = 1.0, None
-            _hero_w_full = max(1.0, hero_box[2] - hero_box[0])
-            _prev_ov: Optional[float] = None
-            _prev_m, _prev_e = 1.0, None
-            _prev_hero_vis = _hero_w_full
-            for _ in range(3):
-                _win_box, _ab, _hb_vis, _ov, _fill = _sample_state(_t, _ax, _ay, _ss, _face, _m)
-                _hero_vis_w = max(0.0, _hb_vis[2] - _hb_vis[0])
-                if _prev_ov is not None and (
-                        _ov >= _prev_ov
-                        or (_hero_vis_w < 0.85 * _hero_w_full <= _prev_hero_vis)):
-                    # Adjustment made things worse (or cut the hero by
-                    # dragging the focus): revert to the previous step.
-                    _m, _e = _prev_m, _prev_e
-                    break
-                if _ov <= 0.05 * max(1.0, (_ab[2] - _ab[0]) * (_ab[3] - _ab[1])):
-                    break
-                _prev_ov, _prev_m, _prev_e, _prev_hero_vis = _ov, _m, _e, _hero_vis_w
-                # Shift toward the actor's own side of the hero (the
-                # side it already stands on); use the other side only
-                # when its own side cannot fit the actor.
-                _hero_cx = (_hb_vis[0] + _hb_vis[2]) / 2.0
-                _actor_cx = (_ab[0] + _ab[2]) / 2.0
-                _free_left = _hb_vis[0] - _win_box[0]
-                _free_right = _win_box[2] - _hb_vis[2]
-                _full_w = (_W / 1080.0) * _ss * (_ACTOR_CORE_BOX[2] - _ACTOR_CORE_BOX[0])
-                _own_left = _actor_cx < _hero_cx
-                _own_free = _free_left if _own_left else _free_right
-                _other_free = _free_right if _own_left else _free_left
-                # Prefer the actor's own side when it can fit the actor
-                # with a shrink >= 0.45; otherwise take the freer side.
-                # (Fitting a side means the actor clears the hero without
-                # dragging the focus across the frame.)
-                _m_own = (_own_free - 8.0) / max(_full_w, 1.0)
-                _m_other = (_other_free - 8.0) / max(_full_w, 1.0)
-                if _m_own >= 0.45:
-                    _use_left, _m_side = _own_left, _m_own
-                elif _m_other >= 0.45:
-                    _use_left, _m_side = not _own_left, _m_other
-                else:
-                    _use_left = _own_free >= _other_free
-                    _m_side = 0.45
-                _free = _free_left if _use_left else _free_right
-                if shot_type != "over_the_shoulder":
-                    _m = max(0.45, min(_m, _m_side))
-                _half = _full_w * _m / 2.0
-                # Try both clear-the-hero targets (own side first) and
-                # keep the one that clears the overlap without cutting
-                # the hero — a centred actor can go either way, and the
-                # focus follows the actor, so the wrong side crops the
-                # hero on the wide opening frame.
-                _best_cand = None
-                _best_any = None
-                for _side_left in (_use_left, not _use_left):
-                    if _side_left:
-                        _tgt = _hb_vis[0] - _half - 4.0
-                    else:
-                        _tgt = _hb_vis[2] + _half + 4.0
-                    _tgt = min(max(_tgt, _win_box[0] + _half + 4.0),
-                               _win_box[2] - _half - 4.0)
-                    _cand_state = _sample_state(_t, _tgt / _W, _ay, _ss, _face, _m)
-                    _cand_vis = max(0.0, _cand_state[2][2] - _cand_state[2][0])
-                    _cand_frac = _cand_vis / _hero_w_full
-                    _cand_ok = _cand_frac >= 0.95
-                    _cand_key = (not _cand_ok, _cand_state[3])
-                    if _best_cand is None or _cand_key < _best_cand[0]:
-                        _best_cand = (_cand_key, _tgt / _W, _cand_state[3])
-                    _any_key = (-_cand_frac, _cand_state[3])
-                    if _best_any is None or _any_key < _best_any[0]:
-                        _best_any = (_any_key, _tgt / _W, _cand_state[3], _cand_frac)
-                # Prefer a side that keeps >=95% of the hero visible;
-                # when no side can (centred actor + centred hero at max
-                # zoom), accept the least-cropping side if it keeps
-                # >=85% and strictly reduces the overlap.
-                if _best_cand is not None and _best_cand[0][0] is False and _best_cand[2] < _ov:
-                    _e = _best_cand[1]
-                    _ax = _e
-                elif (_best_any is not None and _best_any[3] >= 0.85
-                        and _best_any[2] < _ov):
-                    _e = _best_any[1]
-                    _ax = _e
-                elif _prev_e is None:
-                    # No side works: shrink in place (no shift, so the
-                    # focus — and the hero — stay put) if that strictly
-                    # reduces the overlap. This minimises cover for the
-                    # floor-sized hero + centred actor geometry where
-                    # separation is impossible at max zoom.
-                    _shrink_state = _sample_state(_t, _ax, _ay, _ss, _face, 0.45)
-                    _shrink_vis = max(0.0, _shrink_state[2][2] - _shrink_state[2][0])
-                    if (_shrink_state[3] < _ov
-                            and _shrink_vis >= 0.95 * _hero_vis_w):
-                        _m, _e = 0.45, None
-                    else:
-                        _m, _e = _prev_m, _prev_e
-                    break
-                else:
-                    # No side clears the overlap while keeping the hero
-                    # in frame: revert to the previous decision.
-                    _m, _e = _prev_m, _prev_e
-                    break
-            _mult, _edge = _m, _e
+    _hero_w_full = max(1.0, hero_box[2] - hero_box[0])
+    _hero_vis_w0 = max(0.0, _hb_vis[2] - _hb_vis[0])
+    _vis0 = _hero_vis_w0 / _hero_w_full
+    _hero_vis_area0 = max(1.0, _hero_vis_w0 * max(0.0, _hb_vis[3] - _hb_vis[1]))
+    _occ0 = _ov / _hero_vis_area0
+    # Fix-6 Stream A: occlusion budget on the hero's VISIBLE bbox.
+    # Discrete objects must stay readable beside the actor (<=20%
+    # covered); backdrop heroes may stand behind the actor by depth
+    # but no longer without any cap (<=50% covered). The old code
+    # exempted every backdrop hero that filled >75% of the crop and
+    # then reverted any shrink that moved the crop window — at giant
+    # scale (2.45x) that left OTS/wide heroes ~80-100% covered.
+    _budget = 0.20 if hero_prop in _HERO_DISCRETE_OBJECTS else 0.50
+    _is_ots = shot_type == "over_the_shoulder"
+
+    def _aov_of(_st):
+        _wb, _ab2, _hbv2, _ov2, _fl2 = _st
+        _ah = max(1.0, (_hbv2[2] - _hbv2[0]) * max(0.0, _hbv2[3] - _hbv2[1]))
+        _aav = max(1.0, _bbox_overlap_area(_ab2, _wb))
+        _allow = 0.05 * _aav
+        if _is_ots:
+            _allow = max(_allow, 0.35 * min(_ah, _aav))
+        return _ov2 / _allow
+
+    _needs_search = _ov > 0.05 * _actor_area and (
+        _occ0 > _budget
+        or (hero_prop in _HERO_DISCRETE_OBJECTS and _vis0 < 0.85))
+    if not _needs_search and ctx:
+        # Sliver trigger (per-frame path only): the budget above
+        # tolerates overlap that is small against a BIG hero but
+        # buries most of a small actor (the canonical PARTIAL cells
+        # at t=0.0: <=20% of the hero, 51-100% of the actor core).
+        # Any sample in that state also needs the search, even when
+        # the worst sample looks clean. The design-time path keeps
+        # the old trigger: enforcing the sliver on one fixed pose
+        # measurably harms other frames (see _search_actor_decision).
+        for (_tt, _axx, _ayy, _sss, _ff, _stt) in _sample_states:
+            _wb2, _ab2, _hbv2, _ov2, _fl2 = _stt
+            _a2 = max(1.0, (_ab2[2] - _ab2[0]) * (_ab2[3] - _ab2[1]))
+            _hw2 = max(0.0, _hbv2[2] - _hbv2[0])
+            _ha2 = max(1.0, _hw2 * max(0.0, _hbv2[3] - _hbv2[1]))
+            _vis2 = _hw2 / _hero_w_full
+            if (_ov2 > 0.05 * _a2 and _ov2 / _ha2 <= _budget
+                    and _vis2 >= 0.85 and _aov_of(_stt) > 1.0):
+                _needs_search = True
+                break
+    if _needs_search:
+        _mult, _edge = _search_actor_decision(
+            _sample_state, _t, _ax, _ay, _ss, _face, hero_box, _W, _H,
+            _win_box, _hb_vis, _budget, _is_ots, bool(ctx))
+
     return False, _mult, _edge
+
+
+def _search_actor_decision(_sample_state, _t, _ax, _ay, _ss, _face,
+                           hero_box, _W, _H, _win_box, _hb_vis,
+                           _budget, _is_ots, _enforce_sliver):
+    """Grid-search (mult, edge_x) for the least-occluding actor pose.
+
+    Pure bbox geometry in post-crop space: every candidate is scored
+    by re-evaluating the real crop window (compute_crop_window via
+    _sample_state) at the decision sample, so a shrink that drags
+    the focus and crops the hero scores badly instead of being
+    silently reverted to full occlusion. Candidates span shrink
+    factors down to the existing 0.45 floor (unchanged) and edge
+    positions derived from the crop window and the hero bbox — no
+    framing/hero-name rules. The winner must keep >=85% of the
+    hero's full width visible and >=30% of the actor core box in
+    frame (an OTS foreground actor legitimately extends past the
+    crop, so the box fraction is a low floor — the head itself is
+    kept in frame by compute_crop_window's head-safety clamp) and
+    stay within the occlusion budget on the hero's visible bbox. A
+    candidate whose head circle is less than 70% inside the crop
+    window is never chosen: the box fraction alone would allow a
+    full-size actor parked at the frame edge with half its face cut
+    off (the F1 S01 wide shot did exactly that before this guard).
+    Among winners the largest actor scale wins, then the smallest
+    shift, then the least occlusion, so the solver intervenes as
+    little as the budget allows. When no candidate meets all guards,
+    the best effort (least budget violation, then most hero visible,
+    then least occlusion) is returned if it strictly improves on
+    the unadjusted pose, else (1.0, None).
+
+    Sliver (_enforce_sliver, per-frame ctx path only): the winner
+    must ALSO leave only a sliver of the actor itself covered by
+    the hero (overlap <= 5% of the actor's visible area — the
+    pre-existing sliver rule from the old solver's trigger; OTS
+    keeps the QA contract's wider allowance, 35% of the smaller of
+    hero/actor visible areas, because the shoulder is meant to sit
+    in front of the hero). Enforcing it on the single design-time
+    decision is measurably harmful: one fixed pose cannot satisfy
+    the sliver at the widest frame without dragging the focus and
+    cropping the hero at mid-shot (canonical grid 33 -> 46, ten new
+    mid-shot vis shortfalls). The per-frame path sees the exact
+    frame geometry, so it enforces the sliver there; the design
+    path keeps the budget-only rule that the canonical grid pins.
+    """
+    _hero_w_full = max(1.0, hero_box[2] - hero_box[0])
+    _full_w = (_W / 1080.0) * _ss * (_ACTOR_CORE_BOX[2] - _ACTOR_CORE_BOX[0])
+
+    def _metrics(_m, _edge_ax):
+        _wb, _ab, _hbv, _ov, _fill = _sample_state(_t, _edge_ax, _ay, _ss, _face, _m)
+        _vis = max(0.0, _hbv[2] - _hbv[0]) / _hero_w_full
+        _harea = max(1.0, (_hbv[2] - _hbv[0]) * max(0.0, _hbv[3] - _hbv[1]))
+        _occ = _ov / _harea
+        _aarea = max(1.0, (_ab[2] - _ab[0]) * (_ab[3] - _ab[1]))
+        _avis = _bbox_overlap_area(_ab, _wb) / _aarea
+        _aarea_vis = max(1.0, _bbox_overlap_area(_ab, _wb))
+        _allow = 0.05 * _aarea_vis
+        if _is_ots:
+            _allow = max(_allow, 0.35 * min(_harea, _aarea_vis))
+        _aov = _ov / _allow
+        # Head guard: head centre follows the design face formula
+        # (hip x, 187px above the hip, scaled), head radius as in
+        # compute_crop_window's head-safety clamp. The guard is the
+        # head circle bbox's fraction inside the crop window.
+        _kx = _W / 1080.0
+        _fx = _edge_ax * _W
+        _fy = _ay * _H - 187.0 * _ss * _m * _kx
+        _hr = 59.0 * _kx * _ss * _m * 1.15 + 0.02 * _W
+        _head = (_fx - _hr, _fy - _hr, _fx + _hr, _fy + _hr)
+        _hvis = _bbox_overlap_area(_head, _wb) / max(1.0, (2 * _hr) ** 2)
+        return _vis, _occ, _avis, _hvis, _aov
+
+    _targets = set()
+    _win_w = max(1.0, _win_box[2] - _win_box[0])
+    for _m in (1.0, 0.85, 0.70, 0.55, 0.45):
+        _half = _full_w * _m / 2.0
+        _cands = [
+            _ax,
+            (_hb_vis[0] - _half - 4.0) / _W,
+            (_hb_vis[2] + _half + 4.0) / _W,
+            (_win_box[0] + _half + 4.0) / _W,
+            (_win_box[2] - _half - 4.0) / _W,
+            (_win_box[0] + 0.18 * _win_w) / _W,
+            (_win_box[0] + 0.82 * _win_w) / _W,
+            # Stage-fraction anchors: window-derived targets cluster
+            # near the current focus, so a far-edge pose that clears
+            # the hero (e.g. thirds-right actor stepped to 0.85) may
+            # never be generated. These are pure frame fractions.
+            0.08, 0.16, 0.24, 0.76, 0.84, 0.92,
+        ]
+        for _c in _cands:
+            _c = min(1.0, max(0.0, float(_c)))
+            _targets.add((_m, round(_c, 3)))
+    _base_vis, _base_occ, _base_avis, _base_hvis, _base_aov = _metrics(1.0, _ax)
+    _best_feasible = None
+    _best_budget = None
+    _best_effort = None
+    for _m, _e_ax in sorted(_targets):
+        _vis, _occ, _avis, _hvis, _aov = _metrics(_m, _e_ax)
+        _shift = abs(_e_ax - _ax)
+        if _hvis < 0.70:
+            continue
+        _sliver_ok = (not _enforce_sliver) or _aov <= 1.0
+        if _vis >= 0.85 and _avis >= 0.30 and _occ <= _budget and _sliver_ok:
+            _key = (max(0.0, _occ - _budget), -_m, _shift, _occ)
+            if _best_feasible is None or _key < _best_feasible[0]:
+                _best_feasible = (_key, _m, _e_ax, _vis, _occ, _aov)
+        if _vis >= 0.85 and _avis >= 0.30:
+            # Budget-feasible fallback (sliver mode only): when no
+            # pose clears the sliver, take the best budget-compliant
+            # pose instead of sacrificing occlusion/visibility for
+            # actor-cover in the best-effort tier below.
+            _key = (max(0.0, _occ - _budget), -_m, _shift, _occ)
+            if _best_budget is None or _key < _best_budget[0]:
+                _best_budget = (_key, _m, _e_ax, _vis, _occ, _aov)
+        if _enforce_sliver:
+            _ekey = (max(0.0, _occ - _budget), -_vis, _occ, _aov, -_m, _shift)
+        else:
+            _ekey = (-_vis, _occ, -_m, _shift)
+        if _best_effort is None or _ekey < _best_effort[0]:
+            _best_effort = (_ekey, _m, _e_ax, _vis, _occ, _aov)
+    _chosen = _best_feasible or _best_budget or _best_effort
+    if _chosen is None:
+        return 1.0, None
+    _, _m, _e_ax, _vis, _occ, _aov = _chosen
+    if _m == 1.0 and abs(_e_ax - _ax) < 0.005:
+        return 1.0, None
+    if (_occ < _base_occ - 0.02 or _vis > _base_vis + 0.02
+            or (_enforce_sliver and _aov < _base_aov - 0.02)):
+        return _m, _e_ax
+    return 1.0, None
 
 WORLD_PHYSICS = {
     "normal": "Trọng lực chuẩn",
@@ -2908,7 +2983,9 @@ def render_unified_2d_frame(
     # threshold. The grid already mirrors the render-time anchor
     # interpolation and face anchor, and decides from the worst
     # sample over the whole shot, so one decision holds for every
-    # frame. The ctx path of the solver is kept for probes.
+    # frame. The ctx path of the solver is kept for probes. The
+    # solver itself is Stream A's grid search (occlusion budgets),
+    # evaluated on this same design grid.
     hide_actor, actor_mult, actor_edge_x = resolve_hero_actor_adjustment(scene)
     if actor_edge_x is not None and not has_fg_lock:
         sx = actor_edge_x
@@ -2925,15 +3002,11 @@ def render_unified_2d_frame(
     elif shot_type == "tracking":
         cam_dx_norm = 0.055 * math.sin(eff_t * 2.2)
 
-    stage = render_bg_layer(
-        scene, eff_t, dur, canvas_size, bg_image=bg_image, project_dir=project_dir,
-        include_animated=True, cam_dx_norm=cam_dx_norm,
-    )
-
-    from modules.foreground_rig import draw_back_container, draw_foreground_occlusion, draw_visual_callout
-
-    stage = draw_back_container(stage, scene, (sx, sy), s_scale)
-    # 2.5D Auto-Grounding: snap standing actor cleanly onto floor_y of stage profile
+    # 2.5D Auto-Grounding: snap standing actor cleanly onto floor_y of
+    # stage profile. Runs before the stage render so the drawn actor
+    # sits on the floor. The shot-stable layout decision above is
+    # design-time and does not depend on this snap; the solver's ctx
+    # path (probes) takes its own explicit values.
     stage_prof = WORLD_STAGE_PROFILES.get(theme)
     if (
         stage_prof
@@ -2944,6 +3017,15 @@ def render_unified_2d_frame(
     ):
         tgt_sy = max(0.56, stage_prof["floor_y"] - 0.16 * s_scale)
         sy = sy * 0.35 + tgt_sy * 0.65
+
+    stage = render_bg_layer(
+        scene, eff_t, dur, canvas_size, bg_image=bg_image, project_dir=project_dir,
+        include_animated=True, cam_dx_norm=cam_dx_norm,
+    )
+
+    from modules.foreground_rig import draw_back_container, draw_foreground_occlusion, draw_visual_callout
+
+    stage = draw_back_container(stage, scene, (sx, sy), s_scale)
 
     actor_mode = str(scene.get("actor_mode") or "auto").lower()
     if actor_mode == "auto" and theme in ("inside_brain", "bloodstream", "stomach_interior", "lungs_airway", "cellular_micro") and str(scene.get("stickman_anim") or "") == "none":
