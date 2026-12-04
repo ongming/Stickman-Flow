@@ -1664,6 +1664,16 @@ _HERO_DISCRETE_OBJECTS = frozenset({
     "clockwork_jewel", "time_crystal", "treasure_chest", "curse_tablet",
     "torn_map", "spike_trap", "bone_hand_lock", "clockwork_robot",
 })
+# Heroes whose fragment geometry is defined RELATIVE TO THE ACTOR
+# ANCHOR: _hero_fragment seats the fire_sword slash's hilt by the
+# actor's hand, and only when the hand is near the slash's start.
+# Shifting such a hero for a focal would silently change the
+# anchor contract (a hilt appears/disappears) — so the joint
+# solver records its focal cover but never moves it, exactly
+# like the centre-by-design framings. Registry fact, like
+# _HERO_DISCRETE_OBJECTS; add a prop here if its fragment ever
+# consumes the actor anchor.
+_HERO_USES_ACTOR_ANCHOR = frozenset({"fire_sword"})
 # The camera crops a focus-centred window of width 1080/zoom and resizes
 # it to the frame, so a hero placed at a fixed stage x can be cut by the
 # crop even when it fits the full stage (the Round 3 bug: a [300, 780]
@@ -1764,9 +1774,326 @@ def design_crop_window_stage(scene: Optional[dict] = None,
         design_crop_window(scene, anchor_x=anchor_x, hero_cx=hero_cx), stage_size)
 
 
+def _mid_shot_design_window(scene: Optional[dict] = None,
+                            hero_cx: float = 540.0) -> tuple[float, float]:
+    """Stage-x interval visible at MID-shot (prog 0.5) design zoom.
+
+    Same sampling as :func:`design_crop_window`, but the width comes
+    from the mid-shot zoom instead of the maximum zoom over the prog
+    grid. The max-zoom window is the right fit rule for the discrete
+    solver (a hero must fit even during a transition spike), but it
+    is the wrong visibility rule for the Round 4-A focal refinement:
+    the renderer overwrites ``transition_out`` with the next shot's
+    ``zoom_through``, whose 1.55x/1.65x edge spikes shrink the
+    max-zoom window to ~554px — narrow enough that NO shifted hero
+    passes the visibility gate, so the hero stays put and buries
+    its focals for the whole shot (F5 S01 in the real video render,
+    while the probe — no transition override — moved it). The
+    spikes are brief edge transients; the hero's resting visibility
+    is judged at mid-shot, where the zoom is the shot's own. Used
+    ONLY by the focal refinement; every other caller keeps the
+    max-zoom window, so the Stream C fit guarantees are untouched.
+    """
+    from modules.cartoon_engine import compute_crop_window, design_actor_anchor
+    _sc = scene if isinstance(scene, dict) else {}
+    _shot = str(_sc.get("shot_type") or "medium")
+    _motion = str(_sc.get("camera_motion") or "zoom_in")
+    _tr_in = str(_sc.get("transition_in") or "")
+    _tr_out = str(_sc.get("transition_out") or "")
+    try:
+        _sx0 = float(_sc.get("stickman_x", 0.5))
+        _sy0 = float(_sc.get("stickman_y", 0.67))
+        _sx1 = float(_sc.get("stickman_end_x", _sx0))
+        _sy1 = float(_sc.get("stickman_end_y", _sy0))
+    except (TypeError, ValueError):
+        _sx0 = _sx1 = 0.5
+        _sy0 = _sy1 = 0.67
+    _p = 0.5
+    _pe = 1.0 - (1.0 - _p) ** 3
+    _ax, _ay, _ss = design_actor_anchor(
+        _sc, _sx0 + (_sx1 - _sx0) * _pe, _sy0 + (_sy1 - _sy0) * _pe)
+    _face = (_ax * 1080.0, _ay * 1920.0 - 187.0 * _ss)
+    _mid = compute_crop_window(1080, 1920, _shot, _motion, _p * _DESIGN_DUR,
+                               _DESIGN_DUR, (_ax, _ay), _face, _ss, True,
+                               _tr_in, _tr_out)
+    _cw = 1080.0 / max(1.0, _mid[4])
+    _centre = _mid[0] + _mid[2] / 2.0
+    _x1 = max(0.0, min(1080.0 - _cw, _centre - _cw / 2.0))
+    _ax_mid, _ay_mid, _ss_mid = design_actor_anchor(_sc, (_sx0 + _sx1) / 2.0, (_sy0 + _sy1) / 2.0)
+    _head_r = 59.0 * _ss_mid * 1.15 + 0.02 * 1080.0
+    _fx = _ax_mid * 1080.0
+    _lo = max(0.0, _fx + _head_r - _cw)
+    _hi = min(1080.0 - _cw, _fx - _head_r)
+    if _lo <= _hi:
+        _x1 = min(max(_x1, _lo), _hi)
+    return (_x1, _x1 + _cw)
+
+
+# ── Round 4-A: joint visibility solve ─────────────────────────────────────
+# The hero/actor solvers used to know only two bboxes (hero + actor):
+# a focal prop drawn under the hero could be buried 100% and nobody
+# recorded it, and the crop window could cut every focal prop without
+# a trace. The helpers below are the shared, topic-generic geometry
+# for the joint solve: focal drawn bboxes (from the SAME reconcile
+# helpers the painters use, so the bboxes can never disagree with
+# what is drawn), occluder normalisation, and the cover fraction.
+# No topic, hero or query names appear anywhere in this section.
+
+def _bbox_area(b: tuple[float, float, float, float]) -> float:
+    return max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+
+
+def _bbox_cover_frac(inner: tuple[float, float, float, float],
+                     outer: tuple[float, float, float, float]) -> float:
+    """Fraction of ``inner``'s area covered by ``outer`` (bbox-vs-bbox)."""
+    _ox = max(0.0, min(inner[2], outer[2]) - max(inner[0], outer[0]))
+    _oy = max(0.0, min(inner[3], outer[3]) - max(inner[1], outer[1]))
+    _area = _bbox_area(inner)
+    return (_ox * _oy / _area) if _area > 0 else 0.0
+
+
+def _normalise_joint_occluders(occluders) -> list[dict]:
+    """Normalise an occluder list to {bbox, label, kind} dicts.
+
+    Entries may be bare 4-tuples (a focal bbox, label ""), or dicts
+    with ``bbox`` plus ``query``/``label``/``canonical`` and ``kind``
+    ("focal", "preset", "debris", "hero", "actor"). Kind defaults to
+    "focal" for bare tuples and for dicts without a kind. Malformed
+    entries are dropped, never raised.
+    """
+    _out: list[dict] = []
+    if not occluders:
+        return _out
+    for _e in occluders:
+        try:
+            if isinstance(_e, dict):
+                _b = _e.get("bbox")
+                if _b is None:
+                    continue
+                _box = (float(_b[0]), float(_b[1]), float(_b[2]), float(_b[3]))
+                _label = str(_e.get("query") or _e.get("label") or _e.get("canonical") or "")
+                _kind = str(_e.get("kind") or "focal").lower()
+                _entry = {"bbox": _box, "label": _label, "kind": _kind,
+                          "query": str(_e.get("query") or _label),
+                          "canonical": str(_e.get("canonical") or "")}
+                # Polygon geometry (preset masses) survives
+                # normalisation: bbox cover would overstate a
+                # triangle's empty corners.
+                if _e.get("polys"):
+                    _entry["polys"] = _e.get("polys")
+                _out.append(_entry)
+            else:
+                _box = (float(_e[0]), float(_e[1]), float(_e[2]), float(_e[3]))
+                _out.append({"bbox": _box, "label": "", "kind": "focal",
+                             "query": "", "canonical": ""})
+        except (TypeError, ValueError, IndexError):
+            continue
+    return _out
+
+
+def _joint_focal_bboxes(scene: Optional[dict], floor_y: int = 1460,
+                        apply_dedup: bool = False) -> list[dict]:
+    """Drawn bboxes of the focal props a scene will actually emit.
+
+    Reuses the exact reconcile helpers the painters use, so the list
+    matches the drawn set: recipe scenes go through
+    ``reconcile_recipe_with_description`` (which re-adds described
+    objects, exactly as the compiler does), no-recipe scenes through
+    ``focal_props_for_description``; queries with no registry
+    canonical are skipped (unmapped queries draw nothing). Bboxes
+    are the fragment slot boxes (centre +/- half the 210*scale box,
+    or the explicit diagram w/h box) in 1080x1920 design coordinates.
+    ``apply_dedup`` is True ONLY for the no-recipe overlay path,
+    where the overlay itself applies the dedup decision when
+    drawing; on the recipe path the scene handed in is already the
+    render-time dedup copy, and reconcile is authoritative — a
+    second suppression here would drop exactly the props the
+    compiler re-adds (e.g. a same-subject focal), hiding them from
+    the joint solve. Never raises: on any error the caller gets []
+    and keeps the old behaviour. No narration/title is read as
+    object evidence here — the reconcile helpers already enforce
+    that.
+    """
+    if not isinstance(scene, dict):
+        return []
+    try:
+        from modules.world_composer import (
+            _resolve_prop_slot_xy as _slot_xy,
+            focal_props_for_description as _fpd,
+            reconcile_recipe_with_description as _reconcile,
+            resolve_camera_horizon_y as _hy_fn,
+        )
+        from modules.focal_registry import canonical_query as _canon
+    except Exception:
+        return []
+    try:
+        _recipe = scene.get("world_recipe")
+        _has_recipe = isinstance(_recipe, dict) and bool(
+            _recipe.get("shell") or _recipe.get("arch_modules"))
+        _shot = str(scene.get("shot_type") or "medium").lower()
+        if _has_recipe:
+            _rc, _reasons = _reconcile(_recipe, scene)
+            _props = list(_rc.get("focal_props") or [])[:4]
+            _shell = str(_rc.get("shell") or "outdoor_open").lower()
+            _hy = _hy_fn(_shot, _shell)
+            _hy_eff = _hy
+        else:
+            _props, _reasons = _fpd(scene)
+            _props = list(_props or [])[:4]
+            _hy_eff = int(floor_y)
+            _shell = ""
+        _intent = scene.get("shot_intent") if isinstance(scene.get("shot_intent"), dict) else {}
+        _decision = _dedup_decision(str(_intent.get("hero_prop") or ""),
+                                    str(_intent.get("subject") or ""),
+                                    list(_intent.get("fx") or []))
+        _out: list[dict] = []
+        for _fp in _props:
+            if not isinstance(_fp, dict):
+                continue
+            _q = str(_fp.get("query") or "").strip()
+            if not _q:
+                continue
+            if apply_dedup and _decision and _focal_suppressed(_fp, _decision):
+                continue
+            _canon_q = _canon(_q)
+            if not _canon_q:
+                continue
+            _slot = str(_fp.get("slot") or "right_floor")
+            # Mirror the compiler's ceiling remap (world_composer):
+            # a non-sky prop in a ceiling slot outdoors is grounded.
+            if _has_recipe and _shell in ("outdoor_open", "elevated_deck") and _slot.strip().lower() in ("ceiling_center", "top_center"):
+                if not any(_k in _q.lower() for _k in ("cloud", "bird", "seagull", "sun", "moon", "star", "kite", "airplane")):
+                    _slot = "center_back"
+            _px, _py = _slot_xy(_slot, _hy_eff)
+            _cx, _cy = _px * 1080.0, _py * 1920.0
+            try:
+                _sc = max(0.5, min(2.6, float(_fp.get("scale") or 1.15)))
+            except (TypeError, ValueError):
+                _sc = 1.15
+            _w = _fp.get("width_px")
+            _h = _fp.get("height_px")
+            if _w is not None and _h is not None:
+                try:
+                    _hw, _hh = float(_w) / 2.0, float(_h) / 2.0
+                except (TypeError, ValueError):
+                    _hw, _hh = 105.0 * _sc, 105.0 * _sc
+            else:
+                _hw = _hh = 105.0 * _sc
+            _out.append({"bbox": (_cx - _hw, _cy - _hh, _cx + _hw, _cy + _hh),
+                         "label": _q, "query": _q, "canonical": _canon_q,
+                         "kind": "focal", "slot": _slot, "scale": _sc})
+        return _out
+    except Exception:
+        return []
+
+
+def _preset_backdrop_occluders(theme: str, scene: Optional[dict] = None) -> list[dict]:
+    """Bboxes of the large preset backdrop masses (generic mechanism).
+
+    Only the preset-painter branches in _build_scene_svg_core that
+    paint one dominant central mass register here, with the same
+    constants the branch paints (max-extent union across its layout
+    variants, so the layout seed cannot desync the registry). The
+    list is the occluder registry for focal placement: a focal prop
+    drawn by the outer _bg_object_overlay whose bbox sits inside one
+    of these masses reads as a detail ON the mass, not as its own
+    object. Other themes register nothing in this round — the
+    mechanism (a bbox list, consumed generically) is the fix; each
+    additional mass is a constants-only registration.
+    """
+    _th = str(theme or "").strip().lower()
+    if _th == "volcano_lava":
+        # Cone polygon; layout B widens the base to x=120, so the
+        # registered polygon is the union of both variants.
+        _poly = [(120.0, 1460.0), (430.0, 860.0), (650.0, 860.0), (960.0, 1460.0)]
+        return [{"bbox": (120.0, 860.0, 960.0, 1460.0), "polys": [_poly],
+                 "label": "preset:volcano_cone", "query": "", "canonical": "", "kind": "preset"}]
+    if _th == "ancient_ruins":
+        # Two pyramid polygons, exact branch constants.
+        return [{"bbox": (120.0, 860.0, 1060.0, 1460.0),
+                 "polys": [[(120.0, 1460.0), (440.0, 860.0), (760.0, 1460.0)],
+                           [(560.0, 1460.0), (820.0, 980.0), (1060.0, 1460.0)]],
+                 "label": "preset:pyramids", "query": "", "canonical": "", "kind": "preset"}]
+    if _th in ("nature_park",):
+        # Mountain polygons, exact branch constants.
+        return [{"bbox": (-40.0, 880.0, 1120.0, 1460.0),
+                 "polys": [[(-40.0, 1460.0), (240.0, 940.0), (540.0, 1460.0)],
+                           [(420.0, 1460.0), (780.0, 880.0), (1120.0, 1460.0)]],
+                 "label": "preset:mountains", "query": "", "canonical": "", "kind": "preset"}]
+    return []
+
+
+def _point_in_poly(x: float, y: float, poly: list) -> bool:
+    """Ray-casting point-in-polygon (boundary counts as inside)."""
+    _inside = False
+    _n = len(poly)
+    for _i in range(_n):
+        _x1, _y1 = poly[_i]
+        _x2, _y2 = poly[(_i + 1) % _n]
+        if (_y1 > y) != (_y2 > y):
+            _xi = _x1 + (y - _y1) * (_x2 - _x1) / (_y2 - _y1)
+            if x <= _xi:
+                _inside = not _inside
+    return _inside
+
+
+def _poly_cover_frac(bbox: tuple[float, float, float, float], polys: list) -> float:
+    """Fraction of ``bbox`` covered by the union of ``polys``.
+
+    20x20 centre sampling: a bbox cover badly overstates a
+    triangle (its empty corners), which is exactly how a tower
+    beside a volcano cone reads as "inside" it. Sampling the
+    actual polygons is the honest measure, and the same helper
+    serves probes. Deterministic; no geometry library needed.
+    """
+    if not polys or _bbox_area(bbox) <= 0:
+        return 0.0
+    _n = 20
+    _hit = 0
+    for _i in range(_n):
+        _x = bbox[0] + (_i + 0.5) * (bbox[2] - bbox[0]) / _n
+        for _j in range(_n):
+            _y = bbox[1] + (_j + 0.5) * (bbox[3] - bbox[1]) / _n
+            if any(_point_in_poly(_x, _y, _p) for _p in polys):
+                _hit += 1
+    return _hit / float(_n * _n)
+
+
+def _occluder_cover_frac(bbox: tuple[float, float, float, float], occluder: dict) -> float:
+    """Cover of ``bbox`` by one occluder: polygon sampling when the
+    occluder registers polygons, bbox overlap otherwise."""
+    _polys = occluder.get("polys")
+    if _polys:
+        return _poly_cover_frac(bbox, _polys)
+    return _bbox_cover_frac(bbox, occluder["bbox"])
+
+
+def _append_joint_review_reason(scene: dict, reason: str) -> None:
+    """Append a reason to an EXISTING review_reasons list only.
+
+    The shared-list pattern compile_world_recipe_to_svg already
+    uses: a fresh scene gains no fields (the build_scene_svg
+    no-mutation pin), but a scene already under review — whose list
+    object the render copy shares with the caller's dict — gets the
+    reason appended (deduplicated). Never raises.
+    """
+    try:
+        if not isinstance(scene, dict):
+            return
+        _existing = scene.get("review_reasons")
+        if not isinstance(_existing, list):
+            return
+        scene["needs_review"] = True
+        if reason not in _existing:
+            _existing.append(reason)
+    except Exception:
+        pass
+
+
 def solve_hero_placement(hero_prop: str, hero_cx: float, hero_cy: float, hero_s: float,
                          framing: str, shot_type: str,
-                         scene: Optional[dict] = None) -> tuple[float, float, float]:
+                         scene: Optional[dict] = None,
+                         occluders=None, notes: Optional[list] = None) -> tuple[float, float, float]:
     """Place a hero inside the design crop window, clear of the actor.
 
     Returns (hero_cx, hero_cy, hero_s). Pure bbox geometry, using the
@@ -1775,6 +2102,21 @@ def solve_hero_placement(hero_prop: str, hero_cx: float, hero_cy: float, hero_s:
     objects (see _HERO_DISCRETE_OBJECTS) outside the centre-by-design
     framings (closeup/macro/top_down/low_angle); every other hero keeps
     the builder placement, as before Stream C:
+
+    Round 4-A joint visibility: when ``occluders`` carries focal
+    bboxes (see _joint_focal_bboxes), the hero must also avoid
+    burying them. Centre-by-design framings keep the old placement
+    (the macro/top_down composition IS the framing) and only record
+    the cover; every other framing runs a focal-avoidance refinement
+    after the existing actor separation (discrete heroes) or from
+    the builder placement (backdrop heroes, previously untouched).
+    A focal whose query is the hero's own subject (same canonical /
+    alias word) is never a move target — it is the same object the
+    dedup/reconcile conflict already owns — it is only recorded.
+    Decisions are appended to ``notes`` (a caller-owned list) with
+    the existing reason vocabulary (hero_covers_focal /
+    hero_moved_for_focal); nothing is recorded when no occluders
+    are passed, so all pre-existing callers are byte-identical.
     1. shrink (drawn-width floor, see below) until the measured hero
        bbox fits the design window, then clamp inside it;
     2. shrink (same floor) and/or push the hero so its edge clears the
@@ -1783,13 +2125,176 @@ def solve_hero_placement(hero_prop: str, hero_cx: float, hero_cy: float, hero_s:
        solver's job.
     """
     _fr = str(framing or "medium").lower()
+    # Round 4-A: focal entries the hero must not bury. Same-subject
+    # focals (the hero's own canonical / alias words) are recorded
+    # but never move targets.
+    _all_occs = _normalise_joint_occluders(occluders) if occluders else []
+    _focal_occs = [o for o in _all_occs if o["kind"] == "focal"]
+    _alias_words = tuple(_HERO_ALIAS_QUERY_WORDS.get(str(hero_prop), ()))
+    def _is_same_subject(_o: dict) -> bool:
+        if _o["canonical"] and _o["canonical"] == str(hero_prop):
+            return True
+        _q = str(_o["query"] or "").lower()
+        return bool(_q and any(_w in _q for _w in _alias_words))
+    _protect = [o for o in _focal_occs if not _is_same_subject(o)]
+    _same_subj = [o for o in _focal_occs if _is_same_subject(o)]
+
+    def _record_cover(_hb: tuple, _entries: list, _moved_from: Optional[dict] = None) -> None:
+        if notes is None:
+            return
+        for _o in _entries:
+            _frac = _bbox_cover_frac(_o["bbox"], _hb)
+            if _frac >= 0.50:
+                _label = _o["canonical"] or _o["label"] or _o["query"]
+                _reason = f"hero_covers_focal:{_label}:{_frac:.2f}"
+                if _reason not in notes:
+                    notes.append(_reason)
+            if _moved_from is not None:
+                _before = _moved_from.get(id(_o))
+                if _before is not None and _before - _frac >= 0.15:
+                    _label = _o["canonical"] or _o["label"] or _o["query"]
+                    _reason = f"hero_moved_for_focal:{_label}:{_before:.2f}->{_frac:.2f}"
+                    if _reason not in notes:
+                        notes.append(_reason)
+
+    def _refine_for_focal(_cx0: float, _cy0: float, _s_tot: float):
+        """Shift/shrink a placed hero so it stops burying focals.
+
+        Candidates are window-edge, window-third, shift-off-centre
+        and focal-clear positions at several scales down to the
+        487px drawn-width floor (0.35x in OTS, mirroring the
+        discrete solver); they are deliberately not clamped into
+        the window — the visibility gate below (at least 80% inside
+        the MID-SHOT window, see _mid_shot_design_window) decides
+        how far out a hero may hang. A candidate wins only if it
+        keeps every protectable focal at most half covered and
+        improves cover by > 0.10; among winners the one covering
+        the actor least, then the largest scale, then the smallest
+        shift wins. Cy never moves.
+        """
+        if not _protect:
+            if _same_subj:
+                _record_cover(_hero_bbox(hero_prop, _cx0, _cy0, _s_tot), _same_subj)
+            return _cx0, _cy0, _s_tot
+        # Visibility is judged against the MID-SHOT window (see
+        # _mid_shot_design_window): the max-zoom window includes
+        # transient zoom_through edge spikes that would veto every
+        # focal-avoiding move for the whole shot.
+        try:
+            _win_left, _win_right = _mid_shot_design_window(scene, hero_cx=_cx0)
+        except Exception:
+            try:
+                _win_left, _win_right = design_crop_window(scene, hero_cx=_cx0)
+            except Exception:
+                _win_left, _win_right = 0.0, 1080.0
+        _win_w = max(1.0, _win_right - _win_left)
+        _hb0 = _hero_bbox(hero_prop, _cx0, _cy0, _s_tot)
+        _covers0 = {id(_o): _bbox_cover_frac(_o["bbox"], _hb0) for _o in _protect}
+        _max0 = max(_covers0.values()) if _covers0 else 0.0
+        if _max0 <= 0.50:
+            _record_cover(_hb0, _protect + _same_subj)
+            return _cx0, _cy0, _s_tot
+        # Actor core box (design coords) as a tie-breaker only: the
+        # runtime actor solver owns actor/hero separation; the hero
+        # must not trade a buried focal for a buried actor.
+        _actor_box = None
+        try:
+            from modules.cartoon_engine import actor_box_from_xy, design_actor_anchor
+            _sc = scene if isinstance(scene, dict) else {}
+            _sx0 = float(_sc.get("stickman_x", 0.5)); _sy0 = float(_sc.get("stickman_y", 0.67))
+            _ax, _ay, _ss = design_actor_anchor(_sc, _sx0, _sy0)
+            _actor_box = actor_box_from_xy(_ax * 1080.0, _ay * 1920.0, _ss,
+                                           str(_sc.get("stickman_anim") or ""), core=True)
+        except Exception:
+            _actor_box = None
+        _nominal = float(_HERO_NOMINAL_W.get(hero_prop, 620))
+        # Floor on the TOTAL scale, mirroring the discrete solver:
+        # 487px drawn width (or 0.4x builder scale), 0.35x in OTS.
+        _builder_floor = (0.35 * hero_s) if _fr == "ots" else max(
+            0.4 * hero_s, 487.0 / max(1.0, _nominal))
+        _floor_rel = max(0.35, min(1.0, _builder_floor / max(0.05, _s_tot)))
+        # Scale grid NEVER goes below the drawn-width floor: the
+        # fixed steps are kept only when they stay >= _floor_rel
+        # (a 0.55x candidate on a hero whose floor is 0.70x would
+        # shrink it under the 487px pin the phase7/8 tests guard).
+        _mults = []
+        for _m in (1.0, 0.85, 0.70, 0.55, _floor_rel):
+            _m = max(0.35, min(1.0, float(_m)))
+            if _m + 1e-9 < _floor_rel:
+                continue
+            if all(abs(_m - _x) > 1e-6 for _x in _mults):
+                _mults.append(_m)
+        _best80 = None
+        for _m in _mults:
+            _dx0 = _hero_bbox(hero_prop, _cx0, _cy0, _s_tot * _m)[0] - _cx0
+            _dx1 = _hero_bbox(hero_prop, _cx0, _cy0, _s_tot * _m)[2] - _cx0
+            _hw = _dx1 - _dx0
+            _lo = _win_left - _dx0 + 8.0
+            _hi = _win_right - _dx1 - 8.0
+            # Candidate centres: the current position, the
+            # window-clamped edges, the focal-clear positions, the
+            # window thirds, and shifts off the current position.
+            # Candidates are deliberately NOT clamped into the
+            # window: a hero hanging slightly out of the window
+            # (visibility gate below) is the trade that uncovers a
+            # focal a fully-in-window hero cannot clear.
+            _cxs = {_cx0}
+            if _lo <= _hi:
+                _cxs.add(min(max(_cx0, _lo), _hi))
+                _cxs.add(_lo); _cxs.add(_hi)
+            _cxs.add(_win_left + _win_w / 3.0)
+            _cxs.add(_win_left + 2.0 * _win_w / 3.0)
+            for _shift in (_win_w / 4.0, _win_w / 3.0, _win_w / 2.0):
+                _cxs.add(_cx0 - _shift); _cxs.add(_cx0 + _shift)
+            for _o in _protect:
+                _fb = _o["bbox"]
+                _cxs.add(_fb[0] - 12.0 - _dx1)
+                _cxs.add(_fb[2] + 12.0 - _dx0)
+            for _cx in sorted(_cxs):
+                _hb = _hero_bbox(hero_prop, _cx, _cy0, _s_tot * _m)
+                _maxc = max((_bbox_cover_frac(_o["bbox"], _hb) for _o in _protect), default=0.0)
+                _vis_w = max(0.0, min(_hb[2], _win_right) - max(_hb[0], _win_left))
+                _vis = _vis_w / max(1.0, _hb[2] - _hb[0])
+                _acov = _bbox_cover_frac(_actor_box, _hb) if _actor_box else 0.0
+                _key = (_maxc, _acov, -_m, abs(_cx - _cx0))
+                # Single visibility tier: a candidate counts only
+                # when at least 80% of its width stays inside the
+                # design window. A 70% tier let heroes hang far
+                # enough out to break the 487px drawn-width pin
+                # (phase7/8 hero markers), so it is gone: when no
+                # 80% candidate uncovers the focals, the hero stays
+                # and the cover is recorded instead.
+                if _vis >= 0.80 and (_best80 is None or _key < _best80[0]):
+                    _best80 = (_key, _cx, _m, _hb, _maxc, _vis)
+        _chosen = _best80
+        if _chosen is not None:
+            (_key, _cx_b, _m_b, _hb_b, _maxc_b, _vis_b) = _chosen
+            if _maxc_b <= 0.50 and _maxc_b < _max0 - 0.10 and _vis_b >= 0.80:
+                _record_cover(_hb_b, _same_subj)
+                _record_cover(_hb_b, _protect, _covers0)
+                return _cx_b, _cy0, _s_tot * _m_b
+        _record_cover(_hb0, _protect + _same_subj)
+        return _cx0, _cy0, _s_tot
+
     # Old-behaviour scope (Round 3/4): closeup/macro/top_down/low_angle
-    # centre the hero by design and are never separated; large
-    # (non-discrete) heroes loom behind the actor and keep the builder
-    # placement untouched. Only discrete objects are solved here.
-    if _fr in ("closeup", "macro", "top_down", "low_angle"):
+    # centre the hero by design and are never separated; the framing
+    # itself decides what is visible, so a focal buried there is
+    # recorded, not moved (the crop recorder owns the exclusion).
+    # Anchor-bound heroes (fire_sword) join them: their fragment is
+    # seated relative to the actor's hand, so moving the hero would
+    # rewrite the anchor contract — record, never move.
+    if _fr in ("closeup", "macro", "top_down", "low_angle") or hero_prop in _HERO_USES_ACTOR_ANCHOR:
+        if _focal_occs:
+            _record_cover(_hero_bbox(hero_prop, hero_cx, hero_cy, hero_s),
+                          _protect + _same_subj)
         return hero_cx, hero_cy, hero_s
     if hero_prop not in _HERO_DISCRETE_OBJECTS:
+        # Backdrop heroes kept the builder placement before Stream C.
+        # With focal occluders they now run the focal refinement from
+        # that placement; without occluders this is unreachable
+        # (identical return), so pre-existing callers are unchanged.
+        if _focal_occs:
+            return _refine_for_focal(hero_cx, hero_cy, hero_s)
         return hero_cx, hero_cy, hero_s
     _win_left, _win_right = design_crop_window(scene, hero_cx=hero_cx)
     _win_w = _win_right - _win_left
@@ -1927,16 +2432,22 @@ def solve_hero_placement(hero_prop: str, hero_cx: float, hero_cy: float, hero_s:
                     _cx = min(max(_cx, _lo), _hi) if _lo <= _hi else _cx
     except Exception:
         pass
+    if _focal_occs:
+        return _refine_for_focal(_cx, hero_cy, hero_s * _scale)
     return _cx, hero_cy, hero_s * _scale
 
 
 def _hero_placement(scene: dict, framing: str, shot_type: str,
-                    hero_prop: str) -> tuple[float, float, float]:
+                    hero_prop: str,
+                    occluders=None, notes: Optional[list] = None) -> tuple[float, float, float]:
     """Single hero-placement rule shared by both builders.
 
     Initial (cx, cy, s) follow the builders' long-standing placement
     (thirds offsets, closeup/macro/top_down/low_angle centres), then
     solve_hero_placement fits/separates by bbox. Returns (cx, cy, s).
+    ``occluders``/``notes`` (Round 4-A) forward focal bboxes and the
+    decision record to the solver; without them the placement is
+    exactly the pre-Round-4-A one.
     """
     _st = str(shot_type or "medium").lower()
     _fr = str(framing or "medium").lower()
@@ -1953,7 +2464,8 @@ def _hero_placement(scene: dict, framing: str, shot_type: str,
         _cx, _cy, _s = _cx, 1125.0, 1.0
     if not hero_prop:
         return _cx, _cy, _s
-    _cx, _cy, _s = solve_hero_placement(hero_prop, _cx, _cy, _s, _fr, _st, scene)
+    _cx, _cy, _s = solve_hero_placement(hero_prop, _cx, _cy, _s, _fr, _st, scene,
+                                        occluders=occluders, notes=notes)
     return _cx, _cy, _s
 
 
@@ -2891,6 +3403,42 @@ def _plan_ground(family: str, theme: str, is_dark: bool, bot_s: str,
     return parts
 
 
+def _svg_fragment_bbox(fragment: str) -> Optional[tuple[float, float, float, float]]:
+    """Approximate drawn bbox of one SVG fragment string (absolute coords).
+
+    Regex over shape attributes only (circle/ellipse/rect/line/
+    polygon/polyline/path control points); transforms are ignored,
+    so the box is an upper bound — used only for the Round 4-A
+    plan-view cover recording, never for placement. Returns None
+    when no shape coordinates are found. Never raises.
+    """
+    try:
+        _pts: list[tuple[float, float]] = []
+        for _m in re.finditer(r'<circle[^>]*cx="([-\d.]+)"[^>]*cy="([-\d.]+)"[^>]*r="([-\d.]+)"', fragment):
+            _cx, _cy, _r = (float(v) for v in _m.groups())
+            _pts += [(_cx - _r, _cy - _r), (_cx + _r, _cy + _r)]
+        for _m in re.finditer(r'<ellipse[^>]*cx="([-\d.]+)"[^>]*cy="([-\d.]+)"[^>]*rx="([-\d.]+)"[^>]*ry="([-\d.]+)"', fragment):
+            _cx, _cy, _rx, _ry = (float(v) for v in _m.groups())
+            _pts += [(_cx - _rx, _cy - _ry), (_cx + _rx, _cy + _ry)]
+        for _m in re.finditer(r'<rect[^>]*x="([-\d.]+)"[^>]*y="([-\d.]+)"[^>]*width="([-\d.]+)"[^>]*height="([-\d.]+)"', fragment):
+            _x, _y, _w, _h = (float(v) for v in _m.groups())
+            _pts += [(_x, _y), (_x + _w, _y + _h)]
+        for _m in re.finditer(r'<(?:polygon|polyline)[^>]*points="([^"]+)"', fragment):
+            _nums = [float(v) for v in re.split(r"[,\s]+", _m.group(1).strip()) if v]
+            _pts += [(_nums[i], _nums[i + 1]) for i in range(0, len(_nums) - 1, 2)]
+        for _m in re.finditer(r'<line[^>]*x1="([-\d.]+)"[^>]*y1="([-\d.]+)"[^>]*x2="([-\d.]+)"[^>]*y2="([-\d.]+)"', fragment):
+            _pts += [(float(_m.group(1)), float(_m.group(2))), (float(_m.group(3)), float(_m.group(4)))]
+        for _m in re.finditer(r'<path[^>]*d="([^"]+)"', fragment):
+            _nums = [float(v) for v in re.findall(r"-?\d*\.?\d+(?:e-?\d+)?", _m.group(1))]
+            _pts += [(_nums[i], _nums[i + 1]) for i in range(0, len(_nums) - 1, 2)]
+        if not _pts:
+            return None
+        return (min(p[0] for p in _pts), min(p[1] for p in _pts),
+                max(p[0] for p in _pts), max(p[1] for p in _pts))
+    except Exception:
+        return None
+
+
 def _build_plan_view_svg(scene: dict, theme: str, mood: str, rng: random.Random) -> str:
     """Compile a top-down plan-view backdrop: flat ground + flat hero.
 
@@ -2914,6 +3462,7 @@ def _build_plan_view_svg(scene: dict, theme: str, mood: str, rng: random.Random)
     # render-time split, and dropped side-view sprites are recorded
     # in data-plan-view-notes rather than drawn silently.
     plan_notes: list[str] = list(scene.get("_plan_view_asset_notes") or [])
+    _plan_glyph_boxes: list = []  # (canonical, slot bbox) for the hero-cover record
     _recipe = scene.get("world_recipe") if isinstance(scene.get("world_recipe"), dict) else None
     if not _recipe:
         try:
@@ -2944,9 +3493,15 @@ def _build_plan_view_svg(scene: dict, theme: str, mood: str, rng: random.Random)
         _frag, _src = _plan_focal(_q, _px_n * 1080.0, _py_n * 1920.0, (210.0 * _sc) / 200.0)
         if _frag:
             parts.append(_frag)
+            # Round 4-A: the glyph slot box (200-box scaled by
+            # (210*scale)/200) for the hero-cover record below.
+            _half = 100.0 * (210.0 * _sc) / 200.0
+            _gcx, _gcy = _px_n * 1080.0, _py_n * 1920.0
             try:
                 from modules.focal_registry import canonical_query as _canon_q
                 _emitted_canonicals.add(_canon_q(_q))
+                _plan_glyph_boxes.append((_canon_q(_q), (_gcx - _half, _gcy - _half,
+                                                         _gcx + _half, _gcy + _half)))
             except Exception:
                 pass
         elif str(_src).startswith("dropped:"):
@@ -3025,21 +3580,45 @@ def _build_plan_view_svg(scene: dict, theme: str, mood: str, rng: random.Random)
                         plan_notes.append(f"plan_view_dropped:{_it.get('plan_key')}:no_flat_fragment")
                     elif _frag2:
                         parts.append(_frag2)
+                        _half2 = 105.0 * _sm
+                        _plan_glyph_boxes.append((_dup_canon or str(_it.get("plan_key") or ""),
+                                                  (_cx - _half2, _cy - _half2,
+                                                   _cx + _half2, _cy + _half2)))
                     elif str(_src2).startswith("dropped:"):
                         plan_notes.append(f"plan_view_{_src2}:{_it.get('plan_key')}")
         except Exception:
             pass
+    # Round 4-A: the flat hero is drawn AFTER the glyphs, so a
+    # glyph fully inside its fragment bbox is buried. The fragment
+    # is built once here (same rng position as the old call below,
+    # so downstream random draws are unchanged); a fully-covered
+    # glyph is recorded in the existing plan-view notes channel.
+    # The hero is centred by design on a plan view — it is recorded,
+    # never moved.
+    _plan_hero_frag: Optional[str] = None
+    _pv_intent = scene.get("shot_intent") if isinstance(scene.get("shot_intent"), dict) else {}
+    _pv_hero = str(_pv_intent.get("hero_prop") or "")
+    if _pv_hero:
+        from modules.vector_assets import plan_view_fragment as _pv_frag_fn
+        _plan_hero_frag, _pv_hero_w = _pv_frag_fn(_pv_hero, 540.0, 740.0, 1.0, rng)
+        _hb_pv = _svg_fragment_bbox(_plan_hero_frag) if _plan_hero_frag else None
+        if _hb_pv:
+            for _gcanon, _gbox in _plan_glyph_boxes:
+                if not _gcanon:
+                    continue
+                _gfrac = _bbox_cover_frac(_gbox, _hb_pv)
+                if _gfrac >= 0.999:
+                    _reason = f"hero_covers_focal:{_gcanon}:{_gfrac:.2f}"
+                    plan_notes.append(_reason)
+                    _append_joint_review_reason(scene, _reason)
     if plan_notes:
         parts.append(f'<g data-plan-view-notes="{xml_esc(" | ".join(plan_notes))}"></g>')
     if _arch_skipped:
         parts.append(f'<g data-plan-arch-skipped="{xml_esc(",".join(_arch_skipped))}"></g>')
     intent = scene.get("shot_intent") if isinstance(scene.get("shot_intent"), dict) else {}
     hero_prop = str(intent.get("hero_prop") or "")
-    if hero_prop:
-        from modules.vector_assets import plan_view_fragment
-        frag, _hero_w = plan_view_fragment(hero_prop, 540.0, 740.0, 1.0, rng)
-        if frag:
-            parts.append(frag)
+    if _plan_hero_frag:
+        parts.append(_plan_hero_frag)
     fx = intent.get("fx") or []
     if "fog" in fx or str(intent.get("mood") or "") == "fog":
         for (mx, my, mrx) in ((240, 420, 300), (820, 700, 340), (300, 1500, 320), (760, 1620, 300)):
@@ -3095,7 +3674,9 @@ def _build_plan_view_svg(scene: dict, theme: str, mood: str, rng: random.Random)
     return _svg_wrap("", "\n".join(parts))
 
 
-def _bg_object_overlay(scene: dict, floor_y: int = 1460) -> str:
+def _bg_object_overlay(scene: dict, floor_y: int = 1460,
+                       preset_occluders=None,
+                       entries_out: Optional[list] = None) -> str:
     """Midground objects from bg_description for no-recipe backdrops.
 
     Fix-6 Stream B: shots with no world_recipe (preset painter /
@@ -3109,6 +3690,18 @@ def _bg_object_overlay(scene: dict, floor_y: int = 1460) -> str:
     reason instead of an indeterminate placeholder square. Reasons
     ride in ``data-bg-object-notes`` so QA extraction can see them
     without mutating the scene.
+
+    Round 4-A joint visibility: a prop whose slot box is buried
+    (>=50% covered) by a preset backdrop mass, the design-time
+    actor box, or an already-placed focal is retried at the other
+    reconcile slots and kept at the least-covered one when that
+    brings it under half covered (``focal_moved``); otherwise it
+    stays at its slot with a ``focal_covered`` reason. The hero
+    bbox is deliberately NOT a retry occluder here — the hero
+    moves for the focal (solve_hero_placement), so counting it
+    would move both sides at once. Final drawn bboxes are appended
+    to ``entries_out`` when given, so the hero builder places
+    against the focal positions actually drawn.
     """
     # Until-round-2: NO early return on an empty bg_description. The
     # shared reconcile consumes the scene diagram even with no prose
@@ -3125,6 +3718,44 @@ def _bg_object_overlay(scene: dict, floor_y: int = 1460) -> str:
     intent = scene.get("shot_intent") if isinstance(scene.get("shot_intent"), dict) else {}
     hero_prop = str(intent.get("hero_prop") or "")
     decision = _dedup_decision(hero_prop, str(intent.get("subject") or ""), list(intent.get("fx") or []))
+    # Round 4-A retry occluders: preset masses + design-time actor box.
+    _retry_occs = _normalise_joint_occluders(preset_occluders)
+    try:
+        from modules.cartoon_engine import actor_box_from_xy as _ab_fn, design_actor_anchor as _anchor_fn
+        _sx0 = float(scene.get("stickman_x", 0.5)); _sy0 = float(scene.get("stickman_y", 0.67))
+        _ax, _ay, _ss = _anchor_fn(scene, _sx0, _sy0)
+        _retry_occs.append({"bbox": _ab_fn(_ax * 1080.0, _ay * 1920.0, _ss,
+                                           str(scene.get("stickman_anim") or ""), core=True),
+                            "label": "actor", "query": "", "canonical": "", "kind": "actor"})
+    except Exception:
+        pass
+    _entries_by_query: dict[str, list] = {}
+    for _e in _joint_focal_bboxes(scene, floor_y, apply_dedup=True):
+        _entries_by_query.setdefault(_e["query"], []).append(_e)
+    _placed: list[tuple] = []
+
+    def _cover_of(_b: tuple) -> tuple[float, float, str]:
+        """(hard cover, actor cover, kinds).
+
+        Hard cover is the worst cover by a preset mass or an
+        already-placed focal — solid geometry the focal cannot be
+        seen through. The actor box is reported separately: a
+        stickman is thin inside its core box (and the runtime
+        solver moves it), so its bbox cover must never veto a
+        move out of a solid mass, but it still breaks ties and
+        is named in the recorded reason.
+        """
+        _hard, _actor, _kinds = 0.0, 0.0, []
+        for _o in list(_retry_occs) + [{"bbox": _p, "kind": "focal"} for _p in _placed]:
+            _c = _occluder_cover_frac(_b, _o)
+            if _o["kind"] == "actor":
+                _actor = max(_actor, _c)
+            elif _c > _hard:
+                _hard = _c
+            if _c >= 0.25 and _o["kind"] not in _kinds:
+                _kinds.append(_o["kind"])
+        return _hard, _actor, ",".join(_kinds)
+
     drawn: list[str] = []
     queries: list[str] = []
     for fp in props[:4]:
@@ -3145,10 +3776,54 @@ def _bg_object_overlay(scene: dict, floor_y: int = 1460) -> str:
             sc_f = max(0.5, min(2.6, float(fp.get("scale") or 1.15)))
         except (TypeError, ValueError):
             sc_f = 1.15
+        _entry = None
+        _cands = _entries_by_query.get(q) or []
+        if _cands:
+            _entry = dict(_cands.pop(0))
+        if _entry is not None:
+            _canon = _entry["canonical"]
+            _orig_slot = str(_entry.get("slot") or slot_name)
+            _orig_box = _entry["bbox"]
+            _orig_hard, _orig_actor, _orig_kinds = _cover_of(_orig_box)
+            if _orig_hard >= 0.50:
+                _best_slot, _best_box, _best_hard, _best_actor = (
+                    _orig_slot, _orig_box, _orig_hard, _orig_actor)
+                for _alt in ("back_wall_left", "back_wall_right", "center_back",
+                             "left_floor", "right_floor"):
+                    if _alt == _orig_slot:
+                        continue
+                    _apx, _apy = _slot_xy(_alt, floor_y)
+                    _hw = (_orig_box[2] - _orig_box[0]) / 2.0
+                    _hh = (_orig_box[3] - _orig_box[1]) / 2.0
+                    _abox = (_apx * 1080.0 - _hw, _apy * 1920.0 - _hh,
+                             _apx * 1080.0 + _hw, _apy * 1920.0 + _hh)
+                    _ah, _aa, _ak = _cover_of(_abox)
+                    if (_ah <= 0.50 and _ah <= _orig_hard - 0.25
+                            and (_ah, _aa) < (_best_hard, _best_actor)):
+                        _best_slot, _best_box, _best_hard, _best_actor = _alt, _abox, _ah, _aa
+                if _best_slot != _orig_slot:
+                    _reason = (f"focal_moved:{_canon}:{_orig_slot}->{_best_slot}:"
+                               f"{_orig_hard:.2f}->{_best_hard:.2f}")
+                    reasons.append(_reason)
+                    _append_joint_review_reason(scene, _reason)
+                    slot_name = _best_slot
+                    px, py = _slot_xy(slot_name, floor_y)
+                    _entry = dict(_entry, bbox=_best_box, slot=_best_slot)
+                else:
+                    _reason = f"focal_covered:{_canon}:{_orig_hard:.2f}:{_orig_kinds or 'occluder'}"
+                    reasons.append(_reason)
+                    _append_joint_review_reason(scene, _reason)
         g_xml, _src = _rff(q, px, py, size_px=210.0 * sc_f, flip_x=bool(fp.get("flip_x", False)))
         if g_xml:
             drawn.append(g_xml)
             queries.append(q)
+            if _entry is not None:
+                if entries_out is not None:
+                    entries_out.append(_entry)
+                _placed.append(_entry["bbox"])
+            else:
+                _placed.append((px * 1080.0 - 105.0 * sc_f, py * 1920.0 - 105.0 * sc_f,
+                                px * 1080.0 + 105.0 * sc_f, py * 1920.0 + 105.0 * sc_f))
         else:
             reasons.append(f"bg_object_undrawn:{q}:no_fragment_or_iconify")
     if not drawn and not reasons:
@@ -3201,7 +3876,14 @@ def _build_recipe_hero_overlay(scene: dict, base_svg: str, mood: str, rng: rando
     shot_type = str(scene.get("shot_type") or "medium").lower()
 
     # Stream C: single placement rule (initial position + bbox solver).
-    hero_cx, hero_cy, hero_s = _hero_placement(scene, framing, shot_type, hero_prop)
+    # Round 4-A: the hero is placed against the focal bboxes the
+    # recipe compiler already drew into the base SVG.
+    _vis_notes: list[str] = []
+    _focal_occs: list[dict] = []
+    if hero_prop:
+        _focal_occs = _joint_focal_bboxes(scene)
+    hero_cx, hero_cy, hero_s = _hero_placement(scene, framing, shot_type, hero_prop,
+                                               occluders=_focal_occs, notes=_vis_notes)
 
     anchor: Optional[tuple[float, float]] = None
     try:
@@ -3240,6 +3922,13 @@ def _build_recipe_hero_overlay(scene: dict, base_svg: str, mood: str, rng: rando
     for tok in ("black_smoke", "collapse", "burn_ash"):
         if tok in overlay_fx:
             parts.append(_fx_fragment(tok, rng, theme=str(scene.get("world_theme") or ""), framing=framing))
+    # Round 4-A: visibility decisions ride the existing
+    # data-bg-object-notes channel (and the scene's existing
+    # review_reasons list, when one exists) — no new channel.
+    if _vis_notes:
+        parts.append(f'<g data-bg-object-notes="{xml_esc(" | ".join(_vis_notes))}"></g>')
+        for _r in _vis_notes:
+            _append_joint_review_reason(scene, _r)
 
     idx = base_svg.rfind("</svg>")
     return base_svg[:idx] + "\n".join(parts) + "\n</svg>" + base_svg[idx + len("</svg>"):]
@@ -3280,6 +3969,7 @@ def _build_shot_intent_svg(scene: dict, theme: str, mood: str, rng: random.Rando
     # and the flash bolt must both stay clear of the actor's head).
     _head_x = _head_x_from_scene(scene)
     parts: list[str] = []
+    _focal_entries: list[dict] = []
     if framing == "top_down":
         # Stream A: direct callers get the same plan-view compiler as
         # _build_scene_svg_core (which intercepts top-down first, so
@@ -3311,7 +4001,10 @@ def _build_shot_intent_svg(scene: dict, theme: str, mood: str, rng: random.Rando
         parts.append(f'<line x1="0" y1="{floor_y}" x2="1080" y2="{floor_y}" stroke="{INK}" stroke-width="6"/>')
         # Fix-6 Stream B: bg_description objects on the no-recipe
         # path, behind the hero, via the shared reconcile helper.
-        _bg_ov = _bg_object_overlay(scene, floor_y)
+        # Round 4-A: the overlay reports the bboxes it actually drew
+        # (after any slot retry) so the hero places against them.
+        _focal_entries: list[dict] = []
+        _bg_ov = _bg_object_overlay(scene, floor_y, entries_out=_focal_entries)
         if _bg_ov:
             parts.append(_bg_ov)
 
@@ -3322,7 +4015,12 @@ def _build_shot_intent_svg(scene: dict, theme: str, mood: str, rng: random.Rando
 
     # Hero placement: single rule shared with the recipe overlay
     # (Stream C _hero_placement: thirds offsets + bbox solver).
-    hero_cx, hero_cy, hero_s = _hero_placement(scene, framing, shot_type, hero_prop)
+    # Round 4-A: focal bboxes drawn above (the top_down branch
+    # returns before this point, so _focal_entries is always set).
+    _vis_notes: list[str] = []
+    hero_cx, hero_cy, hero_s = _hero_placement(
+        scene, framing, shot_type, hero_prop,
+        occluders=_focal_entries, notes=_vis_notes)
     # Phase 8 fx overlays (same tokens/order as the recipe overlay).
     overlay_fx = _resolve_overlay_fx(scene, intent)
     anchor: Optional[tuple[float, float]] = None
@@ -3354,6 +4052,12 @@ def _build_shot_intent_svg(scene: dict, theme: str, mood: str, rng: random.Rando
         )
     frag, _hero_w = _hero_fragment(hero_prop, hero_cx, hero_cy, hero_s, rng, anchor=anchor)
     parts.append(frag)
+    # Round 4-A: visibility decisions on the existing
+    # data-bg-object-notes channel (+ existing review_reasons list).
+    if _vis_notes:
+        parts.append(f'<g data-bg-object-notes="{xml_esc(" | ".join(_vis_notes))}"></g>')
+        for _r in _vis_notes:
+            _append_joint_review_reason(scene, _r)
 
     for tok in ("black_smoke", "collapse", "burn_ash"):
         if tok in overlay_fx:
@@ -3399,7 +4103,12 @@ def build_scene_svg(scene: Optional[dict], theme: str) -> str:
                 and not _is_top_down_scene(scene)):
             from modules.world_composer import infer_offline_world_recipe as _infer_rc
             if not _infer_rc(scene, str(scene.get("_topic") or "")):
-                _ov = _bg_object_overlay(scene, 1460)
+                # Round 4-A: the preset backdrop masses are registered
+                # as occluders, so a focal buried inside the volcano
+                # cone (or the other registered masses) is retried at
+                # a clearer slot instead of drawn as a detail on it.
+                _ov = _bg_object_overlay(scene, 1460,
+                                         preset_occluders=_preset_backdrop_occluders(theme, scene))
                 if _ov:
                     _vig = '<rect x="0" y="0" width="1080" height="1920" fill="url(#vignetteGrad)"/>'
                     if _vig in svg_text:

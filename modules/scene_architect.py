@@ -343,6 +343,46 @@ def _attach_scene_diagram(sc: dict, sg: dict) -> None:
         sg["scene_objects"] = objs
 
 
+def _attach_focal_repetition_context(scenes: list[dict]) -> None:
+    """Attach R4-D per-shot focal-repetition context to every scene.
+
+    This is the ONE episode-level function that sees all scenes with
+    their stored world_recipes before render (generate_storyboard /
+    the QA driver / the server architect endpoint all call it after
+    the recipes are set), so it is where the cross-shot repetition
+    plan is computed and carried: each scene gets a
+    ``_focal_repetition`` list of {query, slot, scale, occurrence,
+    demoted_scale} entries, which the render reconcile reads when no
+    explicit ``episode_scenes`` parameter reaches it. Scenes with no
+    demote candidate carry no key (a stale key is removed on
+    re-run). Never raises: a failure here must not block the
+    architect leg — reconcile without context behaves as before.
+    The custom scene-graph compile path is untouched: diagram /
+    static props are per-shot explicit placements, not template
+    repetition, so they are never demoted.
+    """
+    if not isinstance(scenes, list):
+        return
+    try:
+        from modules.world_composer import (
+            _FOCAL_REPETITION_KEY as _KEY,
+            focal_repetition_entries,
+        )
+    except Exception:
+        return
+    for sc in scenes:
+        if not isinstance(sc, dict):
+            continue
+        try:
+            entries = focal_repetition_entries(sc, scenes)
+        except Exception:
+            continue
+        if entries:
+            sc[_KEY] = entries
+        else:
+            sc.pop(_KEY, None)
+
+
 def think_and_architect_episode(
     topic: str,
     scenes: list[dict],
@@ -356,6 +396,10 @@ def think_and_architect_episode(
     """
     from modules.script_gen import WORLD_THEMES, _call_llm, _extract_json
     from modules.vector_assets import _make_item
+
+    # R4-D first, before any early return / AI leg: attach the
+    # cross-shot focal-repetition context for the whole episode.
+    _attach_focal_repetition_context(scenes)
 
     targets = [sc for sc in scenes if (not only_scene_id or sc.get("id") == only_scene_id)]
     if not targets:

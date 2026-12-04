@@ -16,6 +16,8 @@ from xml.sax.saxutils import escape as xml_esc
 
 from modules.context_gate import (
     NON_FOCAL_WORDS,
+    OBJECT_VOCABULARY,
+    classify_object,
     match_described_objects,
     object_allowed,
     scene_has_lightning_evidence,
@@ -964,7 +966,313 @@ def scene_objects_from_bg(bg_description: str) -> list[dict]:
     return entries
 
 
-def reconcile_recipe_with_description(recipe, scene: Optional[dict] = None) -> tuple[dict, list[str]]:
+# ── R4-D: per-shot focal repetition demotion ─────────────────────────────
+# A storyboard recipe is often copied verbatim across every shot of an
+# episode (rule 10 in the script prompt: same location = same recipe),
+# so the SAME focal prop — same query, same slot, same scale — is
+# drawn at full prominence in shots whose own text never names it
+# (the F5 gear/clock template). Rule 3c rightly keeps a focal the
+# recipe names, but the recipe alone cannot tell "this shot's object"
+# from "background pattern repeated everywhere". The mechanism below
+# is general (no topic names, no per-query patches): a repeated
+# focal prop's prominence depends on THIS shot's own evidence.
+#
+# ONE mechanism, applied at the single reconcile point, after the
+# kept list is built (so gating, the diagram, the 4-prop cap and
+# rule 3c are untouched): a kept focal prop is DEMOTED — its scale
+# is multiplied by 0.6 (floored at 0.5), slot unchanged, prop kept
+# and drawn — when ALL of these hold:
+#   * it is the 2nd-or-later occurrence of the same (query, slot,
+#     scale) signature in episode order (a combined prop also
+#     registers its components, e.g. a "clock tower" at a slot
+#     counts as a prior "clock" at that slot/scale);
+#   * THIS shot does not name it in bg_description /
+#     action_description / visual_action (or as the shot_intent
+#     subject/hero, or as an explicit scene diagram object).
+#     Narration / title are NEVER evidence: narration is dialogue
+#     about concepts, not a description of the shot's place;
+#   * it is not a celestial prop (sun / sunset sun / moon / stars /
+#     planet): a repeated sky disc is the sky itself, and demoting
+#     it would break the single-celestial role the sky painters key
+#     on (focal_props_have_celestial).
+# A first occurrence is always kept at full scale; an evidenced
+# repeat is kept; a demotion is recorded in ``reasons`` (surfaced
+# to review_reasons by the compile caller) — never silent, never a
+# drop. Diagram-derived props (they carry width_px/height_px from
+# the per-shot diagram) are per-shot explicit placements and are
+# never demoted.
+#
+# Episode context reaches reconcile two ways, both explicit, never
+# global state: (1) the ``episode_scenes`` parameter (a list of the
+# episode's scene dicts, in order); (2) a scene-carried
+# ``_focal_repetition`` list attached by scene_architect's
+# episode-level ``think_and_architect_episode`` (the one function
+# that sees every scene with its stored recipe before render).
+# With neither, reconcile behaves exactly as before.
+
+_FOCAL_REPETITION_KEY = "_focal_repetition"
+_FOCAL_REPETITION_DEMOTE_FACTOR = 0.6
+_FOCAL_REPETITION_MIN_SCALE = 0.5
+# Celestial kinds (context_gate.classify_object) exempt from demotion.
+_CELESTIAL_KINDS = frozenset({"celestial", "sun_disc", "night_sky"})
+# Compound phrases that name a TOWER / mechanism, not a bare clock
+# face: they must not evidence a bare "clock" focal (same guard the
+# pool's clock-sprite evidence already uses for clock_hands).
+_CLOCK_COMPOUND_PHRASES = (
+    "clock tower", "clock towers", "clocktower", "clockwork", "tháp đồng hồ",
+)
+
+
+def _focal_norm(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(text or "").lower()).strip()
+
+
+def _vocab_canonical_for_query(query: str) -> Optional[str]:
+    """Canonical vocabulary key for a query, or None (open vocabulary)."""
+    q = _focal_norm(query)
+    if not q:
+        return None
+    for canonical, phrases in OBJECT_VOCABULARY:
+        if q == _focal_norm(canonical):
+            return canonical
+        for ph in phrases:
+            if q == _focal_norm(ph):
+                return canonical
+    return None
+
+
+def _shot_names_focal(scene: dict, query: str) -> bool:
+    """True when THIS shot's own describing text names ``query``.
+
+    Evidence fields only: bg_description, action_description,
+    visual_action, plus the shot_intent subject/hero and an explicit
+    scene diagram object. Narration and title are never consulted.
+    """
+    if not isinstance(scene, dict):
+        return False
+    q = _focal_norm(query)
+    if not q:
+        return False
+    intent = scene.get("shot_intent")
+    if isinstance(intent, dict):
+        for key in ("subject", "hero_prop"):
+            if _focal_norm(intent.get(key) or "") == q:
+                return True
+    # An explicit per-shot diagram object naming the query is the
+    # shot itself placing it.
+    try:
+        from modules.focal_registry import canonical_query as _cq
+    except Exception:
+        _cq = None
+    qc = _cq(query) if _cq is not None else None
+    for obj in (scene.get("scene_objects") or []):
+        if not isinstance(obj, dict):
+            continue
+        oq = str(obj.get("query") or obj.get("name") or "")
+        if _focal_norm(oq) == q:
+            return True
+        if qc and _cq is not None and _cq(oq) == qc:
+            return True
+    vocab_canon = _vocab_canonical_for_query(query)
+    for field in ("bg_description", "action_description", "visual_action"):
+        raw = str(scene.get(field) or "")
+        if not raw:
+            continue
+        text = raw.lower()
+        # A clock-tower / clockwork phrase names the tower or the
+        # mechanism, not a bare clock face.
+        if q == "clock":
+            for phrase in _CLOCK_COMPOUND_PHRASES:
+                text = text.replace(phrase, " ")
+        if vocab_canon is not None and vocab_canon in match_described_objects(text):
+            return True
+        padded = f" {_focal_norm(text)} "
+        if f" {q} " in padded or f" {q}s " in padded or f" {q}es " in padded:
+            return True
+    return False
+
+
+def _is_celestial_focal(query: str) -> bool:
+    """True for sun / sunset / moon / star / planet focal props."""
+    try:
+        from modules.focal_registry import canonical_query as _cq
+    except Exception:
+        _cq = None
+    if _cq is not None and _cq(str(query or "")) in _CELESTIAL_DIAGRAM_CANONS:
+        return True
+    try:
+        kinds = classify_object(str(query or ""))
+    except Exception:
+        return False
+    return bool(kinds & _CELESTIAL_KINDS)
+
+
+def _focal_signature(query: str, slot, scale) -> tuple:
+    """Identity of one focal placement: canonical query + slot + scale."""
+    try:
+        from modules.focal_registry import canonical_query as _cq
+        canon = _cq(str(query or "")) or ""
+    except Exception:
+        canon = ""
+    if not canon:
+        canon = _focal_norm(query).replace(" ", "_")
+    try:
+        sc = round(float(scale), 2)
+    except (TypeError, ValueError):
+        sc = 1.15
+    return (canon, str(slot or "").strip(), sc)
+
+
+def _repetition_keys_for_prop(query: str, slot, scale) -> set:
+    """Signatures one stored prop registers: its own, plus its
+    combined-prop components (a clock tower IS a clock at its slot)."""
+    own = _focal_signature(query, slot, scale)
+    keys = {own}
+    try:
+        from modules.focal_registry import canonical_query as _cq
+        canon = _cq(str(query or "")) or ""
+    except Exception:
+        canon = ""
+    for part in _COMBINED_PARTS.get(canon, ()):  # defined below; runtime lookup
+        keys.add((part, own[1], own[2]))
+    return keys
+
+
+def _episode_repetition_plan(episode_scenes, current_scene, recipe) -> dict:
+    """Demote entries for one scene, keyed by focal signature.
+
+    Counts stored world_recipe focal props of EARLIER shots in
+    episode order (gated-out props do not register: they never
+    drew, so they are no visible repetition). Returns
+    {signature: {"query","slot","scale","occurrence","demoted_scale"}}
+    for 2nd-or-later, unevidenced, non-celestial occurrences only.
+    """
+    if not isinstance(episode_scenes, (list, tuple)) or not episode_scenes:
+        return {}
+    if not isinstance(current_scene, dict):
+        current_scene = {}
+    cur_idx = None
+    for i, s in enumerate(episode_scenes):
+        if s is current_scene:
+            cur_idx = i
+            break
+    if cur_idx is None:
+        cur_id = current_scene.get("id")
+        cur_num = current_scene.get("scene_number")
+        for i, s in enumerate(episode_scenes):
+            if not isinstance(s, dict):
+                continue
+            if cur_id is not None and s.get("id") == cur_id:
+                cur_idx = i
+                break
+            if cur_num is not None and s.get("scene_number") == cur_num:
+                cur_idx = i
+                break
+    if cur_idx is None:
+        cur_idx = len(episode_scenes)
+    prior_counts: dict = {}
+    for s in episode_scenes[:cur_idx]:
+        if not isinstance(s, dict):
+            continue
+        stored = s.get("world_recipe")
+        if not isinstance(stored, dict):
+            continue
+        theme = str(s.get("world_theme") or "")
+        for fp in (stored.get("focal_props") or []):
+            if not isinstance(fp, dict):
+                continue
+            fq = str(fp.get("query") or "").strip()
+            if not fq:
+                continue
+            try:
+                ok, _why = object_allowed(s, fq, theme)
+            except Exception:
+                ok = True
+            if not ok:
+                continue
+            for key in _repetition_keys_for_prop(fq, fp.get("slot"), fp.get("scale")):
+                prior_counts[key] = prior_counts.get(key, 0) + 1
+    plan: dict = {}
+    cur_props = []
+    if isinstance(recipe, dict):
+        cur_props = recipe.get("focal_props") or []
+    for fp in cur_props:
+        if not isinstance(fp, dict):
+            continue
+        fq = str(fp.get("query") or "").strip()
+        if not fq:
+            continue
+        sig = _focal_signature(fq, fp.get("slot"), fp.get("scale"))
+        occurrence = prior_counts.get(sig, 0) + 1
+        if occurrence < 2:
+            continue
+        if _is_celestial_focal(fq):
+            continue
+        if _shot_names_focal(current_scene, fq):
+            continue
+        try:
+            old_scale = float(fp.get("scale") or 1.15)
+        except (TypeError, ValueError):
+            old_scale = 1.15
+        demoted = max(_FOCAL_REPETITION_MIN_SCALE,
+                      round(old_scale * _FOCAL_REPETITION_DEMOTE_FACTOR, 2))
+        if demoted >= old_scale:
+            continue
+        plan[sig] = {"query": fq, "slot": str(fp.get("slot") or ""),
+                     "scale": old_scale, "occurrence": occurrence,
+                     "demoted_scale": demoted}
+    return plan
+
+
+def focal_repetition_entries(scene: dict, episode_scenes) -> list[dict]:
+    """Demote entries for one scene (the scene-carried context form).
+
+    Pure: reads the scene's stored world_recipe + the episode list,
+    returns a JSON-serialisable list of
+    {query, slot, scale, occurrence, demoted_scale}. Used by
+    scene_architect to attach context at episode-build time, and by
+    the pins. Empty when the scene has no demote candidate.
+    """
+    if not isinstance(scene, dict):
+        return []
+    recipe = scene.get("world_recipe")
+    if not isinstance(recipe, dict):
+        return []
+    plan = _episode_repetition_plan(episode_scenes, scene, recipe)
+    return [dict(entry) for entry in plan.values()]
+
+
+def _resolve_repetition_plan(recipe, scene, episode_scenes) -> dict:
+    """Plan for this reconcile call: explicit param wins, then the
+    scene-carried ``_focal_repetition`` list, else no demotion."""
+    if episode_scenes is not None:
+        return _episode_repetition_plan(episode_scenes, scene, recipe)
+    carried = scene.get(_FOCAL_REPETITION_KEY) if isinstance(scene, dict) else None
+    if isinstance(carried, list) and carried:
+        plan: dict = {}
+        for entry in carried:
+            if not isinstance(entry, dict):
+                continue
+            q = str(entry.get("query") or "").strip()
+            if not q:
+                continue
+            try:
+                old_scale = float(entry.get("scale") or 1.15)
+                demoted = float(entry.get("demoted_scale") or old_scale)
+                occurrence = int(entry.get("occurrence") or 2)
+            except (TypeError, ValueError):
+                continue
+            if demoted >= old_scale or occurrence < 2:
+                continue
+            sig = _focal_signature(q, entry.get("slot"), old_scale)
+            plan[sig] = {"query": q, "slot": str(entry.get("slot") or ""),
+                         "scale": old_scale, "occurrence": occurrence,
+                         "demoted_scale": demoted}
+        return plan
+    return {}
+
+
+def reconcile_recipe_with_description(recipe, scene: Optional[dict] = None, episode_scenes=None) -> tuple[dict, list[str]]:
     """Add bg_description objects missing from a recipe; gate the rest.
 
     Returns (recipe_copy, reasons). ``reasons`` names every described
@@ -973,6 +1281,14 @@ def reconcile_recipe_with_description(recipe, scene: Optional[dict] = None) -> t
     Existing focal props that the context gate rejects are dropped
     with a reason too. Pure: neither the recipe nor the scene is
     mutated, and reconciling an already-reconciled recipe is a no-op.
+
+    ``episode_scenes`` (optional, default None) is the episode's scene
+    dicts in order: when given, a focal prop that repeats the same
+    (query, slot, scale) as an earlier shot and is not named by THIS
+    shot's bg/action text is demoted (scale x0.6, kept and recorded
+    as ``focal_repetition_demoted:<query>:...:occurrence=<n>``) — see
+    the R4-D block above. With no episode context, behaviour is
+    exactly as before.
     """
     if not isinstance(recipe, dict):
         return {}, []
@@ -1243,6 +1559,41 @@ def reconcile_recipe_with_description(recipe, scene: Optional[dict] = None) -> t
                 continue
             kept.append({"query": obj["query"], "slot": slot, "scale": 1.15})
             existing.add(ident)
+    # R4-D: demote template focal props that repeat identically across
+    # the episode without this shot naming them. Applied last, on the
+    # kept list only: gating / diagram / cap / rule 3c above are
+    # untouched, the prop is kept (only smaller), and every demotion
+    # is recorded. Diagram geometry (width_px/height_px) is a
+    # per-shot explicit placement and is never demoted; celestial
+    # props and evidenced repeats are exempt (the plan already
+    # excludes them — re-checked here so a stale carried context
+    # cannot demote them either).
+    _plan = _resolve_repetition_plan(recipe, scene, episode_scenes)
+    if _plan:
+        for _fp in kept:
+            if not isinstance(_fp, dict):
+                continue
+            _q = str(_fp.get("query") or "").strip()
+            if not _q:
+                continue
+            if _fp.get("width_px") is not None or _fp.get("height_px") is not None:
+                continue
+            _entry = _plan.get(_focal_signature(_q, _fp.get("slot"), _fp.get("scale")))
+            if _entry is None:
+                continue
+            if _is_celestial_focal(_q) or _shot_names_focal(scene, _q):
+                continue
+            try:
+                _old = float(_fp.get("scale") or 1.15)
+            except (TypeError, ValueError):
+                continue
+            _new = float(_entry.get("demoted_scale") or _old)
+            if _new >= _old:
+                continue
+            _fp["scale"] = _new
+            reasons.append(
+                f"focal_repetition_demoted:{_q}:slot={_entry.get('slot')}:"
+                f"scale={_old:g}->{_new:g}:occurrence={_entry.get('occurrence')}")
     rc["focal_props"] = kept
     return rc, reasons
 
@@ -1267,7 +1618,7 @@ _COMBINED_PARTS = {
 }
 
 
-def focal_props_for_description(scene: dict, existing_props=None) -> tuple[list[dict], list[str]]:
+def focal_props_for_description(scene: dict, existing_props=None, episode_scenes=None) -> tuple[list[dict], list[str]]:
     """Focal props for a shot with NO world_recipe, via the SAME helper.
 
     The null-recipe branch used to skip reconcile entirely, so
@@ -1288,7 +1639,7 @@ def focal_props_for_description(scene: dict, existing_props=None) -> tuple[list[
         "arch_modules": [],
         "focal_props": [dict(fp) for fp in (existing_props or []) if isinstance(fp, dict)],
     }
-    rc, reasons = reconcile_recipe_with_description(synthetic, scene)
+    rc, reasons = reconcile_recipe_with_description(synthetic, scene, episode_scenes=episode_scenes)
     return list(rc.get("focal_props") or []), reasons
 
 
@@ -1296,6 +1647,7 @@ def compile_world_recipe_to_svg(
     recipe: dict,
     scene: Optional[dict] = None,
     mood: str = "day_sunny",
+    episode_scenes=None,
 ) -> str:
     """Compile a 6-Layer Modular World Recipe into a rich 1080x1920 SVG document."""
     from modules import scene_architect as _sa
@@ -1304,7 +1656,7 @@ def compile_world_recipe_to_svg(
 
     # Stream B: reconcile against bg_description (adds missing objects,
     # gates misplaced ones) before any layer is painted.
-    rc, _reconcile_reasons = reconcile_recipe_with_description(recipe, scene)
+    rc, _reconcile_reasons = reconcile_recipe_with_description(recipe, scene, episode_scenes=episode_scenes)
     # Surface reconcile reasons on scenes that already carry a review
     # channel (the same pattern as _flag_unknown_bg_hint): a stray
     # recipe that was repaired must not be silent. Fresh scenes with

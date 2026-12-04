@@ -2185,6 +2185,48 @@ def _scene_has_collapse_fx(scene: dict) -> bool:
     return "collapse" in fx or str(intent.get("subject") or "") == "collapse"
 
 
+# Round 4-A: the collapse-debris rock table is the single source
+# for both the painter below and the occluder registry
+# (_collapse_debris_bboxes): a focal prop's visibility at time t
+# can be judged against the same rocks the frame will contain.
+# (x_frac, fall_speed px/s, size, spin rad/s, phase)
+_COLLAPSE_DEBRIS_ROCKS = (
+    (0.14, 300.0, 46.0, 0.9, 0.0),
+    (0.31, 420.0, 30.0, -1.3, 0.35),
+    (0.47, 260.0, 58.0, 0.6, 0.62),
+    (0.62, 380.0, 36.0, 1.6, 0.18),
+    (0.78, 310.0, 52.0, -0.8, 0.5),
+    (0.88, 450.0, 28.0, 1.1, 0.77),
+    (0.22, 350.0, 24.0, -1.8, 0.44),
+    (0.69, 290.0, 40.0, 0.7, 0.9),
+)
+
+
+def _collapse_debris_bboxes(stage_size: tuple[int, int], t: float) -> list[tuple[float, float, float, float]]:
+    """Stage-coordinate bboxes of the collapse rocks at time ``t``.
+
+    Same positions/sizes as _draw_collapse_debris (same table, same
+    fall/wrap/drift math); a rock faded out (fade <= 0.01) contributes
+    no bbox. Debris is transient — these bboxes are recording
+    context for the joint-visibility evaluation, never a placement
+    driver on their own.
+    """
+    W, H = int(stage_size[0]), int(stage_size[1])
+    s = W / 1080.0
+    span = H * 1.15
+    out: list[tuple[float, float, float, float]] = []
+    for x_frac, speed, size, _spin, phase in _COLLAPSE_DEBRIS_ROCKS:
+        y = ((phase * span + speed * t) % span) - H * 0.08
+        fade = min(1.0, max(0.0, y / (110.0 * s)))
+        fade *= min(1.0, max(0.0, (H - y) / (130.0 * s)))
+        if fade <= 0.01:
+            continue
+        cx = x_frac * W + math.sin(t * 1.1 + phase * 6.0) * 14.0 * s
+        r = size * s
+        out.append((cx - r, y - r * 0.82, cx + r, y + r * 0.82))
+    return out
+
+
 def _draw_collapse_debris(stage: Image.Image, scene: dict, t: float) -> Image.Image:
     """Falling debris for collapse shots — real motion, not a static
     backdrop. The SVG collapse fragment bakes its rocks into the
@@ -2207,18 +2249,7 @@ def _draw_collapse_debris(stage: Image.Image, scene: dict, t: float) -> Image.Im
     ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     od = ImageDraw.Draw(ov)
     span = H * 1.15
-    # (x_frac, fall_speed px/s, size, spin rad/s, phase)
-    rocks = (
-        (0.14, 300.0, 46.0, 0.9, 0.0),
-        (0.31, 420.0, 30.0, -1.3, 0.35),
-        (0.47, 260.0, 58.0, 0.6, 0.62),
-        (0.62, 380.0, 36.0, 1.6, 0.18),
-        (0.78, 310.0, 52.0, -0.8, 0.5),
-        (0.88, 450.0, 28.0, 1.1, 0.77),
-        (0.22, 350.0, 24.0, -1.8, 0.44),
-        (0.69, 290.0, 40.0, 0.7, 0.9),
-    )
-    for x_frac, speed, size, spin, phase in rocks:
+    for x_frac, speed, size, spin, phase in _COLLAPSE_DEBRIS_ROCKS:
         y = ((phase * span + speed * t) % span) - H * 0.08
         # Fade in after re-entry, fade out before leaving the bottom.
         fade = min(1.0, max(0.0, y / (110.0 * s)))
@@ -2831,6 +2862,8 @@ def compute_crop_window(
     actor_visible: bool = True,
     transition_in: str = "cut_clean",
     transition_out: str = "cut_clean",
+    keep_bboxes=None,
+    notes: Optional[list] = None,
 ) -> tuple[float, float, float, float, float, float, bool, bool, float, Optional[float]]:
     """Pure crop geometry of _apply_shot_camera (Stream C layout solver).
 
@@ -2843,6 +2876,17 @@ def compute_crop_window(
     _apply_shot_camera itself delegates to it (Stream C algorithm
     round: the former verbatim duplicate of sections 1-3 was removed).
     The math below is verbatim _apply_shot_camera sections 1-3.
+
+    Round 4-A joint visibility: ``keep_bboxes`` carries focal drawn
+    bboxes in STAGE coordinates (same space as W/H — the caller
+    converts from design coordinates); ``notes`` is a caller-owned
+    list. The window geometry is NEVER changed for a focal: a macro
+    crop (zoom > 2.5) excludes its surroundings by design, and
+    shifting the window would break the face-lock framing. What
+    changes is silence — a focal left less than half inside the
+    window is recorded as ``crop_excludes_focal:<label>:<frac>``
+    instead of vanishing unnoticed. Without ``keep_bboxes``/``notes``
+    the return value is exactly the pre-Round-4-A one.
     """
     prog = min(1.0, max(0.0, t / max(dur, 0.25)))
     s_w = W / 1080.0
@@ -3084,6 +3128,28 @@ def compute_crop_window(
         x1 = _head_axis_clamp_win(x1, cw, hx, W)
         y1 = _head_axis_clamp_win(y1, ch, hy, H)
 
+    # Round 4-A: record (never move) focal exclusions. The window
+    # above is final; this only measures keep_bboxes against it.
+    if keep_bboxes and notes is not None:
+        try:
+            for _e in keep_bboxes:
+                if isinstance(_e, dict):
+                    _b = _e.get("bbox")
+                    _label = str(_e.get("query") or _e.get("label") or _e.get("canonical") or "")
+                else:
+                    _b, _label = _e, ""
+                if _b is None or not _label:
+                    continue
+                _ix = max(0.0, min(_b[2], x1 + cw) - max(_b[0], x1))
+                _iy = max(0.0, min(_b[3], y1 + ch) - max(_b[1], y1))
+                _area = max(1.0, (_b[2] - _b[0]) * (_b[3] - _b[1]))
+                _frac = _ix * _iy / _area
+                if _frac < 0.50:
+                    _reason = f"crop_excludes_focal:{_label}:{_frac:.2f}:zoom={zoom:.2f}"
+                    if _reason not in notes:
+                        notes.append(_reason)
+        except Exception:
+            pass
 
     return x1, y1, cw, ch, zoom, tilt_deg, is_snap_moment, glitch_tr, flash_tr_alpha, iris_r_frac
 
@@ -3161,6 +3227,83 @@ def _apply_shot_camera(
     if framed.mode != "RGB":
         framed = framed.convert("RGB")
     return framed
+
+
+def _append_joint_review_reason(scene: dict, reason: str) -> None:
+    """Append to an EXISTING review_reasons list only (shared-list
+    pattern, mirroring svg_vector_engine): a fresh scene gains no
+    fields, but a scene already under review — whose list the render
+    copy shares with the caller's dict — gets the reason appended
+    (deduplicated). Never raises."""
+    try:
+        if not isinstance(scene, dict):
+            return
+        _existing = scene.get("review_reasons")
+        if not isinstance(_existing, list):
+            return
+        scene["needs_review"] = True
+        if reason not in _existing:
+            _existing.append(reason)
+    except Exception:
+        pass
+
+
+_JOINT_KEEP_CACHE: dict = {}
+
+
+def _joint_focal_keep_bboxes(scene: dict, stage_size: tuple[int, int]) -> list[dict]:
+    """Focal drawn bboxes in STAGE coordinates for the crop recorder.
+
+    The SVG-side helper (_joint_focal_bboxes, same reconcile +
+    dedup as the painters) supplies design-coordinate slot boxes;
+    this converts them with stage_scale and drops props with no
+    registry fragment (unmapped queries draw nothing offline, so
+    they must never be reported as crop-excluded). Results are
+    cached per scene fingerprint: render_unified_2d_frame calls
+    this once per frame, and reconcile is far too expensive to
+    redo 45 times a shot. Never raises.
+    """
+    try:
+        _recipe = scene.get("world_recipe") if isinstance(scene, dict) else None
+        _fp = (
+            str(scene.get("world_theme") or ""), str(scene.get("shot_type") or ""),
+            str(scene.get("stickman_x")), str(scene.get("stickman_y")),
+            str(scene.get("stickman_scale")), str(scene.get("scale_mode") or ""),
+            str((scene.get("shot_intent") or {}).get("hero_prop") or "") if isinstance(scene.get("shot_intent"), dict) else "",
+            str((scene.get("shot_intent") or {}).get("framing") or "") if isinstance(scene.get("shot_intent"), dict) else "",
+            repr(_recipe), str(scene.get("bg_description") or ""),
+            str(scene.get("_topic") or ""), repr(scene.get("scene_objects")),
+            repr(scene.get("animated_assets"))[:2000],
+        )
+        _key = hash(_fp)
+        if _key in _JOINT_KEEP_CACHE:
+            return _JOINT_KEEP_CACHE[_key]
+        from modules.svg_vector_engine import _joint_focal_bboxes, render_time_deduped_scene
+        from modules.focal_registry import resolve_focal_fragment as _rff
+        _eff = render_time_deduped_scene(scene)
+        _entries = _joint_focal_bboxes(_eff, 1460)
+        _kx, _ky = stage_scale(stage_size)
+        _out: list[dict] = []
+        for _e in _entries:
+            _canon = str(_e.get("canonical") or "")
+            if not _canon:
+                continue
+            try:
+                _frag, _src = _rff(str(_e.get("query") or ""), 0.5, 0.5,
+                                   size_px=210.0, embed_fn=lambda *a, **k: "")
+            except Exception:
+                _frag = ""
+            if not _frag:
+                continue
+            _b = _e["bbox"]
+            _out.append({"bbox": (_b[0] * _kx, _b[1] * _ky, _b[2] * _kx, _b[3] * _ky),
+                         "query": _canon, "label": _canon, "canonical": _canon})
+        if len(_JOINT_KEEP_CACHE) > 32:
+            _JOINT_KEEP_CACHE.clear()
+        _JOINT_KEEP_CACHE[_key] = _out
+        return _out
+    except Exception:
+        return []
 
 
 def render_unified_2d_frame(
@@ -3362,8 +3505,17 @@ def render_unified_2d_frame(
             if facing not in ("front", "side_right", "side_left", "back_ots"):
                 facing = "front"
         eff_char["facing"] = "silhouette" if actor_mode == "xray_silhouette" else facing
+        # Coordinator integration fix (until round 4, stream B wiring):
+        # stream B's pose interpolation needs the shot's staging line,
+        # passed explicitly as action_text. Only action_description /
+        # visual_action count — never scene_text/narration (spoken
+        # dialogue, not staging). The TypeError fallback below keeps
+        # old behaviour when the injected fn predates the parameter.
+        _action_text = scene.get("action_description") or scene.get("visual_action") or None
+        if not isinstance(_action_text, str):
+            _action_text = None
         try:
-            stage = draw_stickman_fn(stage, anim, eff_t, sx, sy, s_scale, character=eff_char, hand_prop=hand_prop, scene_text=sc_txt, dur=dur)
+            stage = draw_stickman_fn(stage, anim, eff_t, sx, sy, s_scale, character=eff_char, hand_prop=hand_prop, scene_text=sc_txt, dur=dur, action_text=_action_text)
         except TypeError:
             try:
                 stage = draw_stickman_fn(stage, anim, eff_t, sx, sy, s_scale, character=eff_char, hand_prop=hand_prop, scene_text=sc_txt)
@@ -3381,6 +3533,27 @@ def render_unified_2d_frame(
     stage = _draw_scene_props_layer(stage, scene, "fg", eff_t, cam_dx_norm=cam_dx_norm)
     stage = draw_foreground_occlusion(stage, scene, eff_t, (sx, sy), s_scale)
     stage = draw_visual_callout(stage, scene, eff_t, (sx, sy), s_scale)
+
+    # Round 4-A crop recording: evaluate the SAME window the camera
+    # is about to crop against the focal keep bboxes, and record
+    # exclusions on the existing review channel. The window is
+    # never moved (see compute_crop_window). Scene reasons are
+    # stable per focal (no per-frame frac/zoom) so the shared list
+    # cannot grow one entry per frame.
+    try:
+        _keep = _joint_focal_keep_bboxes(scene, canvas_size)
+        if _keep:
+            _crop_notes: list[str] = []
+            compute_crop_window(canvas_size[0], canvas_size[1], shot_type, cam_motion,
+                                t, dur, (sx, sy), (face_x, face_y), s_scale, show_actor,
+                                tr_in, tr_out, keep_bboxes=_keep, notes=_crop_notes)
+            for _n in _crop_notes:
+                _parts_n = str(_n).split(":")
+                _lbl = _parts_n[1] if len(_parts_n) > 1 else ""
+                if _lbl:
+                    _append_joint_review_reason(scene, f"crop_excludes_focal:{_lbl}")
+    except Exception:
+        pass
 
     return _apply_shot_camera(
         stage, shot_type, cam_motion, t, dur, (sx, sy), (face_x, face_y),

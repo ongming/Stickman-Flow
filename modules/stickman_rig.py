@@ -92,8 +92,281 @@ _NUMERIC_POSE_KEYS = (
     "l_sh", "l_el", "r_sh", "r_el", "l_hip", "l_kn", "r_hip", "r_kn",
 )
 
+# ── Shot-phase pose keyframes (until-done round 4, stream B) ──────────────
+# The 9-tap filter above makes each anim's OWN motion smooth, but several
+# presets are joint-constant by design (a held point, a shield crouch, a
+# frozen stare): the actor then reads as a still photo under a drifting
+# camera. The stage below adds shot-phase keyframe interpolation AFTER
+# the filter — never inside compute_pose (pinned + JS-mirrored) and
+# never a second smoothing pass over the same signal:
+#
+# * HELD anims (raw joint travel over the shot < 0.35 rad, standing-like
+#   pose) get a slow monotonic lean: pose(start) -> pose(end), eased
+#   with a smootherstep whose slope is zero at both ends, so no pop
+#   at shot boundaries and no new motion under time_freeze (t frozen
+#   => u frozen => the overlay is constant too).
+# * TREMBLE anims (raw pose carries high-frequency energy the filter
+#   must attenuate, e.g. shiver_freeze at 44 rad/s) get the tremble
+#   back as a BAND-LIMITED 10 rad/s oscillation added post-filter:
+#   0.33 rad/frame samples cleanly at 30 fps, so it reads as trembling
+#   instead of aliasing into judder or being flattened to stillness.
+# * ACTION families (explicit action_description / visual_action line
+#   via ``action_text``) overlay a gesture trajectory onto a GENERIC
+#   anim only (idle_breathe): vocabulary targets are sampled from the
+#   existing compute_pose presets, parametric targets are bounded
+#   constants. A specific anim is never overridden.
+# Detection is adaptive (measured from the raw pose), never a list of
+# anim names, so it generalises to every topic and every preset.
 
-def resolve_anim_pose(anim: str, t: float, dur: Optional[float] = None) -> dict:
+_HELD_TRAVEL_THRESHOLD = 0.35  # rad, summed over the 8 limb joints
+_TREMBLE_ENERGY_THRESHOLD = 0.30  # mean |2nd diff| of raw dx @120 Hz
+_SHOT_TRAVEL_CACHE: dict = {}
+_SHOT_TREMBLE_CACHE: dict = {}
+_ACTION_FAMILY_CACHE: dict = {}
+
+_JOINT_KEYS = ("l_sh", "l_el", "r_sh", "r_el", "l_hip", "l_kn", "r_hip", "r_kn")
+
+_HELD_LEAD_ARM_CACHE: dict = {}
+
+
+def _held_lead_arm(anim: str, dur: float) -> tuple:
+    """The arm a held pose holds furthest from idle, and the direction
+    to extend it, picked once per (anim, dur) at mid-shot. Cached:
+    re-picking either every frame would flip the extension between
+    arms / directions as the idle baseline oscillates."""
+    key = (anim, round(float(dur), 2))
+    cached = _HELD_LEAD_ARM_CACHE.get(key)
+    if cached is not None:
+        return cached
+    mid = dur * 0.5
+    pose_mid = compute_pose(anim, mid)
+    idle_mid = compute_pose("idle_breathe", mid)
+    dl = pose_mid["l_sh"] - idle_mid["l_sh"]
+    dr = pose_mid["r_sh"] - idle_mid["r_sh"]
+    if abs(dr) >= abs(dl):
+        choice = ("r_sh", 1.0 if dr >= 0.0 else -1.0)
+    else:
+        choice = ("l_sh", 1.0 if dl >= 0.0 else -1.0)
+    if len(_HELD_LEAD_ARM_CACHE) > 256:
+        _HELD_LEAD_ARM_CACHE.clear()
+    _HELD_LEAD_ARM_CACHE[key] = choice
+    return choice
+
+
+def _smootherstep(u: float) -> float:
+    """C2 smootherstep, clamped: 0 at/below 0, 1 at/above 1, zero slope at both ends."""
+    if u <= 0.0:
+        return 0.0
+    if u >= 1.0:
+        return 1.0
+    return u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+
+
+def _clamp_pose(pose: dict) -> dict:
+    """Safety clamp: overlay deltas are bounded by construction, but a
+    pose leaving these ranges could only ever come from a bug."""
+    pose["dx"] = max(-200.0, min(200.0, pose["dx"]))
+    pose["dy"] = max(-200.0, min(200.0, pose["dy"]))
+    pose["rot"] = max(-1.6, min(1.6, pose["rot"]))
+    pose["head_tilt"] = max(-0.6, min(0.6, pose["head_tilt"]))
+    for key in _JOINT_KEYS:
+        pose[key] = max(-3.5, min(3.5, pose[key]))
+    return pose
+
+
+def _shot_joint_travel(anim: str, dur: float) -> float:
+    """Summed limb-joint travel of the RAW pose across the whole shot.
+
+    Cached per (anim, dur): it depends only on those two, never on t.
+    """
+    key = (anim, round(float(dur), 2))
+    cached = _SHOT_TRAVEL_CACHE.get(key)
+    if cached is not None:
+        return cached
+    samples = [compute_pose(anim, dur * i / 8.0) for i in range(9)]
+    total = 0.0
+    for joint in _JOINT_KEYS:
+        vals = [s[joint] for s in samples]
+        total += max(vals) - min(vals)
+    if len(_SHOT_TRAVEL_CACHE) > 512:
+        _SHOT_TRAVEL_CACHE.clear()
+    _SHOT_TRAVEL_CACHE[key] = total
+    return total
+
+
+def _shot_has_aliased_tremble(anim: str) -> bool:
+    """True when the raw pose carries high-frequency energy the 9-tap
+    filter attenuates (tremble terms at 28-44 rad/s). Measured as the
+    mean second difference of raw ``dx`` sampled at 120 Hz over 0.6 s:
+    shiver_freeze scores ~0.55, mind_blown ~0.15, idle_breathe 0.0."""
+    cached = _SHOT_TREMBLE_CACHE.get(anim)
+    if cached is not None:
+        return cached
+    raw = [compute_pose(anim, i / 120.0)["dx"] for i in range(73)]
+    energy = sum(abs(raw[i + 1] - 2.0 * raw[i] + raw[i - 1]) for i in range(1, 72)) / 71.0
+    hit = energy >= _TREMBLE_ENERGY_THRESHOLD
+    if len(_SHOT_TREMBLE_CACHE) > 256:
+        _SHOT_TREMBLE_CACHE.clear()
+    _SHOT_TREMBLE_CACHE[anim] = hit
+    return hit
+
+
+def _resolve_action_family(action_text, anim: str):
+    """Movement family for ``action_text`` on a generic anim, else None.
+
+    The classifier lives in character_director (choreography); the
+    genericness guard lives here, next to ANIM_PRESETS. Imported
+    lazily: stickman_rig is imported by character_director's callers,
+    and the director is imported lazily inside draw_stickman_on_image
+    below, so a top-level import here would be a cycle.
+    """
+    if not action_text or str(anim) not in ("idle_breathe", "none", ""):
+        return None
+    cache_key = (str(action_text), str(anim))
+    if cache_key in _ACTION_FAMILY_CACHE:
+        return _ACTION_FAMILY_CACHE[cache_key]
+    from modules.character_director import director_action_pose_family
+    family = director_action_pose_family(action_text, current_anim=anim)
+    if len(_ACTION_FAMILY_CACHE) > 512:
+        _ACTION_FAMILY_CACHE.clear()
+    _ACTION_FAMILY_CACHE[cache_key] = family
+    return family
+
+
+def _apply_shot_pose_keyframes(filtered: dict, anim: str, t: float,
+                                dur: float, action_text=None) -> dict:
+    """Shot-phase keyframe interpolation over a filtered pose.
+
+    Returns ``filtered`` unchanged for cyclic / one-shot / extreme
+    poses (their own motion already reads), for "none", and whenever
+    no overlay applies — so shots without an action keep exactly the
+    old behaviour.
+    """
+    if not anim or anim == "none" or dur is None or dur <= 0.0:
+        return filtered
+    u = min(1.0, max(0.0, t / dur))
+
+    family = _resolve_action_family(action_text, anim)
+    if family is not None:
+        return _clamp_pose(_apply_action_family_pose(filtered, anim, t, u, dur, family))
+
+    # No explicit action: rescue only anims whose own pose is
+    # joint-frozen across the shot. Anything that already moves keeps
+    # the exact filtered pose (no double-smoothing, no drift).
+    if _shot_joint_travel(anim, dur) >= _HELD_TRAVEL_THRESHOLD:
+        return filtered
+    # Extreme poses (lying flat, crawling, flying, tumbling) must never
+    # blend toward a standing idle: judge standing-likeness on the
+    # MID-SHOT pose, not the current frame — a falling anim starts
+    # upright (faint_flat) and a flying anim starts near the ground
+    # (fly_sky), so a per-frame check would wrongly lean their
+    # opening frames.
+    mid_pose = compute_pose(anim, dur * 0.5)
+    if abs(mid_pose["rot"]) > 0.6 or abs(mid_pose["dy"]) > 60.0:
+        return filtered
+
+    # Held pose: slow monotonic lean, pose(start) -> pose(end).
+    # s stays 0 for the first 10% of the shot, so the opening frame is
+    # the exact old pose (render-level pins sample t=0), then eases
+    # with zero end-slope, so consecutive frames never pop. The lead
+    # arm (the arm held furthest from idle) is chosen ONCE per shot
+    # at mid-shot and cached: re-picking it every frame would flip
+    # the extension between arms as the idle baseline oscillates.
+    s = _smootherstep((u - 0.10) / 0.80)
+    out = dict(filtered)
+    if s > 0.0:
+        arm_key, arm_sign = _held_lead_arm(anim, dur)
+        out[arm_key] = filtered[arm_key] + 0.24 * arm_sign * s
+        out["head_tilt"] = filtered["head_tilt"] + 0.15 * s
+        out["rot"] = filtered["rot"] + 0.08 * s
+        out["dy"] = filtered["dy"] + 8.0 * s
+    if _shot_has_aliased_tremble(anim):
+        # Band-limited tremble, post-filter, ramped in/out over the
+        # shot edges so a cut never starts mid-tremble.
+        env = _smootherstep((u - 0.05) / 0.20) * (1.0 - _smootherstep((u - 0.80) / 0.20))
+        wob = math.sin(t * 10.0)
+        out["dx"] = out["dx"] + 2.2 * wob * env
+        out["head_tilt"] = out["head_tilt"] + 0.025 * math.sin(t * 10.0 + 0.7) * env
+        out["r_sh"] = out["r_sh"] + 0.03 * wob * env
+        out["l_sh"] = out["l_sh"] - 0.03 * wob * env
+    return _clamp_pose(out)
+
+
+def _apply_action_family_pose(base: dict, anim: str, t: float, u: float,
+                              dur: float, family: str) -> dict:
+    """Gesture trajectory for one action family over an idle base pose.
+
+    Vocabulary targets (point/shield/walk/run/swim) are sampled from
+    the existing compute_pose presets at the same t, so at full blend
+    the pose IS that preset, continuous in t. Parametric targets
+    (reach/wave/look) are bounded constants. The enter envelope is a
+    smootherstep over the first 65% of the shot: with the target
+    itself filtered (the same 9-tap stage, via resolve_anim_pose),
+    the blend slope can never step a joint by a visible pop.
+    """
+    enter = _smootherstep(u / 0.65)
+    # Late-shot creep: the pose keeps travelling a little after the
+    # enter completes, so the last sampled frames still differ.
+    creep = _smootherstep((u - 0.60) / 0.40)
+    out = dict(base)
+    if family == "freeze":
+        # Hold the idle stance, but visibly tremble (band-limited,
+        # post-filter, ramped at both shot edges).
+        env = _smootherstep((u - 0.05) / 0.20) * (1.0 - _smootherstep((u - 0.80) / 0.20))
+        wob = math.sin(t * 10.0)
+        out["dx"] = base["dx"] + 2.2 * wob * env
+        out["head_tilt"] = base["head_tilt"] + 0.025 * math.sin(t * 10.0 + 0.7) * env
+        return out
+    if family in ("point", "shield", "locomotion", "locomotion_fast", "swim"):
+        preset = {"point": "idea_point", "shield": "shield_duck",
+                  "locomotion": "walk_casual", "locomotion_fast": "run_fast",
+                  "swim": "swim_tread"}[family]
+        # Filtered target (action_text=None: no re-entry into a family
+        # overlay — the preset's own travel test decides). Blending
+        # two filtered poses keeps every frame-to-frame step bounded.
+        tgt = resolve_anim_pose(preset, t, dur, action_text=None)
+        for key in _NUMERIC_POSE_KEYS:
+            out[key] = base[key] + (tgt[key] - base[key]) * enter
+        if enter >= 0.5:
+            for key in ("eye_mode", "brow_mode", "mouth_mode", "fx"):
+                out[key] = tgt[key]
+        if family in ("point", "shield"):
+            out["head_tilt"] = out["head_tilt"] + 0.06 * creep
+            out["dy"] = out["dy"] + 3.0 * creep
+        return out
+    if family == "reach":
+        tgt_joints = {"l_sh": 0.45, "l_el": 0.55, "r_sh": 0.25, "r_el": 0.35,
+                      "l_hip": 1.70, "l_kn": 1.64, "r_hip": 1.44, "r_kn": 1.50}
+        for key, val in tgt_joints.items():
+            out[key] = base[key] + (val - base[key]) * enter
+        out["head_tilt"] = base["head_tilt"] + (-0.06 - base["head_tilt"]) * enter
+        out["rot"] = base["rot"] + (0.08 - base["rot"]) * enter
+        out["dy"] = base["dy"] + (6.0 - base["dy"]) * enter
+        # Sustain: keep reaching a little further as the shot runs.
+        out["r_sh"] = out["r_sh"] - 0.10 * creep
+        out["l_sh"] = out["l_sh"] - 0.10 * creep
+        out["head_tilt"] = out["head_tilt"] + 0.06 * creep
+        return out
+    if family == "wave":
+        for key, val in (("r_sh", -1.00), ("r_el", -1.40),
+                         ("l_sh", 2.08), ("l_el", 2.35)):
+            out[key] = base[key] + (val - base[key]) * enter
+        # Band-limited wave rock once the arm is up (6 rad/s samples
+        # cleanly at 30 fps; the rock rides the enter envelope).
+        rock = 0.30 * math.sin(t * 6.0) * enter
+        out["r_sh"] = out["r_sh"] + rock
+        out["r_el"] = out["r_el"] + 0.25 * math.sin(t * 6.0) * enter
+        return out
+    if family in ("look_up", "look_down"):
+        head = -0.15 if family == "look_up" else 0.15
+        dy = -4.0 if family == "look_up" else 6.0
+        out["head_tilt"] = base["head_tilt"] + (head - base["head_tilt"]) * enter
+        out["dy"] = base["dy"] + (dy - base["dy"]) * enter
+        return out
+    return out
+
+
+def resolve_anim_pose(anim: str, t: float, dur: Optional[float] = None, action_text=None) -> dict:
     """Pose for rendering at time ``t`` within a shot of length ``dur``.
 
     ``compute_pose`` itself stays a pure pose-at-time function (the JS mirror
@@ -125,6 +398,15 @@ def resolve_anim_pose(anim: str, t: float, dur: Optional[float] = None) -> dict:
       pixel-frozen while the camera moves. Under time_freeze the
       caller passes a constant ``t``, so the breathing term is
       constant too and the freeze is preserved.
+
+    Round 4 (stream B): after the filter + breathing above, the pose
+    passes through shot-phase keyframe interpolation (see
+    :func:`_apply_shot_pose_keyframes`): held poses gain a slow
+    monotonic lean, aliased tremble returns band-limited, and an
+    explicit ``action_text`` (action_description / visual_action —
+    never narration) overlays a gesture trajectory onto a generic
+    idle anim. ``compute_pose`` itself is untouched, so the JS mirror
+    and every compute_pose pin keep passing.
     """
     if dur is None:
         return compute_pose(anim, t)
@@ -178,7 +460,11 @@ def resolve_anim_pose(anim: str, t: float, dur: Optional[float] = None) -> dict:
         filtered["dy"] = filtered["dy"] + 3.0 * math.sin(t * 2.8)
         filtered["head_tilt"] = filtered["head_tilt"] + 0.03 * math.sin(t * 1.9)
         filtered["string_swing"] = filtered["string_swing"] + 0.08 * math.sin(t * 2.8)
-    return filtered
+    # Shot-phase pose keyframes (round 4, stream B): interpolation over
+    # the filtered pose only — the filter above is the single smoothing
+    # stage, overlays are slow envelopes / band-limited terms, so the
+    # two mechanisms cooperate instead of double-smoothing the pose.
+    return _apply_shot_pose_keyframes(filtered, anim, t, dur, action_text)
 
 
 HAND_PROPS = {
@@ -1419,10 +1705,20 @@ def draw_stickman_on_image(
     hand_prop: Optional[str] = None,
     scene_text: str = "",
     dur: Optional[float] = None,
+    action_text: Optional[str] = None,
 ) -> Image.Image:
     """
     Composite the cel-shaded Stickman actor onto bg_img and return an RGBA Image.
     Supports character config dict: {hoodie_color, eye_style, accessory, scale}.
+
+    ``action_text`` (round 4, stream B) is the shot's
+    action_description / visual_action line, passed explicitly by the
+    caller: it drives real pose interpolation on a generic idle anim
+    (see resolve_anim_pose). It must NEVER be narration — narration
+    is spoken dialogue, not staging direction — so this function
+    never derives the action family from ``scene_text`` (which mixes
+    title + action + narration). Until a caller wires it, ``None``
+    keeps the anim-only behaviour exactly as before.
     """
     bg_rgba = bg_img.convert("RGBA") if bg_img.mode != "RGBA" else bg_img
     if not anim or anim == "none":
@@ -1460,7 +1756,7 @@ def draw_stickman_on_image(
 
     W, H = bg_rgba.size
     s = (W / 1080.0) * eff_scale
-    pose = resolve_anim_pose(anim, t, dur)
+    pose = resolve_anim_pose(anim, t, dur, action_text=action_text)
     pose_flip = -1.0 if (side_dir < 0 and not is_back) else 1.0
     is_full_rot = anim in ("freefall", "fall_tumble", "backflip_spin", "lie_flat_floor", "faint_flat", "crawl_ground", "fly_sky") or (anim == "trip_fall" and t >= 0.75)
 

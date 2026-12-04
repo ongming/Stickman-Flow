@@ -508,6 +508,123 @@ def _wrap_svg(inner: str, clip_defs: str = "", flip_x: bool = False) -> str:
     return f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">{clip_defs}<g{fw}>{inner}</g></svg>'
 
 
+# ── Action → pose-family choreography (until-done round 4, stream B) ───────
+# The stickman rig (modules/stickman_rig.py) interpolates real pose
+# keyframes per shot, but it only ever sees the resolved ``stickman_anim``
+# plus an optional explicit action line. This classifier turns an
+# ACTION_DESCRIPTION / visual_action line — never the narration, which
+# is spoken dialogue, not staging direction — into one generic
+# movement family. The families mirror the bilingual verb cues of
+# script_gen's choreography rules (specific multi-word cues first, so
+# "wave goodbye" wins over a bare "wave"), but they deliberately cover
+# only the actions the anim presets do NOT already encode for a generic
+# idle shot (reach / wave / point / freeze / look / shield / walk…):
+# when the upstream resolver already picked a specific anim, the rig
+# ignores the family entirely and the anim's own motion rules.
+#
+# Pure string logic, no pose imports (stickman_rig imports this module
+# lazily for rigs, so importing it back would be a cycle).
+
+_GENERIC_POSE_ANIMS = ("idle_breathe", "none", "")
+
+# (family, cues): order is precedence — first matching family wins.
+_ACTION_POSE_FAMILIES = (
+    ("reach", ("reach toward", "reach out", "reach for", "reaching",
+               "vươn tay", "vươn tới", "chạm tới", "với tay", "đưa tay",
+               "reach",)),
+    ("wave", ("wave goodbye", "wave as", "waves goodbye", "waving",
+              "vẫy tay chào", "vẫy tay", "chào tạm biệt", "wave",)),
+    ("point", ("point at", "pointing", "point to", "chỉ tay", "chỉ vào",
+               "point",)),
+    ("shield", ("shield", "che đầu", "che mặt", "giơ tay che",
+                "duck", "dodge", "né",)),
+    ("freeze", ("freeze in", "frozen in fear", "stand frozen",
+                "đứng sững", "đứng chết trân", "sững người",
+                "tremble", "run rẩy", "shiver", "rùng mình", "freeze",)),
+    ("look_up", ("look up", "gaze up", "stare up", "ngước lên",
+                 "nhìn lên",)),
+    ("look_down", ("look down", "gaze down", "stare down", "cúi xuống",
+                   "nhìn xuống",)),
+    ("swim", ("swim", "tread water", "bơi", "đạp nước",)),
+    ("locomotion_fast", ("sprint", "dash", "chạy nhanh", "lao đi",
+                         "run", "chạy",)),
+    ("locomotion", ("walk", "stroll", "đi bộ", "bước đi",)),
+)
+
+
+def _inflected_first_word(word: str) -> str:
+    '''Regex alternation matching word plus common English inflections.
+
+    Covers: reaches/points (s, es), reaching/pointing (ing), gazed
+    (d), freezing/trembling (e-dropped + ing), running/swimming
+    (doubled consonant + ing). Word boundaries are kept, so the
+    Vietnamese phrase for tremor still cannot fire the "run" cue and
+    "runway"/"outreach" still cannot fire "run"/"reach".
+    '''
+    base = re.escape(word)
+    alts = [base, base + r'(?:es|s|ed|d|ing)']
+    if word.endswith('e'):
+        alts.append(re.escape(word[:-1]) + r'ing')
+    if len(word) >= 2 and word[-1] not in 'aeiouwxy' and word[-2] in 'aeiou':
+        alts.append(re.escape(word) + re.escape(word[-1]) + r'ing')
+    return '(?:' + '|'.join(alts) + ')'
+
+
+def _cue_hit(text_low: str, cue: str) -> bool:
+    '''True when cue occurs in text_low.
+
+    Bare ASCII words match on word boundaries only, so Vietnamese
+    "rung chan" cannot fire the English "run" cue and "reaching" in a
+    longer word cannot fire "reach". Multi-word and Vietnamese cues
+    match as substrings (diacritics make word-boundary matching
+    unreliable there), except ASCII multi-word cues, whose FIRST word
+    also accepts the English inflections above ("reaches toward"
+    fires "reach toward").
+    '''
+    if ' ' in cue:
+        first, rest = cue.split(' ', 1)
+        if first.isascii() and first.isalpha():
+            pat = r'\b' + _inflected_first_word(first) + r'\s+' + re.escape(rest) + r'\b'
+            return re.search(pat, text_low) is not None
+        return cue in text_low
+    if cue.isascii() and cue.isalpha():
+        return re.search(r'\b' + _inflected_first_word(cue) + r'\b', text_low) is not None
+    return cue in text_low
+
+
+def classify_action_family(action_text) -> Optional[str]:
+    """Movement family of an action_description / visual_action line.
+
+    Returns one of the family names in :data:`_ACTION_POSE_FAMILIES`
+    or ``None`` when no generic movement cue is present. Takes ONLY
+    the action line: callers must never pass narration here.
+    """
+    if not action_text:
+        return None
+    text_low = re.sub(r"\s+", " ", str(action_text).strip().lower())
+    if not text_low:
+        return None
+    for family, cues in _ACTION_POSE_FAMILIES:
+        for cue in cues:
+            if _cue_hit(text_low, cue):
+                return family
+    return None
+
+
+def director_action_pose_family(action_text, current_anim=None) -> Optional[str]:
+    """Family the rig should overlay, or ``None``.
+
+    The overlay only ever applies to a GENERIC anim (the idle default):
+    a specific anim already encodes its own action, and overriding it
+    from an action line would fight the upstream choreography. With
+    ``current_anim`` unknown (``None``) the family is still returned —
+    the rig re-checks genericness itself before applying it.
+    """
+    if current_anim is not None and str(current_anim) not in _GENERIC_POSE_ANIMS:
+        return None
+    return classify_action_family(action_text)
+
+
 def _assemble_rig_bundle(
     full_inner: str,
     raw_layers: dict,

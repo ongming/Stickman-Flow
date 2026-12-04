@@ -60,6 +60,29 @@ Design (see the Stream A report for the full note):
         storm-cloud case: the theme was right, the recipe was not);
         the message names the recipe components that produced the
         verdict, not just the shell.
+    (h) a key object named in ``bg_description`` (foreground /
+        midground) or ``action_description`` / ``visual_action``
+        that no drawn record evidences: no matching stored focal
+        prop, hero / subject, animated asset or recipe component,
+        and no slot left in the render-time inference that fills at
+        most four focal props from ``bg_description`` — warning
+        only, naming the object. The inference mirror is
+        deliberately generous (a bg-named object inside the cap
+        counts as drawn): the check convicts only action-only
+        objects and objects crowded out of the cap. Narration /
+        title never name a key object and never evidence one.
+    (i) a stored ``world_recipe``'s sky / horizon / floor family vs
+        ``bg_description`` where check (g) stayed silent (no
+        enclosure contradiction) — warning only, naming the field.
+        Only direct time-of-day / place-family contradictions count.
+    (j) a focal prop repeated identically (same query, slot and
+        scale) in three or more shots of one episode, where a given
+        shot's own ``bg_description`` / ``action_description`` never
+        names it — warning only, naming the focal and its occurrence
+        count. This check needs the whole episode: it runs only
+        through :func:`flag_scenes_with_contract` (or when the
+        caller passes ``episode_scenes`` / ``scene_index``);
+        single-scene callers get no (j) flags, by design.
 
 * Severity: ``severe`` is ONLY check (a) with strong foreground /
   midground evidence for a different place that has one canonical
@@ -1157,10 +1180,571 @@ def _check_anim_script(scene: dict) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
+# (h) Key objects named in bg/action with no drawn record (R4-C).
+#
+# Local mirror of the repo's own object vocabulary (context_gate
+# OBJECT_VOCABULARY + focal_registry aliases + object painters) —
+# this module stays stdlib-only and imports nothing from ``modules``,
+# so the table is duplicated here in miniature, generic object words
+# only, no topic names. Narration / title are NEVER read here: the
+# context-gate rule is that they never evidence a place or an
+# object, so a key object must be named in bg_description (the
+# foreground/midground segments, which state what is in frame) or
+# in the choreography fields (action_description / visual_action).
+#
+# Drawn evidence for an object is any record the renderer actually
+# places: a stored focal prop, the hero_prop / subject, an animated
+# asset, a recipe arch module, or a dedup-suppression record (the
+# object was intentionally suppressed as a duplicate of the hero —
+# accounted for, not missing). On top of that, the render-time
+# reconciler fills at most _FOCAL_CAP focal props from
+# bg_description itself, so a bg-named object inside the cap counts
+# as drawn even when the stored recipe is null: flagging it would
+# claim the renderer never attempts it, which the reconciler's own
+# output disproves. Only objects outside the cap, and objects named
+# only in the action fields (the reconciler scans bg prose, not
+# choreography), can be missing.
+#
+# Macro / closeup exemption (the pinned F3 S03 rule, generalised):
+# in a macro/closeup shot the face fills the frame by design, and an
+# entity named only in the action ("stare at the whale") is
+# out-of-frame context, not a missing drawing. The exemption needs
+# BOTH the framing and the action-only naming; a macro shot whose bg
+# itself names the object is judged normally.
+# ---------------------------------------------------------------------------
+
+_FOCAL_CAP = 4
+
+_KEY_OBJECT_PHRASES: dict[str, tuple[str, ...]] = {
+    "tower": ("tower", "towers", "clock tower", "stone tower", "cloud tower",
+              "watchtower", "bell tower", "tháp", "tháp đồng hồ"),
+    "castle": ("castle", "castles", "cloud castle", "palace", "fortress", "lâu đài"),
+    "bridge": ("bridge", "bridges", "stone bridge", "cloud bridge", "wooden bridge",
+               "cây cầu", "cầu"),
+    "wall": ("wall", "walls", "stone wall", "coral wall", "brick wall",
+             "tường", "bức tường", "tường đá"),
+    "pillar": ("pillar", "pillars", "column", "columns", "cột đá", "trụ đá"),
+    "cliff": ("cliff", "cliffs", "cliff face", "rock cliff", "stone cliff", "sea cliff"),
+    "robot": ("robot", "robots", "clockwork robot", "người máy"),
+    "golem": ("golem", "lava golem", "stone golem", "rock golem", "người đá"),
+    "dragon": ("dragon", "dragons", "cloud dragon", "fire dragon", "rồng", "rồng lửa"),
+    "monster": ("monster", "monsters", "lava monster", "sea monster",
+                "machine monster", "quái vật", "quái thú"),
+    "whale": ("whale", "whales", "sky whale", "flying whale", "giant whale", "cá voi"),
+    "dinosaur": ("dinosaur", "dinosaurs", "t-rex", "trex", "khủng long"),
+    "herd": ("herd", "herd of dinosaurs", "dinosaur herd", "pack", "bầy"),
+    "flock": ("flock", "flock of birds", "swarm"),
+    "city": ("city", "town", "village", "thành phố", "thị trấn"),
+    "lake": ("lake", "lakes", "mountain lake", "glowing lake", "hồ"),
+    "sun": ("sun", "sun disc", "mặt trời"),
+    "sunset": ("sunset", "sunset sun", "setting sun", "red sun", "golden sun",
+               "hoàng hôn", "mặt trời lặn"),
+    "volcano": ("volcano", "volcanoes", "núi lửa"),
+    "dome": ("dome", "glass dome", "crystal dome", "sunken dome", "mái vòm", "vòm"),
+    "temple": ("temple", "shrine", "ngôi đền"),
+    "nest": ("nest", "dinosaur nest", "tổ chim", "tổ"),
+    "egg": ("egg", "eggs", "dinosaur egg", "trứng"),
+    "pearl": ("pearl", "pearls", "ngọc trai"),
+    "jewel": ("jewel", "jewels", "gem", "gems", "wind jewel", "fire jewel", "viên ngọc"),
+    "crystal": ("crystal", "crystals", "fire crystal", "time crystal", "tinh thể", "pha lê"),
+    "airship": ("airship", "airships", "blimp", "zeppelin", "khinh khí cầu"),
+    "ship": ("ship", "ships", "boat", "boats", "sailboat", "ghost ship",
+             "pirate ship", "thuyền", "con tàu", "tàu ma"),
+    "chimney": ("chimney", "chimneys", "smokestack", "ống khói"),
+    "pedestal": ("pedestal", "pedestals", "bệ đá", "bệ"),
+    "coral": ("coral", "coral reef", "san hô"),
+    "rock": ("rock", "rocks", "stone", "stones", "tảng đá", "hòn đá"),
+    "tree": ("tree", "trees", "palm tree", "ancient tree", "cây", "cây cọ"),
+    "mountain": ("mountain", "mountains", "núi"),
+    "river": ("river", "rivers", "sông", "dòng sông"),
+    "cave": ("cave", "caves", "cavern", "hang động", "hang"),
+    "chest": ("chest", "treasure chest", "rương kho báu", "rương"),
+    "shield": ("a shield", "the shield", "round shield", "wooden shield", "khiên"),
+    "gear": ("gear", "gears", "bánh răng", "bánh xe răng"),
+    "clock": ("clock", "clocks", "alarm clock", "đồng hồ"),
+    "sword": ("sword", "swords", "fire sword", "blade", "thanh kiếm", "kiếm lửa"),
+    "whirlpool": ("whirlpool", "whirlpools", "vortex"),
+    "carriage": ("carriage", "carriages", "steam carriage", "steam carriages",
+                 "xe ngựa", "xe hơi nước"),
+    "house": ("house", "houses", "brick house", "brick houses", "hut", "huts"),
+    "lamp": ("lamp", "lamps", "gas lamp", "gas lamps", "lantern", "đèn lồng"),
+    "statue": ("statue", "statues", "tượng"),
+    "palace": ("palace", "palaces"),
+    "fountain": ("fountain", "fountains"),
+    "well": ("water well", "a well", "the well", "giếng"),
+    "throne": ("throne", "thrones", "ngai vàng"),
+    "crown": ("crown", "crowns", "vương miện"),
+    "anchor": ("anchor", "anchors", "mỏ neo", "neo"),
+    "barrel": ("barrel", "barrels", "thùng gỗ", "thùng"),
+    "compass": ("compass", "la bàn"),
+    "map": ("map", "maps", "treasure map", "torn map", "bản đồ kho báu", "bản đồ"),
+    "torch": ("torch", "torches", "đuốc", "ngọn đuốc"),
+    "bookshelf": ("bookshelf", "bookshelves", "bookcase", "kệ sách", "giá sách"),
+    "window": ("window", "windows", "cửa sổ"),
+    "candle": ("candle", "candles", "nến", "cây nến"),
+    "scroll": ("scroll", "scrolls", "ancient scroll", "cuộn giấy"),
+    "tent": ("tent", "tents", "lều"),
+    "skull": ("skull", "skulls", "đầu lâu", "hộp sọ"),
+    "key": ("key", "keys", "chìa khóa", "chìa khoá"),
+    "cannon": ("cannon", "cannons", "đại bác", "pháo"),
+    "submarine": ("submarine", "submarines", "tàu ngầm", "tàu lặn"),
+    "cactus": ("cactus", "xương rồng"),
+    "globe": ("globe", "earth globe", "quả địa cầu"),
+    "planet": ("planet", "planets", "hành tinh"),
+    "book": ("book", "books", "sách", "quyển sách"),
+    "mirror": ("mirror", "mirrors", "gương"),
+    "bones": ("bones", "skeleton", "xương", "bộ xương"),
+    "coins": ("gold coins", "coins", "coin", "đồng xu", "đồng vàng", "tiền vàng"),
+}
+
+
+def _norm_words(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(text or "").lower()).strip()
+
+
+def _padded_norm(text: str) -> str:
+    norm = _norm_words(text)
+    return f" {norm} " if norm else " "
+
+
+def _phrase_pos(norm_text: str, phrase: str):
+    """Start index of a whole-word phrase in normalised text, or None.
+
+    Phrases that normalise to fewer than two alphanumeric characters
+    (a bare letter, e.g. Vietnamese "tổ" -> "t") are skipped: they
+    would match any standalone letter in English text ("T-Rex").
+    """
+    ph = _norm_words(phrase)
+    if len(ph.replace(" ", "")) < 2:
+        return None
+    padded = f" {norm_text} "
+    idx = padded.find(f" {ph} ")
+    return idx if idx >= 0 else None
+
+
+def _text_names_canon(norm_text: str, canon: str) -> bool:
+    """True when normalised text names the canon (whole-word, plural-tolerant)."""
+    padded = f" {norm_text} "
+    for ph in _KEY_OBJECT_PHRASES.get(canon, ()):
+        if _phrase_pos(norm_text, ph) is not None:
+            return True
+    # Plural tolerance for single-word canons ("gears" names "gear").
+    if " " not in canon:
+        for suffix in ("s", "es"):
+            if f" {canon}{suffix} " in padded:
+                return True
+    return False
+
+
+def _canon_in_drawn_text(norm_text: str, canon: str) -> bool:
+    """True when a drawn record's text names the canon (containment both ways).
+
+    A focal query "stone tower" names canon "tower"; a focal query
+    "clock" names the "clock tower" object the prose describes, because
+    the clock is the tower's defining part — the same generous
+    containment the pool's alias matching uses. A "city" focal draws
+    the houses of the city, so it evidences canon "house" as well.
+    """
+    padded = f" {norm_text} "
+    for ph in _KEY_OBJECT_PHRASES.get(canon, ()):
+        phn = _norm_words(ph)
+        if len(phn.replace(" ", "")) < 2:
+            continue
+        if f" {phn} " in padded:
+            return True
+        # The record text itself is a sub-phrase of the object phrase
+        # ("clock" inside "clock tower", "sun" inside "sunset sun").
+        if f" {norm_text} " in f" {phn} " and norm_text:
+            return True
+    if canon == "house" and " city " in padded:
+        return True
+    if " " not in canon:
+        for suffix in ("s", "es"):
+            if f" {canon}{suffix} " in padded:
+                return True
+    return False
+
+
+def _bg_place_text(scene: dict) -> str:
+    """bg_description place segments (foreground/midground/background),
+    LIGHT / PALETTE excluded — they name light and colour, not objects."""
+    segments = _split_bg_segments(str(scene.get("bg_description") or scene.get("background") or ""))
+    return segments["fgmg"] + " " + segments["background"]
+
+
+def _action_text(scene: dict) -> str:
+    return " ".join(
+        str(scene.get(k) or "") for k in ("action_description", "visual_action")
+    )
+
+
+def _check_key_object_missing(scene: dict) -> list[dict]:
+    segments = _split_bg_segments(str(scene.get("bg_description") or scene.get("background") or ""))
+    fgmg_raw = segments["fgmg"]
+    fgmg_norm = _norm_words(fgmg_raw)
+    action_raw = _action_text(scene)
+    action_norm = _norm_words(action_raw)
+    place_norm = _norm_words(_bg_place_text(scene))
+
+    # Candidates: canons named in foreground/midground or in the
+    # choreography fields. Each candidate remembers the phrase as
+    # written, so the message names the object the script named.
+    candidates: dict[str, str] = {}
+    for canon, phrases in _KEY_OBJECT_PHRASES.items():
+        matched = None
+        for ph in sorted(phrases, key=len, reverse=True):
+            if _has_kw(fgmg_raw, (ph,)) or _has_kw(action_raw, (ph,)):
+                matched = ph
+                break
+        if matched:
+            candidates[canon] = matched
+    if not candidates:
+        return []
+    # One name for one object: "clock" inside "clock tower" is the
+    # same object as "tower" — keep the longer phrase's canon only.
+    for canon in list(candidates):
+        for other in list(candidates):
+            if other == canon:
+                continue
+            if f" {candidates[canon]} " in f" {candidates[other]} " and len(candidates[other]) > len(candidates[canon]):
+                candidates.pop(canon, None)
+                break
+
+    # Drawn records: hero/subject, stored focal props, animated
+    # assets, recipe arch modules, dedup-suppression records.
+    intent = _intent(scene)
+    drawn_texts: list[str] = []
+    for value in (intent.get("hero_prop"), intent.get("subject")):
+        if value:
+            drawn_texts.append(_norm_words(str(value)))
+    recipe = scene.get("world_recipe")
+    focal_props: list[dict] = []
+    if isinstance(recipe, dict):
+        focal_props = [fp for fp in (recipe.get("focal_props") or []) if isinstance(fp, dict)]
+        for fp in focal_props:
+            if fp.get("query"):
+                drawn_texts.append(_norm_words(str(fp["query"])))
+        for mod in (recipe.get("arch_modules") or []):
+            drawn_texts.append(_norm_words(str(mod)))
+    for asset in (scene.get("animated_assets") or []):
+        if isinstance(asset, dict):
+            for key in ("asset", "id"):
+                if asset.get(key):
+                    drawn_texts.append(_norm_words(str(asset[key])))
+    for drop in (scene.get("_dropped_assets") or []):
+        if isinstance(drop, dict):
+            reason = str(drop.get("reason") or "")
+            keyword = str(drop.get("keyword") or "")
+            # Only an intentional dedup suppression accounts for an
+            # object: merge/cap records describe pool bookkeeping,
+            # not a decision that the object is present.
+            if reason.startswith("dedup:") and keyword:
+                drawn_texts.append(_norm_words(keyword))
+
+    # Render-time inference mirror: the reconciler fills at most
+    # _FOCAL_CAP focal props from bg_description, in first-appearance
+    # order; stored focal props occupy those slots first.
+    budget = _FOCAL_CAP - len(focal_props)
+    inferred: set[str] = set()
+    if budget > 0:
+        # (start, end, canon): overlapping spans name one object
+        # ("setting sun" is the sunset disc, not a sunset plus a sun).
+        spans: list[tuple[int, int, str]] = []
+        for canon in _KEY_OBJECT_PHRASES:
+            best = None
+            for ph in _KEY_OBJECT_PHRASES[canon]:
+                pos = _phrase_pos(place_norm, ph)
+                if pos is not None:
+                    end = pos + len(_norm_words(ph)) + 1
+                    if best is None or (pos, -end) < (best[0], -best[1]):
+                        best = (pos, end)
+            if best is not None:
+                spans.append((best[0], best[1], canon))
+        spans.sort(key=lambda s: (s[0], -(s[1] - s[0])))
+        kept: list[tuple[int, int, str]] = []
+        for start, end, canon in spans:
+            if any(start < kept_end and kept_start < end for kept_start, kept_end, _c in kept):
+                continue
+            kept.append((start, end, canon))
+        ordered_canons = [canon for _s, _e, canon in kept]
+        # A group subsumes its member species in the same shot (the
+        # reconciler's own rule): a herd of dinosaurs is one group
+        # prop, not a group plus one dinosaur.
+        if "herd" in ordered_canons:
+            ordered_canons = [c for c in ordered_canons if c != "dinosaur"]
+        inferred = set(ordered_canons[:budget])
+
+    framing = str(intent.get("framing") or "").lower() or _SHOT_TYPE_FRAMING.get(
+        str(scene.get("shot_type") or "").lower(), "medium"
+    )
+    macro = framing in ("macro", "closeup")
+    missing: list[str] = []
+    for canon, phrase in candidates.items():
+        evidenced = any(_canon_in_drawn_text(t, canon) for t in drawn_texts)
+        if not evidenced and canon in inferred:
+            evidenced = True
+        if evidenced:
+            continue
+        # Macro/closeup exemption: action-only entity in a face-filling
+        # frame is out-of-frame context, not a missing drawing.
+        if macro and not _has_kw(fgmg_raw, _KEY_OBJECT_PHRASES[canon]):
+            continue
+        missing.append(phrase)
+    if not missing:
+        return []
+    return [{
+        "code": "key_object_missing",
+        "severity": "warning",
+        "message": (
+            f"key_object_missing: bg_description/action_description names "
+            f"{', '.join(missing)} but no drawn record evidences "
+            f"{'it' if len(missing) == 1 else 'them'} (no matching focal prop, "
+            f"hero, animated asset or recipe component, and no focal slot "
+            f"left in the render-time inference from bg_description)"
+        ),
+    }]
+
+
+# ---------------------------------------------------------------------------
+# (i) Stored recipe sky/horizon/floor family vs bg_description (R4-C).
+#
+# Complement to check (g): (g) judges enclosure vs openness. This
+# check judges the recipe's remaining place fields only when (g)
+# stayed silent, so the two never contradict each other on the same
+# scene. Only direct contradictions count: a night sky over explicit
+# daylight, a water horizon/floor over a bg with no water evidence,
+# a space horizon over a bg with no space evidence. Storm/overcast
+# and emergency skies carry no time-of-day claim and never convict.
+# ---------------------------------------------------------------------------
+
+_SKY_NIGHT = ("night", "starry")
+_SKY_SUNSET = ("sunset", "dawn", "golden")
+_SKY_DAY = ("sunny", "day", "clear", "bright")
+_DAY_LIGHT = ("bright sunlight", "midday sun", "bright midday",
+              "clear daylight", "daylight", "bright sky")
+_NIGHT_LIGHT = ("pitch dark", "near black", "dark night", "pitch-dark",
+                "black night", "pitch dark deep water")
+_SUNSET_LIGHT = ("warm sunset", "sunset gold", "setting sun",
+                 "sunset glow", "golden sunset")
+_WATER_WORDS = ("ocean", "sea", "river", "lake", "water", "waves",
+                "shore", "beach", "coast", "underwater")
+_SPACE_WORDS = ("outer space", "planet", "orbit", "starfield", "deep space")
+
+
+def _sky_family(sky: str):
+    s = str(sky or "").strip().lower()
+    if not s:
+        return None
+    if any(w in s for w in _SKY_NIGHT):
+        return "night"
+    if any(w in s for w in _SKY_SUNSET):
+        return "sunset"
+    if any(w in s for w in _SKY_DAY):
+        return "day"
+    return None
+
+
+def _check_recipe_family(scene: dict) -> list[dict]:
+    recipe = scene.get("world_recipe")
+    if not isinstance(recipe, dict) or not recipe:
+        return []
+    segments = _split_bg_segments(str(scene.get("bg_description") or scene.get("background") or ""))
+    light_text = segments["light"] + " " + segments["palette"]
+    place_text = segments["fgmg"] + " " + segments["background"]
+    conflicts: list[dict] = []
+
+    sky = str(recipe.get("sky") or "").strip().lower()
+    family = _sky_family(sky)
+    if family == "night" and (_has_kw(light_text, _DAY_LIGHT) or _has_kw(light_text, _SUNSET_LIGHT)):
+        conflicts.append({
+            "code": "recipe_family_mismatch",
+            "severity": "warning",
+            "message": (
+                f"recipe_family_mismatch: world_recipe sky={sky} draws a night sky "
+                f"but bg_description LIGHT/PALETTE describes daylight/sunset"
+            ),
+        })
+    elif family in ("day", "sunset") and _has_kw(light_text, _NIGHT_LIGHT):
+        conflicts.append({
+            "code": "recipe_family_mismatch",
+            "severity": "warning",
+            "message": (
+                f"recipe_family_mismatch: world_recipe sky={sky} draws a {family} sky "
+                f"but bg_description LIGHT/PALETTE describes pitch-dark night"
+            ),
+        })
+
+    evidence = _place_evidence(str(scene.get("bg_description") or ""), "")
+    strong = {p for p, s in evidence.items() if s == "strong"}
+    horizon = str(recipe.get("horizon") or "").strip().lower()
+    if horizon == "ocean_waves" and strong and not (strong & {"underwater", "coast"}) \
+            and not _has_kw(place_text, _WATER_WORDS):
+        conflicts.append({
+            "code": "recipe_family_mismatch",
+            "severity": "warning",
+            "message": (
+                f"recipe_family_mismatch: world_recipe horizon=ocean_waves draws water "
+                f"but bg_description describes {', '.join(sorted(strong))} with no water evidence"
+            ),
+        })
+    if horizon == "starfield_planet" and strong and "space" not in strong \
+            and not _has_kw(place_text, _SPACE_WORDS):
+        conflicts.append({
+            "code": "recipe_family_mismatch",
+            "severity": "warning",
+            "message": (
+                f"recipe_family_mismatch: world_recipe horizon=starfield_planet draws space "
+                f"but bg_description describes {', '.join(sorted(strong))} with no space evidence"
+            ),
+        })
+    floor_mat = str(recipe.get("floor_mat") or "").strip().lower()
+    if floor_mat == "water_surface" and strong and not (strong & {"underwater", "coast"}) \
+            and not _has_kw(place_text, _WATER_WORDS):
+        conflicts.append({
+            "code": "recipe_family_mismatch",
+            "severity": "warning",
+            "message": (
+                f"recipe_family_mismatch: world_recipe floor_mat=water_surface draws water "
+                f"but bg_description describes {', '.join(sorted(strong))} with no water evidence"
+            ),
+        })
+    shell = str(recipe.get("shell") or "").strip().lower()
+    if shell == "underwater" and _has_kw(place_text, _OPEN_AIR_STRONG) \
+            and not _has_kw(place_text, _WATER_WORDS):
+        conflicts.append({
+            "code": "recipe_family_mismatch",
+            "severity": "warning",
+            "message": (
+                f"recipe_family_mismatch: world_recipe shell=underwater draws a submerged place "
+                f"but bg_description describes open sky with no water evidence"
+            ),
+        })
+    return conflicts
+
+
+# ---------------------------------------------------------------------------
+# (j) Excess / repeat focal props across one episode (R4-C).
+#
+# A focal prop placed identically (same query, slot, scale) in shot
+# after shot is template-recipe repetition, not per-shot staging —
+# unless the shot's own prose names it. The threshold is three
+# occurrences: a second identical placement is still a legitimate
+# establishing/payoff reuse; from the third identical placement on,
+# an unnamed focal is excess. Counting is episode-wide, not
+# consecutive-only: the fixtures' template recipes return across
+# intervening shots, and a consecutive-only rule with K=3 flags
+# nothing on any of the five fixture episodes. The message says
+# "across the episode", never "consecutive", because that is what
+# was actually counted. Hero/subject focals are exempt (the hero
+# legitimately recurs), as are atmosphere queries.
+# ---------------------------------------------------------------------------
+
+_EXCESS_MIN_OCCURRENCES = 3
+_EXCESS_ATMOSPHERE = frozenset({"cloud", "fog", "mist", "smoke", "sky", "water",
+                                "rain", "storm", "wind", "fire", "flame", "light"})
+
+
+def _focal_repeat_key(focal: dict):
+    query = _norm_words(str(focal.get("query") or ""))
+    if not query:
+        return None
+    # Collapse spelling variants of the same object: any tower query
+    # is a tower; any sunset-sun query is a sunset sun.
+    words = query.split()
+    if "tower" in words:
+        canon = "tower"
+    elif "sunset" in words or "setting" in words:
+        canon = "sunset sun"
+    else:
+        canon = query
+    slot = str(focal.get("slot") or "").strip().lower()
+    try:
+        scale = float(focal.get("scale"))
+    except (TypeError, ValueError):
+        scale = str(focal.get("scale") or "")
+    return (canon, slot, scale)
+
+
+def _focal_named_in_shot(scene: dict, canon: str) -> bool:
+    text = _bg_place_text(scene) + " " + _action_text(scene)
+    if canon in _KEY_OBJECT_PHRASES:
+        return _text_names_canon(_norm_words(text), canon)
+    return _has_kw(text, (canon, canon + "s", canon + "es"))
+
+
+def _check_excess_repeat(scenes: list, index: int) -> list[dict]:
+    if not isinstance(scenes, list) or index < 0 or index >= len(scenes):
+        return []
+    # Count identical placements across the whole episode, in order.
+    occurrences: dict[tuple, list[int]] = {}
+    for i, sc in enumerate(scenes):
+        if not isinstance(sc, dict):
+            continue
+        recipe = sc.get("world_recipe")
+        if not isinstance(recipe, dict):
+            continue
+        for fp in (recipe.get("focal_props") or []):
+            if not isinstance(fp, dict):
+                continue
+            key = _focal_repeat_key(fp)
+            if key is None:
+                continue
+            occurrences.setdefault(key, []).append(i)
+    scene = scenes[index]
+    if not isinstance(scene, dict):
+        return []
+    recipe = scene.get("world_recipe")
+    if not isinstance(recipe, dict):
+        return []
+    intent = _intent(scene)
+    hero_norm = _norm_words(str(intent.get("hero_prop") or "") + " " + str(intent.get("subject") or ""))
+    flagged: list[str] = []
+    seen_keys: set[tuple] = set()
+    for fp in (recipe.get("focal_props") or []):
+        if not isinstance(fp, dict):
+            continue
+        key = _focal_repeat_key(fp)
+        if key is None or key in seen_keys:
+            continue
+        seen_keys.add(key)
+        canon, slot, scale = key
+        if canon in _EXCESS_ATMOSPHERE:
+            continue
+        occ = occurrences.get(key, [])
+        if len(occ) < _EXCESS_MIN_OCCURRENCES:
+            continue
+        position = occ.index(index) + 1 if index in occ else 0
+        if position < _EXCESS_MIN_OCCURRENCES:
+            continue
+        if canon in _KEY_OBJECT_PHRASES:
+            if _canon_in_drawn_text(hero_norm, canon):
+                continue
+        elif _has_kw(hero_norm, (canon,)):
+            continue
+        if _focal_named_in_shot(scene, canon):
+            continue
+        flagged.append(
+            f"'{canon}' (slot={slot}, scale={scale}) in {len(occ)} shots "
+            f"across the episode (occurrence {position} of {len(occ)})"
+        )
+    if flagged:
+        return [{
+            "code": "excess_repeat",
+            "severity": "warning",
+            "message": (
+                f"excess_repeat: focal props repeat identically with no shot naming them: "
+                f"{'; '.join(flagged)}; this shot's bg_description/action_description "
+                f"never names them"
+            ),
+        }]
+    return []
+
+
+# ---------------------------------------------------------------------------
 # Public API.
 # ---------------------------------------------------------------------------
 
-def build_shot_contract(scene: dict) -> dict:
+def build_shot_contract(scene: dict, episode_scenes=None, scene_index=None) -> dict:
     """Resolve one scene into a single checked contract.
 
     Pure: never mutates ``scene``. ``theme`` is the render-time
@@ -1169,6 +1753,10 @@ def build_shot_contract(scene: dict) -> dict:
     no correction applies. ``conflicts`` entries carry ``code``,
     ``severity`` (``severe`` | ``warning``) and ``message``; severe
     theme conflicts also carry ``corrected_theme``.
+
+    ``episode_scenes`` / ``scene_index`` are optional episode context
+    for the repeat check (j) only; without them the check is skipped
+    and every other check runs exactly as before.
     """
     if not isinstance(scene, dict):
         scene = {}
@@ -1178,12 +1766,27 @@ def build_shot_contract(scene: dict) -> dict:
     framing = str(intent.get("framing") or "").lower() or _SHOT_TYPE_FRAMING.get(shot_type, "medium")
     conflicts: list[dict] = []
     conflicts.extend(_check_theme_bg(scene, theme))
-    conflicts.extend(_check_recipe_bg(scene))
+    recipe_bg_conflicts = _check_recipe_bg(scene)
+    conflicts.extend(recipe_bg_conflicts)
+    if not recipe_bg_conflicts:
+        # Check (i) is the complement of (g): it only speaks when (g)
+        # stayed silent, so the two never contradict each other.
+        conflicts.extend(_check_recipe_family(scene))
     conflicts.extend(_check_anim_physics(scene))
     conflicts.extend(_check_framing(scene))
     conflicts.extend(_check_hidden_actor(scene))
     conflicts.extend(_check_hero_theme(scene, theme))
     conflicts.extend(_check_anim_script(scene))
+    conflicts.extend(_check_key_object_missing(scene))
+    if episode_scenes is not None:
+        idx = scene_index
+        if idx is None:
+            for i, candidate in enumerate(episode_scenes):
+                if candidate is scene:
+                    idx = i
+                    break
+        if isinstance(idx, int):
+            conflicts.extend(_check_excess_repeat(episode_scenes, idx))
 
     corrected: Optional[str] = None
     for c in conflicts:
@@ -1203,14 +1806,15 @@ def build_shot_contract(scene: dict) -> dict:
     }
 
 
-def validate_shot_contract(scene: dict) -> tuple[dict, bool, list[str]]:
+def validate_shot_contract(scene: dict, episode_scenes=None, scene_index=None) -> tuple[dict, bool, list[str]]:
     """Validate one scene: ``(contract, needs_review, reasons)``.
 
     Pure: never mutates ``scene``. ``reasons`` are stable,
     grep-able strings of the form
     ``shot_contract:<code>:<severity>:<detail>``.
+    ``episode_scenes`` / ``scene_index`` enable the repeat check (j).
     """
-    contract = build_shot_contract(scene)
+    contract = build_shot_contract(scene, episode_scenes, scene_index)
     reasons = [
         f"shot_contract:{c['code']}:{c['severity']}:{c['message']}"
         for c in contract["conflicts"]
@@ -1218,15 +1822,19 @@ def validate_shot_contract(scene: dict) -> tuple[dict, bool, list[str]]:
     return contract, bool(reasons), reasons
 
 
-def flag_scene_with_contract(scene: dict) -> dict:
+def flag_scene_with_contract(scene: dict, episode_scenes=None, scene_index=None) -> dict:
     """Flag ``scene`` in place when its contract conflicts.
 
     Mutates ONLY ``needs_review`` / ``review_reasons`` (appended and
     deduped, preserving pre-existing flags). Returns ``scene``.
+    ``episode_scenes`` / ``scene_index`` enable the repeat check (j);
+    the render path calls this one scene at a time without episode
+    context, so (j) flags only ever come from
+    :func:`flag_scenes_with_contract`.
     """
     if not isinstance(scene, dict):
         return scene
-    _contract, needs, reasons = validate_shot_contract(scene)
+    _contract, needs, reasons = validate_shot_contract(scene, episode_scenes, scene_index)
     if needs:
         existing = scene.get("review_reasons")
         if not isinstance(existing, list):
@@ -1241,9 +1849,13 @@ def flag_scene_with_contract(scene: dict) -> dict:
 
 def flag_scenes_with_contract(scenes: list[dict]) -> list[dict]:
     """Flag every scene in ``scenes``; the single storyboard choke point
-    calls this once, after all staging / camera / rig / asset steps."""
-    for sc in scenes or []:
-        flag_scene_with_contract(sc)
+    calls this once, after all staging / camera / rig / asset steps.
+
+    The whole list is passed as episode context, so the repeat check
+    (j) runs here as well as the single-scene checks.
+    """
+    for i, sc in enumerate(scenes or []):
+        flag_scene_with_contract(sc, scenes, i)
     return scenes
 
 
@@ -1268,7 +1880,7 @@ def render_time_corrected_scene(scene: dict) -> dict:
     return out
 
 
-def prepare_render_scene(scene: dict) -> dict:
+def prepare_render_scene(scene: dict, episode_scenes=None, scene_index=None) -> dict:
     """Flag the caller's scene, then return its render-time copy.
 
     The single render choke point (head of
@@ -1280,7 +1892,7 @@ def prepare_render_scene(scene: dict) -> dict:
     """
     if not isinstance(scene, dict):
         return scene
-    contract, needs, reasons = validate_shot_contract(scene)
+    contract, needs, reasons = validate_shot_contract(scene, episode_scenes, scene_index)
     if needs:
         existing = scene.get("review_reasons")
         if not isinstance(existing, list):
