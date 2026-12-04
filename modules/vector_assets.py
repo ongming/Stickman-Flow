@@ -17,7 +17,7 @@ from typing import Optional
 from PIL import Image
 import resvg_py
 
-from modules.context_gate import object_allowed
+from modules.context_gate import pool_decision
 
 INK = "#141724"
 
@@ -1573,7 +1573,7 @@ def split_plan_view_assets(assets, scene: dict) -> tuple[list[dict], list[dict],
         aid = str(item.get("asset") or "")
         if not aid:
             continue
-        ok, reason = object_allowed(scene or {}, aid, theme)
+        ok, reason = pool_decision(scene or {}, aid, "animated")
         if not ok:
             notes.append(f"plan_view_dropped:{aid}:{reason}")
             continue
@@ -1817,7 +1817,14 @@ def composite_animated_assets(
         if (spec.get("layer") or "behind") != layer:
             continue
         if isinstance(scene, dict):
-            _ok, _reason = object_allowed(scene, str(spec["asset"]), str(scene.get("world_theme") or ""))
+            # Stream C (until-done): every sprite passes the ONE pool,
+            # whatever list authored it (stored episode lists included).
+            # The pool's "render" channel applies the spatial gate, the
+            # bolt rule, the celestial rules and the discrete-ambient
+            # evidence rule, so a mosquito / campfire stored by an
+            # earlier stage cannot reach the frame through this call.
+            # Bare calls without a scene keep the legacy behaviour.
+            _ok, _reason = pool_decision(scene, str(spec["asset"]), "render")
             if not _ok:
                 continue
             # Stream C (fix-6): the rig already draws the idea bulb
@@ -1912,17 +1919,21 @@ def infer_animated_assets(scene: dict) -> list[dict]:
     selected: list[dict] = []
     seen_ids: set[str] = set()
 
-    def add(asset: str, unique_slot: Optional[str] = None, **kw):
+    def add(asset: str, unique_slot: Optional[str] = None, channel: str = "animated", **kw):
         if asset not in VECTOR_ASSET_CATALOG or len(selected) >= 4:
             return
         if not is_asset_allowed_for_theme(asset, theme, scene):
             return
-        # Stream B: every keyword->sprite channel passes the ONE shared
-        # context gate (theme family + bg_description location evidence).
-        # A narration that merely *mentions* a planet, a ship or a
-        # satellite must not summon it into a street / park / desert
-        # shot; the gate blocks recognised misplacements only.
-        _ok, _reason = object_allowed(scene, asset, theme)
+        # Stream C (until-done): keyword triggers and theme defaults
+        # both pass the ONE pool, but under different channels. A
+        # keyword trigger IS the shot naming the object, so the
+        # "animated" channel applies the spatial/bolt/celestial
+        # rules only. A theme default is the ambient pool inventing
+        # a subject, so the "ambient" channel additionally requires
+        # the shot's text to name the discrete object (a mosquito, a
+        # campfire, a wall clock) — the ambient pool must never
+        # invent subjects the shot never mentions.
+        _ok, _reason = pool_decision(scene, asset, channel)
         if not _ok:
             return
         uid = unique_slot or asset
@@ -2353,7 +2364,7 @@ def infer_animated_assets(scene: dict) -> list[dict]:
             theme_defaults["underwater_ocean"] = [e for e in theme_defaults["underwater_ocean"] if e[0] != "submarine_periscope"]
 
     for asset_id, opts in theme_defaults.get(theme, []):
-        add(asset_id, **opts)
+        add(asset_id, channel="ambient", **opts)
 
     return selected
 
@@ -2535,6 +2546,19 @@ def merge_render_assets(
             aid = str(item["asset"])
             if aid in seen_ids:
                 _record(aid, "asset_merge_duplicate_id")
+                continue
+            # Stream C (until-done): the single pool runs on EVERY
+            # source, including the explicit LLM list — an earlier
+            # stage storing a mosquito, a campfire or an unevidenced
+            # bolt in the list is not a licence to draw it. The
+            # "render" channel applies the spatial/bolt/celestial
+            # rules plus the discrete-ambient evidence rule; theme
+            # defaults additionally use the stricter "ambient"
+            # channel. Drops are recorded, never silent.
+            _channel = "ambient" if source is theme_defaults else "render"
+            _ok, _reason = pool_decision(scene, aid, _channel)
+            if not _ok:
+                _record(aid, _reason)
                 continue
             if not is_explicit:
                 if aid in focal_tokens:

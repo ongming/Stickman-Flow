@@ -103,24 +103,82 @@ def resolve_anim_pose(anim: str, t: float, dur: Optional[float] = None) -> dict:
     ``idle_breathe`` over :data:`ANIM_BLEND_SECONDS`, so the actor keeps
     breathing instead of freezing on the decay tail for the rest of the shot.
     With ``dur`` unknown (previews, thumbnails) the raw pose is returned.
+
+    Stream C (until-done): when ``dur`` is known this is the render path,
+    so the pose also passes through ONE temporal mechanism shared by
+    every anim, instead of per-anim patches:
+
+    * a 9-tap binomial filter over ±4 frames (1/30 s): a pose is a
+      function of time, and consecutive frames must show continuous
+      motion. High-frequency tremble terms (sin(t*44), sin(t*36),
+      ...) step ~1 rad per frame at 30 fps and alias into judder;
+      the filter attenuates exactly the frequencies that cannot be
+      sampled smoothly, spreads one-shot anims' segment joins
+      (trip_fall's fall->lying join jumps ~49 px raw) over 8 frames
+      instead of one, while leaving walk/run cycles (~5-12 rad/s)
+      at ~86% amplitude, and categorical modes (eye/brow/mouth)
+      are taken from the centre sample, never averaged.
+    * frozen-pose breathing: a pose whose numeric joints are
+      time-invariant over two probe offsets (lie_flat_floor,
+      shield_duck, facepalm-style held poses) gets a small
+      continuous breathing offset, so no rendered actor is ever
+      pixel-frozen while the camera moves. Under time_freeze the
+      caller passes a constant ``t``, so the breathing term is
+      constant too and the freeze is preserved.
     """
-    if dur is None or anim not in ANIM_BLEND_TO_IDLE:
+    if dur is None:
         return compute_pose(anim, t)
-    active = ANIM_DURATIONS.get(anim)
-    if active is None or t <= active:
-        return compute_pose(anim, t)
-    over = t - active
-    w = min(1.0, over / ANIM_BLEND_SECONDS)
-    main = compute_pose(anim, active)
-    idle = compute_pose("idle_breathe", over)
-    blended = dict(main)
+
+    def _at(tt: float) -> dict:
+        if anim not in ANIM_BLEND_TO_IDLE:
+            return compute_pose(anim, tt)
+        active = ANIM_DURATIONS.get(anim)
+        if active is None or tt <= active:
+            return compute_pose(anim, tt)
+        over = tt - active
+        w = min(1.0, over / ANIM_BLEND_SECONDS)
+        main = compute_pose(anim, active)
+        idle = compute_pose("idle_breathe", over)
+        blended = dict(main)
+        for key in _NUMERIC_POSE_KEYS:
+            blended[key] = main[key] * (1.0 - w) + idle[key] * w
+        if w >= 0.5:
+            for key in ("eye_mode", "brow_mode", "mouth_mode", "fx"):
+                blended[key] = idle[key]
+        blended["t"] = tt
+        return blended
+
+    centre = _at(t)
+    # 9-tap binomial filter, ±4 frames at 30 fps. A pose is a
+    # function of time, and consecutive frames must show continuous
+    # motion: the filter attenuates exactly the frequencies that
+    # cannot be sampled smoothly (tremble terms at 28-44 rad/s step
+    # ~1 rad per frame and alias into judder) and spreads the
+    # segment joins of one-shot anims (trip_fall's fall->lying join
+    # jumps ~49 px in the raw pose) over 8 frames instead of one,
+    # while leaving walk/run cycles (~5-12 rad/s) at ~86% amplitude.
+    # Categorical modes (eye/brow/mouth) are taken from the centre
+    # sample, never averaged.
+    _h = 1.0 / 30.0
+    _taps = (1.0, 8.0, 28.0, 56.0, 70.0, 56.0, 28.0, 8.0, 1.0)
+    _tap_sum = sum(_taps)
+    _samples = [_at(max(0.0, t + k * _h)) for k in (-4, -3, -2, -1, 0, 1, 2, 3, 4)]
+    filtered = dict(centre)
     for key in _NUMERIC_POSE_KEYS:
-        blended[key] = main[key] * (1.0 - w) + idle[key] * w
-    if w >= 0.5:
-        for key in ("eye_mode", "brow_mode", "mouth_mode", "fx"):
-            blended[key] = idle[key]
-    blended["t"] = t
-    return blended
+        filtered[key] = sum(w * s[key] for w, s in zip(_taps, _samples)) / _tap_sum
+    filtered["t"] = t
+    # Frozen-pose breathing (see docstring).
+    _p0 = _at(max(0.0, t))
+    _p1 = _at(t + 0.12)
+    _p2 = _at(t + 0.31)
+    if all(
+        max(abs(_p1[k] - _p0[k]), abs(_p2[k] - _p0[k])) < 1e-9
+        for k in _NUMERIC_POSE_KEYS
+    ):
+        filtered["dy"] = filtered["dy"] + 3.0 * math.sin(t * 2.8)
+        filtered["head_tilt"] = filtered["head_tilt"] + 0.03 * math.sin(t * 1.9)
+        filtered["string_swing"] = filtered["string_swing"] + 0.08 * math.sin(t * 2.8)
+    return filtered
 
 
 HAND_PROPS = {
@@ -2090,6 +2148,38 @@ def draw_stickman_on_image(
 
     # 7. Stylized Action FX
     fx = pose["fx"]
+    if fx == "idea_bulb":
+        # Stream C (until-done): the idea bulb is a CONCEPT prop, and
+        # the rig is its last channel into the frame. The pool's
+        # rig_fx rule draws it only when the shot itself is about an
+        # idea; an idea_point pose on a whale / golem / nest shot
+        # whose text never names an idea gets the pose without the
+        # floating bulb. The rig receives no scene dict, only
+        # scene_text + the theme in the character config, so the pool
+        # decision is built from exactly those two inputs. No text at
+        # all (bare preview / unit calls with no scene context) means
+        # there is no evidence to judge: the gate cannot distinguish
+        # "shot is not about an idea" from "caller passed no scene",
+        # so the old behaviour is kept and the bulb draws. The real
+        # render path always passes title + action + narration.
+        try:
+            from modules.context_gate import pool_decision as _pool_decision
+            _txt = str(scene_text or "").strip()
+            _theme = str(char.get("world_theme") or "").strip()
+            # Gate only on actual scene text: the theme alone is not
+            # a scene description and cannot evidence an idea.
+            if _txt:
+                _pseudo = {
+                    "world_theme": _theme,
+                    "bg_description": _txt,
+                    "title": "",
+                    "narration": _txt,
+                }
+                _ok, _reason = _pool_decision(_pseudo, "idea_bulb", "rig_fx", anim=anim)
+                if not _ok:
+                    fx = None
+        except Exception:
+            pass
     if fx == "shock_lines":
         pulse = 1.0 + 0.18 * math.sin(t * 18.0)
         for k in range(5):

@@ -938,6 +938,35 @@ async def api_bg_preview(request):
     return FileResponse(preview_path, media_type="image/jpeg")
 
 
+def _ai_bg_gate_options(body: dict) -> dict:
+    """Gating options for the AI-background path (worker E, bg wiring only).
+
+    ``ai_enabled``: request body ``ai_enabled``/``use_ai_bg`` wins when
+    present, else env ``STICKMAN_AI_BG_ENABLED`` (default on; "0"/"false"/
+    "off"/"no" switch the AI path off — no network is attempted and
+    every targeted scene falls back to the local vector stage, flagged
+    for review). ``timeout_s``: per-scene budget from env
+    ``STICKMAN_AI_BG_TIMEOUT_S`` (default 120s); invalid/non-positive
+    values fall back to 120. Direct library calls without these
+    options keep their legacy behaviour (no overall cap).
+    """
+    if not isinstance(body, dict):
+        body = {}
+    raw_enabled = body.get("ai_enabled", body.get("use_ai_bg", None))
+    if raw_enabled is None:
+        env = os.getenv("STICKMAN_AI_BG_ENABLED", "1").strip().lower()
+        enabled = env not in ("0", "false", "off", "no")
+    else:
+        enabled = bool(raw_enabled)
+    try:
+        timeout_s = float(os.getenv("STICKMAN_AI_BG_TIMEOUT_S", "120"))
+    except (TypeError, ValueError):
+        timeout_s = 120.0
+    if timeout_s <= 0:
+        timeout_s = 120.0
+    return {"ai_enabled": enabled, "timeout_s": timeout_s}
+
+
 async def api_generate_backgrounds(request):
     pid = request.path_params["pid"]
     try:
@@ -964,6 +993,7 @@ async def api_generate_backgrounds(request):
 
             latest_proj = _load_project(pid)
             base_seed = int(latest_proj.get("character_seed", 42))
+            gate = _ai_bg_gate_options(body)
             generate_scene_backgrounds_batch(
                 latest_proj["scenes"],
                 pdir,
@@ -972,6 +1002,8 @@ async def api_generate_backgrounds(request):
                 force_new_seed=force_new_seed,
                 progress_cb=_cb,
                 cancel_event=cancel_ev,
+                timeout_s=gate["timeout_s"],
+                ai_enabled=gate["ai_enabled"],
             )
             if cancel_ev.is_set():
                 raise InterruptedError("Stopped by user")
@@ -1107,6 +1139,7 @@ async def api_generate_images(request):
         pdir = _project_path(pid)
         base_seed = int(proj.get("character_seed", 42))
 
+        gate = _ai_bg_gate_options(body)
         await run_in_threadpool(
             generate_scene_images_batch,
             proj["scenes"],
@@ -1114,6 +1147,8 @@ async def api_generate_images(request):
             base_seed,
             only_scene_id,
             force_new_seed,
+            timeout_s=gate["timeout_s"],
+            ai_enabled=gate["ai_enabled"],
         )
         saved = _save_project(proj)
         return JSONResponse(saved)

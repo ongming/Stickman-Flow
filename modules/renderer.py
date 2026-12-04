@@ -14,6 +14,7 @@ Supports:
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+import json
 import shutil
 import subprocess
 import tempfile
@@ -25,6 +26,7 @@ import imageio_ffmpeg
 from PIL import Image, ImageOps
 
 from modules.cartoon_engine import render_unified_2d_frame
+from modules.context_gate import pool_decision, scene_has_lightning_evidence
 from modules.shot_contract import flag_scene_with_contract
 from modules.sfx_gen import ensure_sfx_library, premix_audio_bed_wav, resolve_scene_ambience
 from modules.stickman_rig import draw_stickman_on_image
@@ -45,6 +47,178 @@ def get_ffmpeg_bin(custom_path: Optional[str] = None) -> str:
     if found:
         return found
     return imageio_ffmpeg.get_ffmpeg_exe()
+
+
+def _record_pool_drops(scene: dict, dropped: list) -> None:
+    """Record pool drops on the caller's scene (visibility only).
+
+    The render copy drops the items; the caller's scene keeps a
+    ``_dropped_assets`` record (same shape merge_render_assets uses)
+    so a later inspection can see what the pool removed and why.
+    Never raises for a malformed scene dict.
+    """
+    if not dropped:
+        return
+    try:
+        existing = scene.get("_dropped_assets")
+        if not isinstance(existing, list):
+            existing = []
+            scene["_dropped_assets"] = existing
+        seen = {(str(d.get("keyword")), str(d.get("reason")))
+                for d in existing if isinstance(d, dict)}
+        for item, reason in dropped:
+            if isinstance(item, dict):
+                keyword = str(item.get("asset") or item.get("query") or item.get("token") or "")
+            else:
+                keyword = str(item or "")
+            if (keyword, reason) not in seen:
+                existing.append({"keyword": keyword, "mapped_to": None, "reason": reason})
+                seen.add((keyword, reason))
+    except Exception:
+        pass
+
+
+def _pool_sanitized_scene(scene: dict) -> dict:
+    """Render-time copy of ``scene`` with every object channel pooled.
+
+    This is the render choke point the forbidden backdrop modules
+    cannot be reached from: the SVG / PIL painters below read their
+    objects from this copy's fields (``animated_assets``,
+    ``world_recipe.focal_props``, ``shot_intent.fx``, ``scene_vfx``),
+    so filtering the copy filters every downstream painter at once,
+    through the ONE pool in ``modules.context_gate``. The caller's
+    scene is never mutated here except for the drop record and the
+    contract flags (``flag_scene_with_contract`` runs separately in
+    ``_render_scene_segment``). Two render-only overrides live here
+    because they are scene-field decisions, not painter code:
+
+    * ``camera_fx``: an RGB channel-shift lens fx (``rgb_glitch``,
+      whether rotation-assigned or implied by ``camera_motion ==
+      "shake"`` under ``auto``) is colour flicker, never geometric
+      motion. It is neutralised to ``"none"`` in the render copy;
+      the geometric focus shake in the crop math is untouched, so a
+      shake shot still shakes — it just stops fringing in RGB.
+    * an explicit ``scene_vfx="lightning_flash"`` without lightning
+      evidence falls back to ``"auto"`` (the auto resolver never
+      picks a bolt on its own).
+    """
+    if not isinstance(scene, dict):
+        return scene
+    out = dict(scene)
+
+    assets = scene.get("animated_assets")
+    if isinstance(assets, list) and assets:
+        kept: list = []
+        dropped: list = []
+        for item in assets:
+            token = str(item.get("asset") or "") if isinstance(item, dict) else str(item or "")
+            ok, reason = pool_decision(scene, token, "render")
+            (kept if ok else dropped).append(item if ok else (item, reason))
+        out["animated_assets"] = kept
+        _record_pool_drops(scene, dropped)
+
+    recipe = scene.get("world_recipe")
+    if isinstance(recipe, dict) and isinstance(recipe.get("focal_props"), list):
+        focal = recipe["focal_props"]
+        if focal:
+            kept_f: list = []
+            dropped_f: list = []
+            for fp in focal:
+                token = str(fp.get("query") or "") if isinstance(fp, dict) else str(fp or "")
+                ok, reason = pool_decision(scene, token, "focal")
+                (kept_f if ok else dropped_f).append(fp if ok else (fp, reason))
+            if len(kept_f) != len(focal):
+                new_recipe = dict(recipe)
+                new_recipe["focal_props"] = kept_f
+                out["world_recipe"] = new_recipe
+                _record_pool_drops(scene, dropped_f)
+
+    intent = scene.get("shot_intent")
+    if isinstance(intent, dict) and isinstance(intent.get("fx"), list):
+        fx = intent["fx"]
+        if fx:
+            kept_x: list = []
+            dropped_x: list = []
+            for tok in fx:
+                ok, reason = pool_decision(scene, str(tok), "fx")
+                (kept_x if ok else dropped_x).append(tok if ok else (tok, reason))
+            if len(kept_x) != len(fx):
+                new_intent = dict(intent)
+                new_intent["fx"] = kept_x
+                out["shot_intent"] = new_intent
+                _record_pool_drops(scene, dropped_x)
+
+    if str(scene.get("scene_vfx") or "").strip().lower() == "lightning_flash":
+        if not scene_has_lightning_evidence(scene):
+            out["scene_vfx"] = "auto"
+
+    cam_motion = str(scene.get("camera_motion") or "").strip().lower()
+    cam_fx = str(scene.get("camera_fx") or "auto").strip().lower()
+    if cam_fx == "rgb_glitch" or (cam_motion == "shake" and cam_fx in ("", "auto")):
+        out["camera_fx"] = "none"
+
+    return out
+
+
+def collect_render_review(project: dict) -> list[dict]:
+    """Durable per-scene contract review for a rendered project.
+
+    Reads the ``needs_review`` / ``review_reasons`` flags the render
+    path wrote onto the project scene dicts (see
+    ``_render_scene_segment``) and returns one explicit entry per
+    scene, including clean scenes (``needs_review: False``), so the
+    absence of a flag is itself recorded. Pure: never mutates.
+    """
+    review: list[dict] = []
+    scenes = project.get("scenes") if isinstance(project, dict) else None
+    for idx, sc in enumerate(scenes or []):
+        if not isinstance(sc, dict):
+            continue
+        reasons = sc.get("review_reasons")
+        review.append({
+            "scene_number": sc.get("scene_number", idx + 1),
+            "id": sc.get("id"),
+            "needs_review": bool(sc.get("needs_review")),
+            "review_reasons": list(reasons) if isinstance(reasons, list) else [],
+        })
+    return review
+
+
+def _persist_render_review(project: dict, project_dir: Path) -> list[dict]:
+    """Persist the render review next to the output video.
+
+    The episode file is written by the caller (server / kit driver),
+    and earlier drivers wrote it BEFORE rendering, which made the
+    in-memory flags invisible in every persisted artifact. The
+    renderer therefore persists the review itself, in two places
+    that survive regardless of the caller's dump order:
+
+    * ``project["_render_review"]`` on the project object the caller
+      owns (a later dump of the SAME object carries the flags), and
+    * ``<project_id>_render_review.json`` beside the output video in
+      ``project_dir`` (readable by any driver/kit without re-dumping).
+
+    Best effort: a review-write failure must never fail the render.
+    """
+    review = collect_render_review(project)
+    try:
+        project["_render_review"] = review
+    except Exception:
+        pass
+    try:
+        pid = str(project.get("id") or "project")
+        path = Path(project_dir) / f"{pid}_render_review.json"
+        path.write_text(
+            json.dumps(
+                {"project_id": pid, "render_review": review,
+                 "source": "modules/renderer.py:render_project_video"},
+                indent=1, ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+    return review
 
 
 def _check_cancel(cancel_event: Optional[threading.Event]) -> None:
@@ -211,7 +385,7 @@ def _render_scene_segment(
 
     # Unified 3-Stage Compositor for vector_2d, ai_flat_2d, uploaded_image, or solid slate when unwired
     bg_img: Optional[Image.Image] = None
-    frame_scene = dict(scene)
+    frame_scene = _pool_sanitized_scene(scene)
     tr_out = str(scene.get("transition_out") or next_transition or "cut_clean")
     frame_scene["transition_out"] = tr_out
     if not use_background:
@@ -236,7 +410,7 @@ def _render_scene_segment(
         try:
             nx_bg_mode, nx_bg_path = _resolve_scene_bg(next_scene, project_dir) if use_background else ("none", None)
             nx_bg = None
-            nx_sc = dict(next_scene)
+            nx_sc = _pool_sanitized_scene(next_scene)
             if not use_background:
                 nx_bg = Image.new("RGBA", STAGE_SIZE, (14, 16, 21, 255))
                 nx_sc["bg_mode"] = "uploaded_image"
@@ -494,6 +668,12 @@ def render_project_video(
             seg_path, dur = res
             seg_paths.append(seg_path)
             sc["duration_s"] = dur
+
+        # Stream C (until-done): persist the contract review now that
+        # every segment has flagged its scene dict in place, so the
+        # flags survive whatever order the caller dumps the episode
+        # in (see _persist_render_review).
+        _persist_render_review(project, project_dir)
 
         _report(66, "Đang ghép các phân đoạn Timeline…")
         concat_txt = tmpdir / "concat.txt"

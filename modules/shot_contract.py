@@ -760,6 +760,39 @@ def _check_recipe_bg(scene: dict) -> list[dict]:
         recipe_side = "enclosed"
     else:
         return []
+    if recipe_side == "open":
+        # Stream C (until-done): a reconciled OPEN shell can still
+        # carry enclosed debris. The real F3 S07 recipe has shell
+        # outdoor_open but a stone-brick floor, a columns_pillars
+        # module and wall-slot focal props (back_wall_left) — the
+        # old rule saw only the shell and stayed silent while the
+        # renderer drew columns, a stone floor and a shield on a
+        # wall into a storm-cloud sky. Enclosure is a property of
+        # the recipe's COMPONENTS, not of the shell alone: count
+        # enclosed components, and two or more of them make the
+        # recipe enclosed whatever the shell says. One enclosed
+        # component alone (a lone column in a plaza) stays legal.
+        enclosed_components = 0
+        _enclosed_floors = frozenset({
+            "stone_brick", "stone", "marble", "wood_planks",
+            "wood", "tile", "carpet",
+        })
+        if str(recipe.get("floor_mat") or "").strip().lower() in _enclosed_floors:
+            enclosed_components += 1
+        if str(recipe.get("wall_mat") or "").strip().lower() not in ("", "none"):
+            enclosed_components += 1
+        enclosed_components += sum(1 for m in arch if m in _RECIPE_INDOOR_ARCH)
+        focal = recipe.get("focal_props") or []
+        if isinstance(focal, list):
+            for fp in focal:
+                if not isinstance(fp, dict):
+                    continue
+                slot = str(fp.get("slot") or "").lower()
+                if "wall" in slot or "ceiling" in slot:
+                    enclosed_components += 1
+                    break
+        if enclosed_components >= 2:
+            recipe_side = "enclosed"
     bg = str(scene.get("bg_description") or scene.get("background") or "")
     segments = _split_bg_segments(bg)
     place_text = segments["fgmg"] + " " + segments["background"]

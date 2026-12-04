@@ -534,7 +534,15 @@ def draw_visual_callout(
 
     explicit_vc = str(scene.get("visual_callout") or "auto").lower()
     action_locks = {"walk_stagger", "walk_sneak", "walk_casual", "run_fast", "dodge_lean", "jump_leap", "backflip_spin", "slump_desk", "lie_flat_floor", "kneel_plead", "faint_flat", "exhausted_collapse", "crawl_ground"}
-    if cid == "none" or scene.get("shot_type") in ("closeup", "extreme_closeup", "over_the_shoulder", "silhouette_backlit") or scene.get("stickman_anim") in action_locks:
+    # Stream C (until-done): the magnifier bubble illustrates the
+    # actor's body/state, so it has no subject on a top-down map shot
+    # (it would read as a stray disc over the map) or when the actor
+    # is hidden. The HUD pill above is a caption badge, not an
+    # object, and is kept in both cases.
+    _intent = scene.get("shot_intent") if isinstance(scene.get("shot_intent"), dict) else {}
+    _is_top_down = str(_intent.get("framing") or "").lower() == "top_down"
+    _actor_hidden = str(scene.get("stickman_anim") or "").lower() in ("none", "") or str(scene.get("actor_mode") or "").lower() == "hidden"
+    if cid == "none" or scene.get("shot_type") in ("closeup", "extreme_closeup", "over_the_shoulder", "silhouette_backlit") or scene.get("stickman_anim") in action_locks or _is_top_down or _actor_hidden:
         return Image.alpha_composite(base, ov)
 
     # 2. Clean Corner Callout Badge (no white diagonal laser line cutting across actor!)
