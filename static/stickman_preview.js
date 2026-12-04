@@ -2263,37 +2263,910 @@
     return clamp(Number(baseScale || 1.05) * factor, 0.25, 3.20);
   }
 
-  // QA Round 1 (coordinator fix): exact mirror of Python
-  // resolve_hero_actor_adjustment (cartoon_engine). The rasterized
-  // background already contains the hero overlay, so on macro /
-  // close-up / silhouette hero shots the JS actor must hide, shrink, or
-  // step aside instead of covering the hero. Pure function of the scene
-  // spec: { hide, mult, edgeX }. Framing strings are the real
-  // shot_intent values ("macro"/"closeup"/"silhouette"/...); the
-  // silhouette monster/entity case shrinks BEFORE the general hide rule,
-  // exactly like Python.
-  function resolveHeroActorAdjustment(spec) {
+  // ── Hero/actor layout solver: JS mirror of Python ──────────────────
+  // Mirror of resolve_hero_actor_adjustment + _search_actor_decision +
+  // _apply_solver_hysteresis (modules/cartoon_engine.py, Stream A
+  // until-clean), with the geometry it depends on ported alongside:
+  // compute_crop_window, design_actor_anchor, _hero_placement /
+  // solve_hero_placement (modules/svg_vector_engine.py, incl. the
+  // 487px drawn-width floor) and _compute_face_anchor (via the
+  // existing computeFaceAnchor, which mirrors it).
+  //
+  // Semantics carried over verbatim: pinned-contract order, the
+  // 5-sample design grid vs the single-sample per-frame (ctx) path,
+  // worst-sample selection, occlusion budgets (0.20 discrete /
+  // 0.50 backdrop), the dual head guard (face-anchor circle AND the
+  // hips-centred head, both fully inside the crop window), the
+  // 95% hero-visibility bar (dive-zoom samples exempt), the 48-cap
+  // stage-1 prune, the feasible/budget/effort tiers in that order,
+  // the 0.45 actor floor, and the hysteresis hold/glide (0.25s
+  // smoothstep; snap only for a coarse caller past a hard bar).
+  //
+  // Known non-mirror points (see the parity probe report): the
+  // solver judges the PYTHON crop window (computeCropWindow below),
+  // while the preview's own camera transform (shake/handheld/pan
+  // offsets, tilt units, max-zoom caps) still uses its pre-existing
+  // JS numbers — the solver window and the preview viewport can
+  // differ on those motions. The hysteresis state is one
+  // module-level slot (JS is single-threaded) instead of Python's
+  // threading.local; the shot fingerprint guards it. Stage size is
+  // the canvas size here (Python renders at 1188x2112); the px
+  // tolerances (1px head margin, 4px target gaps) therefore weigh
+  // slightly differently at preview sizes.
+  const HERO_EXTENTS = {
+    captain_face: [-376, -446, 376, 376],
+    glowing_eyes: [-486, -296, 486, 366],
+    torn_map: [-438, -503, 407, 505],
+    ghost_ship: [-476, -435, 476, 286],
+    treasure_chest: [-432, -270, 432, 432],
+    skull_island: [-446, -462, 457, 315],
+    island_wide: [-446, -462, 446, 315],
+    spike_trap: [-495, -653, 495, 435],
+    bone_hand_lock: [-388, -375, 305, 605],
+    curse_tablet: [-372, -452, 372, 452],
+    sand_dust: [-485, -410, 485, 375],
+    fire_sword: [-442, -346, 408, 448],
+    monster_silhouettes: [-465, -414, 462, 362],
+    fire_dragon: [-445, -435, 445, 416],
+    time_crystal: [-372, -436, 372, 360],
+    whale: [-432, -350, 485, 372],
+    lava_golem: [-372, -385, 372, 384],
+    airship: [-436, -316, 485, 387],
+    clockwork_robot: [-312, -401, 312, 368],
+    pearl: [-392, -362, 392, 358],
+    dino_egg: [-342, -316, 342, 356],
+    dino_nest: [-412, -300, 412, 356],
+    sunken_dome: [-412, -387, 412, 354],
+    floating_island: [-454, -415, 454, 386],
+    wind_jewel: [-342, -436, 342, 358],
+    fire_crystal: [-342, -436, 342, 358],
+    clockwork_jewel: [-342, -436, 342, 358],
+    scene_wide: [-356, -385, 357, 256],
+  };
+  const HERO_NOMINAL_W = {
+    captain_face: 720, glowing_eyes: 880, torn_map: 720, ghost_ship: 780,
+    treasure_chest: 660, skull_island: 720, island_wide: 720, spike_trap: 900,
+    bone_hand_lock: 700, curse_tablet: 580, sand_dust: 760, fire_sword: 780,
+    monster_silhouettes: 880, fire_dragon: 900, time_crystal: 680, whale: 900,
+    lava_golem: 760, airship: 900, clockwork_robot: 640, pearl: 640,
+    dino_egg: 620, dino_nest: 780, sunken_dome: 860, floating_island: 800,
+    wind_jewel: 620, fire_crystal: 620, clockwork_jewel: 620, scene_wide: 680,
+  };
+  const HERO_DISCRETE_OBJECTS = new Set([
+    "dino_nest", "dino_egg", "pearl", "wind_jewel", "fire_crystal",
+    "clockwork_jewel", "time_crystal", "treasure_chest", "curse_tablet",
+    "torn_map", "spike_trap", "bone_hand_lock", "clockwork_robot",
+  ]);
+  const HERO_OWNS_FRAME = new Set(["captain_face", "glowing_eyes", "monster_silhouettes"]);
+  const ACTOR_BOX_STANDING = [-240, -350, 240, 215];
+  const ACTOR_BOX_HORIZONTAL = [-300, -300, 300, 310];
+  const ACTOR_CORE_BOX = [-160, -260, 170, 215];
+  const ACTOR_HORIZONTAL_ANIMS = new Set([
+    "lie_flat_floor", "faint_flat", "crawl_ground", "freefall",
+    "fall_tumble", "backflip_spin", "trip_fall",
+  ]);
+
+  function bboxOverlapArea(a, b) {
+    const ox = Math.min(a[2], b[2]) - Math.max(a[0], b[0]);
+    const oy = Math.min(a[3], b[3]) - Math.max(a[1], b[1]);
+    return Math.max(0, ox) * Math.max(0, oy);
+  }
+  function bboxIntersect(a, b) {
+    return [Math.max(a[0], b[0]), Math.max(a[1], b[1]), Math.min(a[2], b[2]), Math.min(a[3], b[3])];
+  }
+  function round3(v) { return Math.round(v * 1000) / 1000; }
+  function cmpKeys(a, b) {
+    const n = Math.max(a.length, b.length);
+    for (let i = 0; i < n; i++) {
+      const d = (a[i] || 0) - (b[i] || 0);
+      if (d !== 0) return d < 0 ? -1 : 1;
+    }
+    return a.length - b.length;
+  }
+  // Python float(x): null / "" / non-numeric -> fallback (Number() alone
+  // would silently coerce null/"" to 0).
+  function pyNum(v, fallback) {
+    if (v == null) return fallback;
+    if (typeof v === "string" && v.trim() === "") return fallback;
+    const n = Number(v);
+    return isFinite(n) ? n : fallback;
+  }
+  function pyNumStrict(v) {
+    if (v == null) return NaN;
+    if (typeof v === "string" && v.trim() === "") return NaN;
+    return Number(v);
+  }
+
+  function actorBoxFromXY(axPx, ayPx, sPx, anim, core) {
+    const o = core ? ACTOR_CORE_BOX
+      : (ACTOR_HORIZONTAL_ANIMS.has(String(anim || "").toLowerCase()) ? ACTOR_BOX_HORIZONTAL : ACTOR_BOX_STANDING);
+    return [axPx + o[0] * sPx, ayPx + o[1] * sPx, axPx + o[2] * sPx, ayPx + o[3] * sPx];
+  }
+
+  // Mirror of design_actor_anchor (cartoon_engine).
+  function designActorAnchor(scene, sxRaw, syRaw) {
+    const sc = scene || {};
+    const theme = String(sc.world_theme || "city_street").toLowerCase();
+    const shot = String(sc.shot_type || "medium");
+    const anim = String(sc.stickman_anim || "");
+    const raw0 = sc.stickman_scale;
+    let raw = 1.05;
+    if (raw0 != null && raw0 !== "" && Number(raw0) !== 0 && isFinite(Number(raw0))) raw = Number(raw0);
+    let s = getSceneActorScale(theme, raw, shot);
+    let sx = Number(sxRaw), sy = Number(syRaw);
+    const fgLock = sc.fg_container != null && sc.fg_container !== "none" && sc.fg_container !== "auto";
+    const mode = sc.scale_mode;
+    if (shot === "extreme_closeup") {
+      s *= 1.15;
+    } else if (shot === "closeup") {
+      s *= 1.08;
+    } else if (shot === "medium" && mode !== "giant" && mode !== "tiny") {
+      s *= 1.16;
+    } else if (shot === "wide" && mode !== "giant" && mode !== "tiny") {
+      s = Math.max(s * 0.68, 0.58);
+      if (!fgLock && anim !== "freefall" && anim !== "fly_sky") sy = Math.max(sy, 0.75);
+    } else if (shot === "over_the_shoulder" && !fgLock) {
+      if (anim === "slump_desk") { sx = 0.48; sy = 0.72; s *= 1.45; }
+      else { sx = 0.28; sy = 0.84; s = Math.max(s * 1.95, 1.75); }
+    } else if (shot === "silhouette_backlit") {
+      s *= 1.32;
+    } else if ((shot === "worm_eye_up" || shot === "low_angle") && mode !== "tiny") {
+      s *= (shot === "worm_eye_up" ? 1.72 : 1.38);
+      if (!fgLock && anim !== "freefall" && anim !== "fly_sky") sy = Math.max(sy, shot === "worm_eye_up" ? 0.82 : 0.77);
+    } else if ((shot === "bird_eye_down" || shot === "high_angle") && mode !== "giant") {
+      s *= (shot === "bird_eye_down" ? 0.72 : 0.80);
+      if (!fgLock && !["freefall", "fall_tumble", "fly_sky", "float_panic"].includes(anim)) sy = Math.max(0.60, Math.min(0.72, sy));
+    } else if (shot === "rule_thirds_left" && !fgLock) {
+      sx = Math.min(sx, 0.34); s *= 1.18;
+    } else if (shot === "rule_thirds_right" && !fgLock) {
+      sx = Math.max(sx, 0.66); s *= 1.18;
+    }
+    return [sx, sy, s];
+  }
+
+  // Mirror of compute_crop_window (cartoon_engine): the SINGLE crop
+  // implementation. Returns [x1, y1, cw, ch, zoom, tiltDeg, isSnap,
+  // glitchTr, flashAlpha, irisFrac] in stage pixels. NOTE: the
+  // shake/handheld/pan numbers here are Python's (band-limited shake
+  // sines, 18/9 + 14/6 handheld, 190*sW pan); the preview's own
+  // camera transform keeps its pre-existing JS numbers.
+  function computeCropWindow(W, H, shotType, cameraMotion, t, dur, actorXY, faceXY, sScale, actorVisible, transitionIn, transitionOut) {
+    const prog = clamp(t / Math.max(dur, 0.25), 0, 1);
+    const sW = W / 1080.0;
+    const ax = actorXY[0] * W, ay = actorXY[1] * H;
+    const hx = faceXY[0], hy = faceXY[1];
+    let tiltDeg = 0;
+    let baseZoom, focusX, focusY;
+    if (shotType === "extreme_closeup") { baseZoom = 3.55; focusX = hx; focusY = hy - 2 * sW; }
+    else if (shotType === "closeup") { baseZoom = 2.35; focusX = hx; focusY = hy + 18 * sW; }
+    else if (shotType === "wide") { baseZoom = 1.00; focusX = W * 0.5; focusY = H * 0.50; }
+    else if (shotType === "over_the_shoulder") { baseZoom = 1.10; focusX = W * 0.52; focusY = H * 0.50; }
+    else if (shotType === "silhouette_backlit") { baseZoom = 1.18; focusX = ax; focusY = hy + 70 * sW; }
+    else if (shotType === "low_angle") { baseZoom = 1.22; focusX = ax; focusY = hy + 135 * sW; tiltDeg = 4.5; }
+    else if (shotType === "worm_eye_up") { baseZoom = 1.34; focusX = ax; focusY = hy + 180 * sW; tiltDeg = 4.5; }
+    else if (shotType === "high_angle") { baseZoom = 1.08; focusX = W * 0.5; focusY = hy + 10 * sW; tiltDeg = -3.5; }
+    else if (shotType === "bird_eye_down") { baseZoom = 1.24; focusX = ax; focusY = hy - 35 * sW; tiltDeg = -4.5; }
+    else if (shotType === "rule_thirds_left") { baseZoom = 1.24; focusX = Math.min(W * 0.78, ax + W * 0.14); focusY = hy + 72 * sW; }
+    else if (shotType === "rule_thirds_right") { baseZoom = 1.24; focusX = Math.max(W * 0.22, ax - W * 0.14); focusY = hy + 72 * sW; }
+    else if (shotType === "tracking") { baseZoom = 1.24; focusX = ax; focusY = hy + 85 * sW; }
+    else if (shotType === "dutch_zoom") { baseZoom = 1.44; focusX = hx; focusY = hy + 36 * sW; tiltDeg = -10.5; }
+    else { baseZoom = 1.18; focusX = ax; focusY = hy + 95 * sW; }
+
+    let motionMult = 1.0;
+    let isSnapMoment = false;
+    if (cameraMotion === "zoom_in") {
+      motionMult = 1.0 + 0.28 * easeOutCubic(prog);
+    } else if (cameraMotion === "zoom_in_fast") {
+      motionMult = 1.0 + 0.40 * easeOutBack(clamp(t / 0.36, 0, 1));
+    } else if (cameraMotion === "zoom_out") {
+      motionMult = 1.34 - 0.34 * easeOutCubic(prog);
+    } else if (cameraMotion === "zoom_out_fast") {
+      motionMult = 1.46 - 0.46 * easeOutCubic(clamp(t / 0.38, 0, 1));
+    } else if (cameraMotion === "zoom_pulse") {
+      motionMult = 1.06 + 0.16 * Math.abs(Math.sin(t * 3.4));
+    } else if (cameraMotion === "shake") {
+      const decay = Math.exp(-t * 2.2);
+      motionMult = 1.14 + 0.10 * decay;
+      focusX += (34.0 * (0.62 * Math.sin(t * 7.3) + 0.38 * Math.sin(t * 11.7 + 1.3))) * decay * sW;
+      focusY += (26.0 * (0.62 * Math.cos(t * 8.1 + 0.6) + 0.38 * Math.cos(t * 12.3))) * decay * sW;
+    } else if (cameraMotion === "pan_left") {
+      motionMult = 1.12;
+      focusX += (0.5 - easeOutCubic(prog)) * 190 * sW;
+    } else if (cameraMotion === "pan_right") {
+      motionMult = 1.12;
+      focusX += (easeOutCubic(prog) - 0.5) * 190 * sW;
+    } else if (cameraMotion === "face_snap_zoom") {
+      if (prog < 0.36) {
+        motionMult = 1.0 + 0.04 * (prog / 0.36);
+      } else if (prog < 0.45) {
+        const sp = easeOutBack((prog - 0.36) / 0.09);
+        motionMult = 1.04 + 0.58 * sp;
+        focusX = focusX * (1.0 - sp) + hx * sp;
+        focusY = focusY * (1.0 - sp) + (hy + 12 * sW) * sp;
+        tiltDeg += -2.8 * sp;
+        isSnapMoment = true;
+      } else {
+        motionMult = 1.62 + 0.08 * ((prog - 0.45) / 0.55);
+        focusX = hx; focusY = hy + 12 * sW;
+        tiltDeg += -2.8;
+      }
+    } else if (cameraMotion === "double_punch") {
+      if (prog < 0.35) {
+        motionMult = 1.0 + 0.06 * (prog / 0.35);
+      } else if (prog < 0.70) {
+        const sp = easeOutBack(clamp((prog - 0.35) / 0.08, 0, 1));
+        motionMult = 1.06 + 0.22 * sp;
+        focusX = focusX * (1.0 - 0.5 * sp) + hx * (0.5 * sp);
+        focusY = focusY * (1.0 - 0.5 * sp) + (hy + 30 * sW) * (0.5 * sp);
+        isSnapMoment = (prog - 0.35) < 0.08;
+      } else {
+        const sp = easeOutBack(clamp((prog - 0.70) / 0.08, 0, 1));
+        motionMult = 1.28 + 0.26 * sp;
+        focusX = hx; focusY = hy + 20 * sW;
+        isSnapMoment = (prog - 0.70) < 0.08;
+      }
+    } else if (cameraMotion === "freeze_punch") {
+      if (prog >= 0.35 && prog <= 0.55) {
+        const sp = easeOutBack(clamp((prog - 0.35) / 0.06, 0, 1));
+        motionMult = 1.0 + 0.52 * sp;
+        focusX = hx; focusY = hy + 15 * sW;
+        isSnapMoment = true;
+      } else if (prog > 0.55) {
+        const sp = 1.0 - easeOutCubic(clamp((prog - 0.55) / 0.10, 0, 1));
+        motionMult = 1.0 + 0.52 * sp;
+      }
+    } else if (cameraMotion === "handheld_cinematic") {
+      motionMult = 1.06 + 0.14 * easeOutCubic(prog);
+      focusX += (18 * Math.sin(t * 1.9) + 9 * Math.sin(t * 4.3)) * sW;
+      focusY += (14 * Math.cos(t * 2.3) + 6 * Math.sin(t * 5.1)) * sW;
+    }
+
+    const DIVE_IN = ["dive_head", "dive_chest", "dive_stomach", "dive_skin_micro", "zoom_out_reveal"];
+    const DIVE_OUT = ["dive_head", "dive_chest", "dive_stomach", "dive_skin_micro"];
+    const trWin = (DIVE_IN.includes(transitionIn) || transitionIn === "pull_out_body") ? 0.34 : 0.18;
+    const trOutWin = (DIVE_OUT.includes(transitionOut) || transitionOut === "pull_out_body") ? 0.36 : 0.18;
+    let trPanDx = 0;
+    let irisFrac = null;
+    let flashAlpha = 0;
+    let glitchTr = false;
+    let diveZoomCap = 1.0;
+
+    if (t < trWin && !["cut_clean", "auto", ""].includes(transitionIn)) {
+      const pIn = 1.0 - easeOutCubic(t / trWin);
+      if (DIVE_IN.includes(transitionIn)) {
+        motionMult *= (1.0 + 0.92 * Math.pow(pIn, 1.4));
+        flashAlpha = 0.28 * pIn;
+        diveZoomCap = Math.max(diveZoomCap, 3.2);
+      } else if (transitionIn === "pull_out_body") {
+        motionMult *= (1.0 + 1.85 * Math.pow(pIn, 1.5));
+        diveZoomCap = Math.max(diveZoomCap, 4.2);
+      } else if (transitionIn === "zoom_through") {
+        motionMult *= (1.0 + 0.55 * pIn);
+      } else if (transitionIn === "whip_pan_left") {
+        trPanDx = 420 * pIn * sW;
+      } else if (transitionIn === "whip_pan_right") {
+        trPanDx = -420 * pIn * sW;
+      } else if (transitionIn === "flash_cut") {
+        flashAlpha = 0.85 * pIn;
+      } else if (transitionIn === "glitch_cut") {
+        glitchTr = true;
+      } else if (transitionIn === "iris_wipe") {
+        irisFrac = 1.0 - pIn;
+      }
+    }
+    const rem = dur - t;
+    if (rem < trOutWin && !["cut_clean", "auto", ""].includes(transitionOut)) {
+      const pOut = easeInOutQuint(1.0 - Math.max(0.0, rem) / trOutWin);
+      if (DIVE_OUT.includes(transitionOut)) {
+        const anc = resolveDiveAnchor(transitionOut, W, H, ax, ay, hx, hy, sScale);
+        focusX = focusX * (1.0 - pOut) + anc.x * pOut;
+        focusY = focusY * (1.0 - pOut) + anc.y * pOut;
+        motionMult *= (1.0 + 4.2 * Math.pow(pOut, 1.65));
+        diveZoomCap = transitionOut === "dive_skin_micro" ? 6.2 : 5.6;
+        isSnapMoment = isSnapMoment || (pOut > 0.32);
+        if (pOut > 0.78) flashAlpha = Math.max(flashAlpha, 0.22 * ((pOut - 0.78) / 0.22));
+      } else if (transitionOut === "pull_out_body") {
+        irisFrac = Math.max(0.05, 1.0 - 0.88 * pOut);
+        motionMult *= Math.max(0.65, 1.0 - 0.28 * pOut);
+      } else if (transitionOut === "zoom_through") {
+        motionMult *= (1.0 + 0.65 * pOut);
+      } else if (transitionOut === "whip_pan_left") {
+        trPanDx -= 420 * pOut * sW;
+      } else if (transitionOut === "whip_pan_right") {
+        trPanDx += 420 * pOut * sW;
+      } else if (transitionOut === "flash_cut") {
+        flashAlpha = Math.max(flashAlpha, 0.78 * pOut);
+      } else if (transitionOut === "glitch_cut") {
+        glitchTr = true;
+      } else if (transitionOut === "iris_wipe") {
+        irisFrac = Math.max(0.02, 1.0 - pOut);
+      }
+    }
+    focusX += trPanDx;
+    let maxZoom;
+    if (!actorVisible) {
+      baseZoom = Math.min(baseZoom, 1.16);
+      focusX = focusX * 0.2 + (W * 0.50) * 0.8;
+      focusY = focusY * 0.2 + (H * 0.48) * 0.8;
+      maxZoom = Math.max(1.24, diveZoomCap);
+    } else if (diveZoomCap > 3.5) {
+      maxZoom = diveZoomCap;
+    } else if (shotType === "extreme_closeup") {
+      maxZoom = Math.max(4.20, diveZoomCap);
+    } else if (shotType === "closeup") {
+      maxZoom = Math.max(2.85, diveZoomCap);
+    } else if (["face_snap_zoom", "freeze_punch", "double_punch"].includes(cameraMotion)) {
+      maxZoom = Math.max(2.25, diveZoomCap);
+    } else {
+      maxZoom = Math.max(1.95, diveZoomCap);
+    }
+    let zoom = Math.max(1.0, Math.min(maxZoom, baseZoom * motionMult));
+    if (Math.abs(tiltDeg) > 0.1) zoom = Math.max(zoom, 1.32);
+
+    const cw = Math.min(W, W / zoom);
+    const ch = Math.min(H, H / zoom);
+    let x1 = clamp(focusX - cw / 2.0, 0, W - cw);
+    let y1 = clamp(focusY - ch / 2.0, 0, H - ch);
+    if (actorVisible) {
+      const headR = 59.0 * (W / 1080.0) * Math.max(sScale, 0) * 1.15 + 0.02 * W;
+      const headAxisClamp = (c1, csize, f, total) => {
+        const lo = Math.max(0.0, f + headR - csize);
+        const hi = Math.min(total - csize, f - headR);
+        if (lo <= hi) return clamp(c1, lo, hi);
+        return Math.max(0.0, Math.min(total - csize, f - csize / 2.0));
+      };
+      x1 = headAxisClamp(x1, cw, hx, W);
+      y1 = headAxisClamp(y1, ch, hy, H);
+    }
+    return [x1, y1, cw, ch, zoom, tiltDeg, isSnapMoment, glitchTr, flashAlpha, irisFrac];
+  }
+
+  function heroBBox(heroProp, cx, cy, s) {
+    const e = HERO_EXTENTS[String(heroProp)] || HERO_EXTENTS.scene_wide;
+    const sc = Math.max(Number(s), 0.05);
+    return [cx + e[0] * sc, cy + e[1] * sc, cx + e[2] * sc, cy + e[3] * sc];
+  }
+
+  // Mirror of design_crop_window (svg_vector_engine): design-x window
+  // visible at the framing's design zoom, sampled from
+  // computeCropWindow at 1080x1920 over a prog grid.
+  function designCropWindow(scene, anchorX, heroCx) {
+    const sc = scene || {};
+    const shot = String(sc.shot_type || "medium");
+    const motion = String(sc.camera_motion || "zoom_in");
+    const trIn = sc.transition_in ? String(sc.transition_in) : "";
+    const trOut = sc.transition_out ? String(sc.transition_out) : "";
+    let sx0 = pyNumStrict(sc.stickman_x), sy0 = pyNumStrict(sc.stickman_y);
+    let sx1 = sc.stickman_end_x == null ? sx0 : pyNumStrict(sc.stickman_end_x);
+    let sy1 = sc.stickman_end_y == null ? sy0 : pyNumStrict(sc.stickman_end_y);
+    if (!isFinite(sx0) || !isFinite(sy0) || !isFinite(sx1) || !isFinite(sy1)) {
+      sx0 = 0.5; sy0 = 0.67; sx1 = 0.5; sy1 = 0.67;
+    }
+    const wins = [];
+    let zoomMax = 1.0;
+    for (const prog of [0.0, 0.25, 0.5, 0.75, 1.0]) {
+      const p = easeOutCubic(prog);
+      const [ax, ay, ss] = designActorAnchor(sc, sx0 + (sx1 - sx0) * p, sy0 + (sy1 - sy0) * p);
+      const face = [ax * 1080.0, ay * 1920.0 - 187.0 * ss];
+      const w = computeCropWindow(1080, 1920, shot, motion, prog * 1.5, 1.5, [ax, ay], face, ss, true, trIn, trOut);
+      wins.push(w);
+      zoomMax = Math.max(zoomMax, w[4]);
+    }
+    const cw = 1080.0 / zoomMax;
+    const mid = wins[2];
+    const centre = mid[0] + mid[2] / 2.0;
+    let x1 = Math.max(0.0, Math.min(1080.0 - cw, centre - cw / 2.0));
+    const [axMid, ayMid, ssMid] = designActorAnchor(sc, (sx0 + sx1) / 2.0, (sy0 + sy1) / 2.0);
+    void ayMid;
+    const headR = 59.0 * ssMid * 1.15 + 0.02 * 1080.0;
+    const fx = axMid * 1080.0;
+    const lo = Math.max(0.0, fx + headR - cw);
+    const hi = Math.min(1080.0 - cw, fx - headR);
+    if (lo <= hi) x1 = clamp(x1, lo, hi);
+    return [x1, x1 + cw];
+  }
+
+  // Mirror of solve_hero_placement (svg_vector_engine), including the
+  // 487px drawn-width floor (486px QA pin + 1px guard) and the OTS
+  // 0.35x floor. Only the returned (cx, cy, s) is used here, as the
+  // hero bbox input to the actor-side solver.
+  function solveHeroPlacement(heroProp, heroCx, heroCy, heroS, framing, shotType, scene) {
+    const fr = String(framing || "medium").toLowerCase();
+    if (["closeup", "macro", "top_down", "low_angle"].includes(fr)) return [heroCx, heroCy, heroS];
+    if (!HERO_DISCRETE_OBJECTS.has(heroProp)) return [heroCx, heroCy, heroS];
+    const [winLeft, winRight] = designCropWindow(scene, 540.0, heroCx);
+    const winW = winRight - winLeft;
+    let scale = 1.0;
+    const nominalW = Number(HERO_NOMINAL_W[heroProp] || 620);
+    const floor = Math.max(0.4, 487.0 / Math.max(1.0, nominalW * Math.max(heroS, 0.1)));
+    const floorEff = fr === "ots" ? 0.35 : floor;
+    const extents = (scMult) => {
+      const hb = heroBBox(heroProp, heroCx, heroCy, heroS * scMult);
+      return [hb[0] - heroCx, hb[2] - heroCx, hb[2] - hb[0]];
+    };
+    let [dx0, dx1, heroW] = extents(scale);
+    if (heroW > winW - 40.0 && heroW > 0) {
+      const need = (winW - 40.0) / heroW;
+      scale = winW - 40.0 >= 487.0 ? Math.max(floor, need) : Math.max(0.4, need);
+      [dx0, dx1, heroW] = extents(scale);
+    }
+    let lo = winLeft - dx0 + 8.0;
+    let hi = winRight - dx1 - 8.0;
+    let cx;
+    if (lo > hi) cx = (winLeft + winRight) / 2.0;
+    else cx = Math.min(Math.max(heroCx, lo), hi);
+    try {
+      const sc = scene || {};
+      let sx0 = pyNumStrict(sc.stickman_x), sy0 = pyNumStrict(sc.stickman_y);
+      if (!isFinite(sx0) || !isFinite(sy0)) { sx0 = 0.5; sy0 = 0.67; }
+      const [ax, ay, ss] = designActorAnchor(sc, sx0, sy0);
+      const ab = actorBoxFromXY(ax * 1080.0, ay * 1920.0, ss, String(sc.stickman_anim || ""), true);
+      let hb2 = heroBBox(heroProp, cx, heroCy, heroS * scale);
+      let ox = Math.min(hb2[2], ab[2]) - Math.max(hb2[0], ab[0]);
+      let oy = Math.min(hb2[3], ab[3]) - Math.max(hb2[1], ab[1]);
+      if (ox > 0 && oy > 0) {
+        const actorW = ab[2] - ab[0];
+        const target = winW - actorW - 24.0;
+        if (target > 0 && heroW > target && scale * (target / heroW) >= floorEff) {
+          scale *= target / heroW;
+          [dx0, dx1, heroW] = extents(scale);
+          lo = winLeft - dx0 + 8.0;
+          hi = winRight - dx1 - 8.0;
+          if (lo > hi) cx = (winLeft + winRight) / 2.0;
+          else cx = Math.min(Math.max(cx, lo), hi);
+          hb2 = heroBBox(heroProp, cx, heroCy, heroS * scale);
+          ox = Math.min(hb2[2], ab[2]) - Math.max(hb2[0], ab[0]);
+          oy = Math.min(hb2[3], ab[3]) - Math.max(hb2[1], ab[1]);
+        }
+        if (ox > 0 && oy > 0) {
+          const gap = 12.0;
+          const goLeft = ax * 1080.0 >= (winLeft + winRight) / 2.0;
+          const sides = goLeft ? ["left", "right"] : ["right", "left"];
+          let placed = false;
+          for (const side of sides) {
+            const avail = side === "left" ? (ab[0] - gap) - (winLeft + 8.0) : (winRight - 8.0) - (ab[2] + gap);
+            if (avail <= 0) continue;
+            let scTry = scale, dx0Try = dx0, dx1Try = dx1, wTry = heroW;
+            if (wTry > avail) {
+              const need = avail / wTry;
+              if (scTry * need >= floorEff) {
+                scTry *= need;
+                const e2 = extents(scTry);
+                dx0Try = e2[0]; dx1Try = e2[1]; wTry = e2[2];
+              }
+            }
+            if (wTry > avail + 1.0) continue;
+            const cand = side === "left" ? ab[0] - gap - dx1Try : ab[2] + gap - dx0Try;
+            const lo2 = winLeft - dx0Try + 8.0;
+            const hi2 = winRight - dx1Try - 8.0;
+            if (lo2 - 1.0 <= cand && cand <= hi2 + 1.0) {
+              scale = scTry; dx0 = dx0Try; dx1 = dx1Try; heroW = wTry;
+              cx = Math.min(Math.max(cand, lo2), hi2);
+              placed = true;
+              break;
+            }
+          }
+          if (!placed && (fr === "ots" || fr === "over_the_shoulder")) {
+            const openRight = ax * 1080.0 < (winLeft + winRight) / 2.0;
+            const third = openRight ? winLeft + (2.0 / 3.0) * winW : winLeft + (1.0 / 3.0) * winW;
+            let scFit = scale, dx0f = dx0, dx1f = dx1, wf = heroW;
+            if (wf > winW - 16.0 && wf > 0) {
+              const need = (winW - 16.0) / wf;
+              if (scFit * need >= floorEff) {
+                scFit *= need;
+                const e3 = extents(scFit);
+                dx0f = e3[0]; dx1f = e3[1]; wf = e3[2];
+              }
+            }
+            const loF = winLeft - dx0f + 8.0;
+            const hiF = winRight - dx1f - 8.0;
+            if (loF <= hiF) {
+              scale = scFit; dx0 = dx0f; dx1 = dx1f; heroW = wf;
+              cx = Math.min(Math.max(third, loF), hiF);
+              placed = true;
+            }
+          }
+          if (!placed) {
+            cx = lo <= hi ? Math.min(Math.max(cx, lo), hi) : cx;
+          }
+        }
+      }
+    } catch (e) { /* Python: except Exception: pass */ }
+    return [cx, heroCy, heroS * scale];
+  }
+
+  function heroPlacement(scene, framing, shotType, heroProp) {
+    const st = String(shotType || "medium").toLowerCase();
+    const fr = String(framing || "medium").toLowerCase();
+    let cx = st === "rule_thirds_right" ? 810.0 : (st === "rule_thirds_left" ? 270.0 : 540.0);
+    let cy, s;
+    if (fr === "closeup") { cx = 540.0; cy = 880.0; s = 1.0; }
+    else if (fr === "macro") { cy = 960.0; s = 1.0; }
+    else if (fr === "top_down") { cx = 540.0; cy = 960.0; s = 1.0; }
+    else if (fr === "low_angle") { cx = 540.0; cy = 1080.0; s = 1.05; }
+    else { cy = 1125.0; s = 1.0; }
+    if (!heroProp) return [cx, cy, s];
+    return solveHeroPlacement(heroProp, cx, cy, s, fr, st, scene);
+  }
+
+  // Per-frame hysteresis state (Python: threading.local). One slot,
+  // guarded by the shot fingerprint; a fingerprint change, a time
+  // rewind, or a missing state resets to the fresh decision.
+  let _solverHystState = null;
+  const HYST_BLEND_DUR = 0.25;
+  function resetSolverHysteresis() { _solverHystState = null; }
+
+  // Mirror of _search_actor_decision (cartoon_engine).
+  function searchActorDecision(evalSample, primary, samples, heroBox, W, H, budget, isOts, enforceSliver) {
+    const [tP, [axP, ayP], ssP] = primary;
+    void tP; void ayP;
+    const heroWFull = Math.max(1.0, heroBox[2] - heroBox[0]);
+    const fullW = (W / 1080.0) * ssP * (ACTOR_CORE_BOX[2] - ACTOR_CORE_BOX[0]);
+    const primMt = evalSample(primary, 1.0, axP);
+    const winBox = primMt.winBox;
+    const hbVis = primMt.hbVis;
+
+    const targets = new Map();
+    const winW = Math.max(1.0, winBox[2] - winBox[0]);
+    for (const m of [1.0, 0.85, 0.70, 0.55, 0.45]) {
+      const half = fullW * m / 2.0;
+      const cands = [
+        axP,
+        (hbVis[0] - half - 4.0) / W,
+        (hbVis[2] + half + 4.0) / W,
+        (winBox[0] + half + 4.0) / W,
+        (winBox[2] - half - 4.0) / W,
+        (winBox[0] + 0.18 * winW) / W,
+        (winBox[0] + 0.82 * winW) / W,
+        0.08, 0.16, 0.24, 0.76, 0.84, 0.92,
+      ];
+      for (const c of cands) {
+        const cc = clamp(Number(c), 0.0, 1.0);
+        targets.set(m + "|" + round3(cc), [m, round3(cc)]);
+      }
+    }
+    void tP; void heroWFull;
+
+    const allMetrics = (m, eAx) => samples.map((s) => evalSample(s, m, eAx));
+    const worst = (mts) => ({
+      wocc: Math.max(...mts.map((mt) => mt.occ)),
+      mvis: Math.min(...mts.map((mt) => mt.vis)),
+      mavis: Math.min(...mts.map((mt) => mt.avis)),
+      headAll: mts.every((mt) => mt.headOk),
+      waov: Math.max(...mts.map((mt) => mt.aov)),
+    });
+    const feasible = (mts) => {
+      const w = worst(mts);
+      if (!w.headAll || w.mavis < 0.30 || w.wocc > budget) return false;
+      for (const mt of mts) if (mt.zoom <= 2.2 && mt.vis < 0.95) return false;
+      if (enforceSliver && w.waov > 1.0) return false;
+      return true;
+    };
+    const baseMts = allMetrics(1.0, axP);
+    const baseW = worst(baseMts);
+
+    const stage1 = [];
+    for (const [m, eAx] of [...targets.values()].sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]))) {
+      const mt = evalSample(primary, m, eAx);
+      if (!mt.headOk || mt.avis < 0.30 || mt.vis < 0.85) continue;
+      stage1.push({ key: [Math.max(0.0, mt.occ - budget), -m, Math.abs(eAx - axP), mt.occ], m, eAx });
+    }
+    stage1.sort((a, b) => cmpKeys(a.key, b.key));
+    let candidates;
+    if (samples.length > 1) {
+      const kept = new Map();
+      kept.set("1|" + round3(axP), [1.0, round3(axP)]);
+      for (const r of stage1.slice(0, 48)) kept.set(r.m + "|" + r.eAx, [r.m, r.eAx]);
+      candidates = [...kept.values()].sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
+    } else {
+      candidates = [...targets.values()].sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
+    }
+
+    let bestFeasible = null, bestBudget = null, bestEffort = null;
+    for (const [m, eAx] of candidates) {
+      const mts = allMetrics(m, eAx);
+      const w = worst(mts);
+      const shift = Math.abs(eAx - axP);
+      const vshort = Math.max(0.0, ...mts.filter((mt) => mt.zoom <= 2.2).map((mt) => Math.max(0.0, 0.95 - mt.vis)));
+      if (feasible(mts)) {
+        const key = [Math.max(0.0, w.wocc - budget), -m, shift, w.wocc];
+        if (!bestFeasible || cmpKeys(key, bestFeasible.key) < 0) bestFeasible = { key, m, eAx, mvis: w.mvis, wocc: w.wocc, waov: w.waov };
+      }
+      if (w.headAll && w.mvis >= 0.85 && w.mavis >= 0.30) {
+        const key = [Math.max(0.0, w.wocc - budget), vshort, -m, shift, w.wocc];
+        if (!bestBudget || cmpKeys(key, bestBudget.key) < 0) bestBudget = { key, m, eAx, mvis: w.mvis, wocc: w.wocc, waov: w.waov };
+      }
+      let ekey = enforceSliver
+        ? [Math.max(0.0, w.wocc - budget), -w.mvis, w.wocc, w.waov, -m, shift]
+        : [-w.mvis, w.wocc, -m, shift];
+      ekey = [(w.headAll ? 0 : 1)].concat(ekey);
+      if (!bestEffort || cmpKeys(ekey, bestEffort.key) < 0) bestEffort = { key: ekey, m, eAx, mvis: w.mvis, wocc: w.wocc, waov: w.waov };
+    }
+    const chosen = bestFeasible || bestBudget || bestEffort;
+    if (!chosen) return [1.0, null];
+    if (chosen.m === 1.0 && Math.abs(chosen.eAx - axP) < 0.005) return [1.0, null];
+    if (chosen.wocc < baseW.wocc - 0.02 || chosen.mvis > baseW.mvis + 0.02 ||
+        (enforceSliver && chosen.waov < baseW.waov - 0.02)) {
+      return [chosen.m, chosen.eAx];
+    }
+    return [1.0, null];
+  }
+
+  function solverFingerprint(scene, dur, W, H) {
+    let intent = scene && scene.shot_intent;
+    if (typeof intent === "string") {
+      try { intent = JSON.parse(intent); } catch (e) { intent = null; }
+    }
+    if (typeof intent !== "object" || !intent) intent = {};
+    const fv = (v) => (v == null ? "None" : String(v));
+    return [
+      String(scene.shot_type || ""), String(scene.camera_motion || ""),
+      String(scene.transition_in || ""), String(scene.transition_out || ""),
+      String(intent.hero_prop || ""), String(intent.framing || ""),
+      String(intent.subject || ""), String(scene.world_theme || ""),
+      String(scene.stickman_anim || ""), fv(scene.stickman_x),
+      fv(scene.stickman_y), fv(scene.stickman_end_x),
+      fv(scene.stickman_end_y), fv(scene.stickman_scale),
+      String(scene.scale_mode || ""), String(Number(dur)), String(W), String(H),
+    ].join("\u0001");
+  }
+
+  // Mirror of _apply_solver_hysteresis (cartoon_engine).
+  function applySolverHysteresis(scene, dur, W, H, t, ax, freshMult, freshEdge, currentSample, evalSample, budget, enforceSliver) {
+    const fp = solverFingerprint(scene, dur, W, H);
+    const freshEdgeNum = freshEdge != null ? Number(freshEdge) : Number(ax);
+    let st = _solverHystState;
+    if (!st || st.fp !== fp || Number(t) < Number(st.lastT) - 1e-6) {
+      st = { fp, lastT: Number(t), heldMult: Number(freshMult), heldEdge: freshEdgeNum, blend: null };
+      _solverHystState = st;
+      return [Number(freshMult), freshEdge != null ? freshEdge : null];
+    }
+    const norm = (m, e) => {
+      if (Math.abs(Number(m) - 1.0) < 0.005 && Math.abs(Number(e) - Number(ax)) < 0.005) return [1.0, null];
+      return [Number(m), round3(Number(e))];
+    };
+    const cost = (mt) => {
+      let c = 0.0;
+      if (!mt.headOk) c += 5.0;
+      if (mt.zoom <= 2.2) c += 10.0 * Math.max(0.0, 0.95 - mt.vis);
+      c += 3.0 * Math.max(0.0, mt.occ - budget);
+      c += 0.3 * mt.occ;
+      c += 2.0 * Math.max(0.0, 0.30 - mt.avis);
+      if (enforceSliver) c += Math.min(0.5, 0.05 * Math.max(0.0, mt.aov - 1.0));
+      return c;
+    };
+    const hardTerms = (mt) => [
+      mt.headOk ? 0 : 1,
+      mt.zoom <= 2.2 ? Math.max(0.0, 0.95 - mt.vis) : 0.0,
+      Math.max(0.0, mt.occ - budget),
+      Math.max(0.0, 0.30 - mt.avis),
+    ];
+    const prevT = Number(st.lastT);
+    st.lastT = Number(t);
+    const heldM = Number(st.heldMult), heldE = Number(st.heldEdge);
+    let mtHeld, mtFresh;
+    try {
+      mtHeld = evalSample(currentSample, heldM, heldE);
+      mtFresh = evalSample(currentSample, Number(freshMult), freshEdgeNum);
+    } catch (e) {
+      return norm(heldM, heldE);
+    }
+    const hh = hardTerms(mtHeld), hf = hardTerms(mtFresh);
+    const shouldSwitch = (cost(mtFresh) < cost(mtHeld) - 0.05
+      || hf[0] < hh[0]
+      || (hf[1] === 0.0 && hh[1] > 0.0) || hf[1] < hh[1] - 0.005
+      || (hf[2] === 0.0 && hh[2] > 0.0) || hf[2] < hh[2] - 0.01
+      || (hf[3] === 0.0 && hh[3] > 0.0) || hf[3] < hh[3] - 0.02);
+    const hard = (mt) => (!mt.headOk || mt.occ > budget || mt.avis < 0.30 || (mt.zoom <= 2.2 && mt.vis < 0.95));
+    if (shouldSwitch && hard(mtHeld) && Number(t) - prevT > HYST_BLEND_DUR) {
+      st.heldMult = Number(freshMult); st.heldEdge = freshEdgeNum;
+      st.blend = null;
+      st.blendCurrent = [Number(freshMult), freshEdgeNum];
+      return norm(Number(freshMult), freshEdgeNum);
+    }
+    if (shouldSwitch && (Math.abs(Number(freshMult) - heldM) > 0.005 || Math.abs(freshEdgeNum - heldE) > 0.005)) {
+      const from = st.blendCurrent || [heldM, heldE];
+      st.blend = { from, to: [Number(freshMult), freshEdgeNum], t0: Number(t) };
+      st.heldMult = Number(freshMult); st.heldEdge = freshEdgeNum;
+    }
+    if (st.blend) {
+      const bl = st.blend;
+      let u = (Number(t) - bl.t0) / HYST_BLEND_DUR;
+      if (u >= 1.0) {
+        st.blend = null;
+        st.blendCurrent = bl.to;
+        return norm(bl.to[0], bl.to[1]);
+      }
+      u = u * u * (3.0 - 2.0 * u);
+      const m = bl.from[0] + (bl.to[0] - bl.from[0]) * u;
+      const e = bl.from[1] + (bl.to[1] - bl.from[1]) * u;
+      st.blendCurrent = [m, e];
+      return norm(m, e);
+    }
+    st.blendCurrent = [heldM, heldE];
+    return norm(heldM, heldE);
+  }
+
+  // Mirror of resolve_hero_actor_adjustment (cartoon_engine).
+  // spec is the scene spec (shot_intent may be an object, or — JS-only
+  // tolerance kept from the old heuristic — a JSON string).
+  // ctx, when given, is the per-frame path: { t, dur, actorXY:[x,y],
+  // faceXY:[x,y], sScale, stageSize:[W,H], anim, effT }. Without ctx
+  // the design-time 5-sample grid is evaluated (pure; no hysteresis).
+  // Returns { hide, mult, edgeX }.
+  function resolveHeroActorAdjustment(spec, ctx) {
     let intent = spec && spec.shot_intent;
     if (typeof intent === "string") {
       try { intent = JSON.parse(intent); } catch (e) { intent = null; }
     }
     if (!spec || spec.force_actor_visible) return { hide: false, mult: 1, edgeX: null };
-    if (!intent) return { hide: false, mult: 1, edgeX: null };
+    if (typeof intent !== "object" || !intent) intent = {};
     const hero = String(intent.hero_prop || "");
     if (!hero) return { hide: false, mult: 1, edgeX: null };
     const framing = String(intent.framing || "medium").toLowerCase();
+    const shotType = String(spec.shot_type || "medium");
+    const cameraMotion = String(spec.camera_motion || "zoom_in");
+    const trIn = String(spec.transition_in || "cut_clean");
+    const trOut = String(spec.transition_out || "cut_clean");
+    const anim = String(spec.stickman_anim || "");
     const subject = String(intent.subject || "");
+    // Pinned contracts, in Python order: silhouette-entity shrink
+    // precedes the general hide rule.
     if (framing === "silhouette" && (hero === "monster_silhouettes" || subject === "entity")) {
-      let sx0 = Number(spec.stickman_x);
-      if (!isFinite(sx0)) sx0 = 0.5;
+      const sx0 = pyNum(spec.stickman_x, 0.5);
       const edgeX = (sx0 >= 0.35 && sx0 <= 0.65) ? 0.86 : null;
-      return { hide: false, mult: 0.45, edgeX: edgeX };
+      return { hide: false, mult: 0.45, edgeX };
     }
     if (framing === "macro" || framing === "closeup" || framing === "silhouette" ||
-        hero === "captain_face" || hero === "glowing_eyes" || hero === "monster_silhouettes") {
+        HERO_OWNS_FRAME.has(hero)) {
       return { hide: true, mult: 1, edgeX: null };
     }
-    return { hide: false, mult: 1, edgeX: null };
+    // Degenerate input (intent-only dict): keep no-adjustment.
+    if (!("shot_type" in spec) && !("stickman_x" in spec) && !("camera_motion" in spec)) {
+      return { hide: false, mult: 1, edgeX: null };
+    }
+
+    let W, H, dur, samples;
+    if (ctx && Array.isArray(ctx.stageSize)) { W = Number(ctx.stageSize[0]); H = Number(ctx.stageSize[1]); }
+    else { W = 1188; H = 2112; }
+    const kx = W / 1080.0;
+    const placed = heroPlacement(spec, framing, shotType, hero);
+    const hb1080 = heroBBox(hero, placed[0], placed[1], placed[2]);
+    const heroBox = [hb1080[0] * kx, hb1080[1] * (H / 1920.0), hb1080[2] * kx, hb1080[3] * (H / 1920.0)];
+
+    if (ctx) {
+      dur = Number(ctx.dur) || 1.5;
+      const tVal = Number(ctx.t);
+      const tt = isFinite(tVal) ? tVal : 0.75;
+      samples = [[tt, [Number(ctx.actorXY[0]), Number(ctx.actorXY[1])], Number(ctx.sScale) || 1.0,
+                  [Number(ctx.faceXY[0]), Number(ctx.faceXY[1])]]];
+    } else {
+      dur = 1.5;
+      samples = [];
+      // Python: float(get("stickman_end_x", sx0)) — an ABSENT end
+      // point defaults to the start point (no exception); a PRESENT
+      // but unparseable value raises and resets ALL four to defaults.
+      let sx0 = pyNumStrict(spec.stickman_x), sy0 = pyNumStrict(spec.stickman_y);
+      let sx1 = spec.stickman_end_x == null ? sx0 : pyNumStrict(spec.stickman_end_x);
+      let sy1 = spec.stickman_end_y == null ? sy0 : pyNumStrict(spec.stickman_end_y);
+      if (!isFinite(sx0) || !isFinite(sy0) || !isFinite(sx1) || !isFinite(sy1)) {
+        sx0 = 0.5; sy0 = 0.67; sx1 = 0.5; sy1 = 0.67;
+      }
+      for (const prog of [0.0, 0.25, 0.5, 0.75, 1.0]) {
+        const p = easeOutCubic(prog);
+        const [ax, ay, ss] = designActorAnchor(spec, sx0 + (sx1 - sx0) * p, sy0 + (sy1 - sy0) * p);
+        samples.push([prog * dur, [ax, ay], ss, [ax * W, ay * H - 187.0 * ss * kx]]);
+      }
+    }
+
+    const faceFor = (ax, ay, ss, m, t, fb) => {
+      if (ctx) {
+        try {
+          const effRaw = Number(ctx.effT);
+          const effT = effRaw ? effRaw : t;
+          const f = computeFaceAnchor(anim, effT, ax, ay, ss * m, W, H);
+          return [f.hx, f.hy];
+        } catch (e) { return fb; }
+      }
+      return [ax * W, ay * H - 187.0 * ss * m * kx];
+    };
+    const sampleState = (t, ax, ay, ss, face, m) => {
+      const faceUsed = faceFor(ax, ay, ss, m, t, face);
+      const win = computeCropWindow(W, H, shotType, cameraMotion, t, dur, [ax, ay], faceUsed, ss * m, true, trIn, trOut);
+      const winBox = [win[0], win[1], win[0] + win[2], win[1] + win[3]];
+      const ab = actorBoxFromXY(ax * W, ay * H, (W / 1080.0) * ss * m, anim, true);
+      const hbVis = bboxIntersect(heroBox, winBox);
+      const abVis = bboxIntersect(ab, winBox);
+      const ov = bboxOverlapArea(hbVis, abVis);
+      const fill = Math.max(0.0, hbVis[2] - hbVis[0]) / Math.max(win[2], 1.0);
+      return { winBox, ab, hbVis, ov, fill, zoom: win[4], faceUsed };
+    };
+
+    let best = null;
+    const sampleStates = [];
+    for (const [t, [ax, ay], ss, face] of samples) {
+      const st = sampleState(t, ax, ay, ss, face, 1.0);
+      sampleStates.push([t, ax, ay, ss, face, st]);
+      const key = [st.ov, st.fill];
+      if (!best || cmpKeys(key, best.key) > 0) best = { key, t, ax, ay, ss, face, st };
+    }
+    const { t, ax, ay, ss, face } = best;
+    const winBox = best.st.winBox, ab = best.st.ab, hbVis = best.st.hbVis, ov = best.st.ov;
+    const actorArea = Math.max(1.0, (ab[2] - ab[0]) * (ab[3] - ab[1]));
+    const heroWFull = Math.max(1.0, heroBox[2] - heroBox[0]);
+    const heroVisW0 = Math.max(0.0, hbVis[2] - hbVis[0]);
+    const vis0 = heroVisW0 / heroWFull;
+    const heroVisArea0 = Math.max(1.0, heroVisW0 * Math.max(0.0, hbVis[3] - hbVis[1]));
+    const occ0 = ov / heroVisArea0;
+    const budget = HERO_DISCRETE_OBJECTS.has(hero) ? 0.20 : 0.50;
+    const isOts = shotType === "over_the_shoulder";
+    const aovOf = (stt) => {
+      const ah = Math.max(1.0, (stt.hbVis[2] - stt.hbVis[0]) * Math.max(0.0, stt.hbVis[3] - stt.hbVis[1]));
+      const aav = Math.max(1.0, bboxOverlapArea(stt.ab, stt.winBox));
+      let allow = 0.05 * aav;
+      if (isOts) allow = Math.max(allow, 0.35 * Math.min(ah, aav));
+      return stt.ov / allow;
+    };
+
+    let needsSearch = ov > 0.05 * actorArea && (occ0 > budget || (HERO_DISCRETE_OBJECTS.has(hero) && vis0 < 0.85));
+    if (!needsSearch && ctx) {
+      for (const [, axx, ayy, sss, ff, stt] of sampleStates) {
+        void ayy;
+        const a2 = Math.max(1.0, (stt.ab[2] - stt.ab[0]) * (stt.ab[3] - stt.ab[1]));
+        const hw2 = Math.max(0.0, stt.hbVis[2] - stt.hbVis[0]);
+        const ha2 = Math.max(1.0, hw2 * Math.max(0.0, stt.hbVis[3] - stt.hbVis[1]));
+        const vis2 = hw2 / heroWFull;
+        if (stt.ov > 0.05 * a2 && stt.ov / ha2 <= budget && vis2 >= 0.85 && aovOf(stt) > 1.0) {
+          needsSearch = true;
+          break;
+        }
+        void axx; void sss; void ff;
+      }
+    }
+
+    const evalSample = (sample, m, edgeAx) => {
+      const [stT, [stAx, stAy], stSs, stFace] = sample;
+      void stAx;
+      const stt = sampleState(stT, edgeAx, stAy, stSs, stFace, m);
+      const wb = stt.winBox, abx = stt.ab, hbv = stt.hbVis, ovx = stt.ov;
+      const visx = Math.max(0.0, hbv[2] - hbv[0]) / heroWFull;
+      const harea = Math.max(1.0, (hbv[2] - hbv[0]) * Math.max(0.0, hbv[3] - hbv[1]));
+      const occx = ovx / harea;
+      const aarea = Math.max(1.0, (abx[2] - abx[0]) * (abx[3] - abx[1]));
+      const avisx = bboxOverlapArea(abx, wb) / aarea;
+      const aareaVis = Math.max(1.0, bboxOverlapArea(abx, wb));
+      let allowx = 0.05 * aareaVis;
+      if (isOts) allowx = Math.max(allowx, 0.35 * Math.min(harea, aareaVis));
+      const aovx = ovx / allowx;
+      // Dual head model: face-anchor circle AND hips-centred box.
+      const kx2 = W / 1080.0;
+      const hrx = 59.0 * kx2 * stSs * m * 1.15 + 0.02 * W;
+      const [fx2, fy2] = stt.faceUsed;
+      const narrow = (wb[2] - wb[0] < 2.0 * hrx || wb[3] - wb[1] < 2.0 * hrx);
+      let headOk = (fx2 - hrx >= wb[0] - 1.0 && fx2 + hrx <= wb[2] + 1.0 &&
+                    fy2 - hrx >= wb[1] - 1.0 && fy2 + hrx <= wb[3] + 1.0);
+      if (!headOk && narrow) headOk = (wb[0] <= fx2 && fx2 <= wb[2] && wb[1] <= fy2 && fy2 <= wb[3]);
+      const hx2 = edgeAx * W;
+      const hy2 = stAy * H - 187.0 * stSs * m * kx2;
+      let hipsOk = (hx2 - hrx >= wb[0] - 1.0 && hx2 + hrx <= wb[2] + 1.0 &&
+                    hy2 - hrx >= wb[1] - 1.0 && hy2 + hrx <= wb[3] + 1.0);
+      if (!hipsOk && narrow) hipsOk = (wb[0] <= hx2 && hx2 <= wb[2] && wb[1] <= hy2 && hy2 <= wb[3]);
+      headOk = headOk && hipsOk;
+      return { vis: visx, occ: occx, avis: avisx, aov: aovx, headOk, zoom: stt.zoom, winBox: wb, hbVis: hbv };
+    };
+
+    const samplesAll = sampleStates.map(([tt, axx, ayy, sss, ff]) => [tt, [axx, ayy], sss, ff]);
+    const primary = [t, [ax, ay], ss, face];
+    let mult = 1.0, edge = null;
+    if (needsSearch) {
+      [mult, edge] = searchActorDecision(evalSample, primary, samplesAll, heroBox, W, H, budget, isOts, Boolean(ctx));
+    }
+    if (ctx) {
+      const [hm, he] = applySolverHysteresis(spec, dur, W, H, t, ax, mult, edge,
+        samplesAll[0] || primary, evalSample, budget, Boolean(ctx));
+      mult = hm; edge = he;
+    }
+    return { hide: false, mult, edgeX: edge };
   }
 
   function resolveAssetAnchor(spec, meta, seedIdx) {
@@ -3041,10 +3914,18 @@
       sy = sy * 0.35 + tgtSy * 0.65;
     }
 
-    // QA Round 1: hero-actor adjustment (see resolveHeroActorAdjustment):
-    // applied before the face anchor / camera focus so a hidden or
-    // shrunken actor does not pull the focus onto the hero.
-    const heroAdj = resolveHeroActorAdjustment(spec);
+    // Hero-actor adjustment (see resolveHeroActorAdjustment): the
+    // per-frame solver path. The ctx carries this frame's exact
+    // anchor/face/scale (after every shot-type override and the
+    // grounding snap above), so the solver judges the window the
+    // camera will actually crop; the edge is applied AFTER all
+    // anchor overrides. The face is recomputed after the decision,
+    // as in render_unified_2d_frame.
+    const facePre = computeFaceAnchor(anim, effT, sx, sy, sScale, W, H);
+    const heroAdj = resolveHeroActorAdjustment(spec, {
+      t: localT, dur, actorXY: [sx, sy], faceXY: [facePre.hx, facePre.hy],
+      sScale, stageSize: [W, H], anim, effT,
+    });
     if (heroAdj.edgeX != null && !hasFgLock) sx = heroAdj.edgeX;
     if (heroAdj.mult !== 1) sScale *= heroAdj.mult;
 
@@ -3581,6 +4462,8 @@
     ANIM_CYCLE_SECONDS,
     WORLD_THEMES,
     computePose,
+    resolveHeroActorAdjustment,
+    resetSolverHysteresis,
     register,
     pokeAll,
     clearAll,

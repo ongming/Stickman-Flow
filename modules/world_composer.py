@@ -339,9 +339,25 @@ def _svg_arch_module(mod: str, hy: int, is_dark: bool, rng: random.Random) -> st
 
 
 def _resolve_prop_slot_xy(slot: str, hy: int) -> tuple[float, float]:
-    """Map semantic safe slot names to normalized (x_norm, y_norm) relative to horizon_y."""
+    """Map semantic safe slot names to normalized (x_norm, y_norm) relative to horizon_y.
+
+    A scene-diagram object carries an explicit centre instead of a
+    slot name: ``xy:<x>:<y>`` (both 0..1, clamped). Every consumer
+    of slots (recipe compile, plan view, null-recipe overlay) calls
+    this one helper, so an explicit diagram position flows through
+    all three paths with no per-path code.
+    """
+    sl_raw = str(slot or "right_floor").strip()
+    if sl_raw.lower().startswith("xy:"):
+        _parts = sl_raw[3:].split(":")
+        try:
+            _x = min(0.97, max(0.03, float(_parts[0])))
+            _y = min(0.97, max(0.03, float(_parts[1])))
+            return _x, _y
+        except (TypeError, ValueError, IndexError):
+            pass
     fy = min(0.88, max(0.42, (hy - 78) / 1920.0))
-    sl = str(slot or "right_floor").strip().lower()
+    sl = sl_raw.lower()
     if sl == "left_floor":
         return 0.19, fy
     if sl == "right_floor":
@@ -489,6 +505,26 @@ def extract_bg_objects(bg_description: str) -> list[dict]:
                 if not cleaned:
                     continue
                 canonicals = match_described_objects(cleaned)
+                # Stream B (until-clean): lake / cliff / sunset are
+                # drawable objects with registry painters, but the
+                # shared vocabulary (context_gate, not editable here)
+                # files "cliff" under non-focal words and has no
+                # sunset object at all — so bg prose naming them
+                # could never become a focal prop. A whole-word hit
+                # (singular or plural) names the object directly,
+                # IN ADDITION to whatever the vocabulary found in
+                # the same chunk ("a herd circling a lake" is a herd
+                # AND a lake, not one or the other). The raw chunk
+                # is scanned too: _clean_bg_chunk cuts a chunk at
+                # its first preposition ("herd of dinosaurs circling
+                # a lake" cleans to just "herd"), which would
+                # otherwise drop a drawable object named after it.
+                _drawable_words = {"lake": "lake", "cliff": "cliff", "sunset": "sunset_sun"}
+                _all_words = cleaned.split() + re.findall(r"[a-z]+", sub.lower())
+                for _w in _all_words:
+                    _dc = _drawable_words.get(_w) or _drawable_words.get(_w.rstrip("s"))
+                    if _dc and _dc not in canonicals:
+                        canonicals.append(_dc)
                 if canonicals:
                     # Fix-6 Stream B: a two-word phrase that names ONE
                     # registry fragment ("clock tower", "stone bridge",
@@ -706,6 +742,228 @@ def _repair_recipe_geometry(rc: dict, scene: dict, theme: str, reasons: list[str
             reasons.append(f"recipe_repaired:floor_mat:{floor_mat}->{new_floor}:family={fam}")
 
 
+# ── Stream B (until-clean): the per-shot scene diagram ───────────────────
+# ``scene["scene_objects"]`` is the storyboard's mandatory per-shot
+# diagram: every concrete object in bg_description, with an explicit
+# centre (x, y), size (w, h) and depth layer. It is the ONE diagram
+# every render path consumes (recipe compile, plan view, null-recipe
+# overlay all reconcile through the same helper below), so a shot
+# can no longer lose its objects to keyword guessing when the prose
+# is terse — and a deviation from the diagram is recorded in
+# ``reasons`` instead of happening silently. The diagram is evidence
+# about the SHOT's own place (like bg_description); it is never
+# derived from narration or title, and it never names a topic.
+
+_SCENE_OBJECT_LAYERS = ("sky", "background", "midground", "foreground")
+_LAYER_RANK = {"sky": 0, "background": 1, "midground": 2, "foreground": 3}
+_LAYER_DEFAULT_XY = {
+    "sky": (0.50, 0.20), "background": (0.50, 0.42),
+    "midground": (0.50, 0.60), "foreground": (0.50, 0.76),
+}
+_SKY_LAYER_CANONICALS = frozenset({"sun", "sunset_sun", "airship", "sky_whale"})
+_SCENE_OBJECT_PARAM_KEYS = ("pose", "variant", "palette", "member", "formation", "count", "glow")
+_SCENE_OBJECT_CAP = 6
+
+
+def normalize_scene_objects(raw, scene: Optional[dict] = None) -> tuple[list[dict], list[str]]:
+    """Validate + complete a scene diagram into render-ready objects.
+
+    Returns (objects, reasons). Each object is
+    {query, canonical, x, y, w, h, layer, painter_params, slot,
+    scale, width_px, height_px}. ``slot`` is the explicit ``xy:``
+    slot every slot consumer already resolves; ``scale`` /
+    ``width_px`` / ``height_px`` are the same geometry in the units
+    the focal consumers use. Pure: inputs are never mutated.
+    Unmapped / duplicate / over-cap entries are dropped WITH a
+    ``scene_object_*`` reason — never drawn as a placeholder, never
+    silently lost.
+    """
+    from modules.focal_registry import HAND_DRAWN_QUERIES, canonical_query
+
+    reasons: list[str] = []
+    objects: list[dict] = []
+    if raw is None:
+        return objects, reasons
+    if not isinstance(raw, list):
+        return objects, [f"scene_object_invalid:not_a_list:{type(raw).__name__}"]
+    seen: set[str] = set()
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            reasons.append(f"scene_object_invalid:entry_{idx}:not_a_dict")
+            continue
+        query = str(item.get("query") or item.get("name") or "").strip()
+        if not query:
+            reasons.append(f"scene_object_invalid:entry_{idx}:no_query")
+            continue
+        canonical = canonical_query(query)
+        if not canonical:
+            _declared = str(item.get("canonical") or "").strip()
+            if _declared:
+                canonical = canonical_query(_declared) or (
+                    _declared if _declared in HAND_DRAWN_QUERIES else "")
+        if not canonical:
+            reasons.append(f"scene_object_unmapped:{query}")
+            continue
+        if canonical in seen:
+            reasons.append(f"scene_object_dup:{canonical}")
+            continue
+        seen.add(canonical)
+        if len(objects) >= _SCENE_OBJECT_CAP:
+            reasons.append(f"scene_object_cap_diagram:{query}")
+            continue
+        layer = str(item.get("layer") or item.get("depth") or "midground").strip().lower()
+        if layer not in _SCENE_OBJECT_LAYERS:
+            reasons.append(f"scene_object_layer_fixed:{query}:{layer}->midground")
+            layer = "midground"
+        if layer == "sky" and canonical not in _SKY_LAYER_CANONICALS:
+            reasons.append(f"scene_object_layer_fixed:{query}:sky->background")
+            layer = "background"
+        # Position: explicit x/y win; a slot name resolves through
+        # the shared slot helper; otherwise the layer default.
+        x = item.get("x", item.get("cx"))
+        y = item.get("y", item.get("cy"))
+        if x is None or y is None:
+            _slot = str(item.get("slot") or "").strip()
+            if _slot:
+                # _resolve_prop_slot_xy handles both named slots
+                # and explicit "xy:<x>:<y>" slots.
+                _sx, _sy = _resolve_prop_slot_xy(_slot, 1460)
+                x = _sx if x is None else x
+                y = _sy if y is None else y
+        _dx, _dy = _LAYER_DEFAULT_XY[layer]
+        try:
+            x = min(0.97, max(0.03, float(x))) if x is not None else _dx
+        except (TypeError, ValueError):
+            x = _dx
+        try:
+            y = min(0.97, max(0.03, float(y))) if y is not None else _dy
+        except (TypeError, ValueError):
+            y = _dy
+        # Size: explicit w wins; h derives so the PIXEL box is
+        # SQUARE (h = w * 1080 / 1920). The focal wrapper scales
+        # the painter's whole 200x200 box by (width_px, height_px),
+        # so any non-square pixel box stretches EVERYTHING inside
+        # it — a square-boxed sun becomes a tall ellipse, a tower's
+        # clock face an oval. Tall/wide shape lives INSIDE each
+        # painter (a tower drawing is tall within its square box,
+        # a bridge drawing wide), never in the box ratio. An
+        # explicit h that would distort the box by more than 25%
+        # is re-derived from w and recorded.
+        w = item.get("w", item.get("width"))
+        h = item.get("h", item.get("height"))
+        try:
+            w = min(0.95, max(0.06, float(w))) if w is not None else None
+        except (TypeError, ValueError):
+            w = None
+        try:
+            h = min(0.92, max(0.06, float(h))) if h is not None else None
+        except (TypeError, ValueError):
+            h = None
+        if w is None and h is None:
+            w, h = 0.36, min(0.85, 0.36 * 1080.0 / 1920.0)
+        elif w is None:
+            w = min(0.95, max(0.06, h * 1920.0 / 1080.0))
+        elif h is None:
+            h = min(0.92, max(0.06, w * 1080.0 / 1920.0))
+        else:
+            _h_px = w * 1080.0 / 1920.0
+            if abs(h - _h_px) > 0.25 * max(h, _h_px):
+                reasons.append(f"scene_object_aspect_fixed:{query}:h={h:.2f}->{_h_px:.2f}")
+                h = min(0.92, max(0.06, _h_px))
+        params: dict = {}
+        for key in _SCENE_OBJECT_PARAM_KEYS:
+            if key in item and item[key] is not None:
+                val = item[key]
+                if isinstance(val, (str, int, float)) and not isinstance(val, bool):
+                    params[key] = val
+        objects.append({
+            "query": query, "canonical": canonical, "x": x, "y": y,
+            "w": w, "h": h, "layer": layer, "painter_params": params,
+            "slot": f"xy:{x:.3f}:{y:.3f}",
+            "scale": min(2.6, max(0.5, max(w * 1080.0, h * 1920.0) / 210.0)),
+            "width_px": w * 1080.0, "height_px": h * 1920.0,
+        })
+    return objects, reasons
+
+
+_CELESTIAL_DIAGRAM_CANONS = frozenset({"sun", "sunset_sun"})
+
+
+def focal_props_have_celestial(props) -> bool:
+    """True when the first 4 drawn focal props include a sun/sunset.
+
+    The [:4] slice mirrors the draw cap on both sky call sites
+    (compile_world_recipe_to_svg and _bg_object_overlay). Canon via
+    the shared focal registry, so "setting sun" / "red sun" count.
+    """
+    if not isinstance(props, list):
+        return False
+    try:
+        from modules.focal_registry import canonical_query as _cq
+    except Exception:
+        return False
+    return any(
+        _cq(str(fp.get("query") or "")) in _CELESTIAL_DIAGRAM_CANONS
+        for fp in props[:4] if isinstance(fp, dict)
+    )
+
+
+def scene_has_drawn_celestial(scene: Optional[dict]) -> bool:
+    """True when the reconciled focal props drawn for this scene
+    include a gate-passing sun/sunset — from the diagram, the prose,
+    or an explicit recipe prop, whichever source reconcile kept.
+
+    Until-round-2 integration fix (Stream B hole, generalised): the
+    sky painter draws its own sun disc/glow for day_sunny /
+    golden_sunset moods, and the parametric sun painter draws a
+    second, positioned one — two suns in one sky. The sky disc is
+    the default; a drawn celestial wins, so both sky call sites
+    suppress the disc when this is true. Keyed on the RECONCILED
+    props (the same helper the drawing paths use), not the raw
+    diagram: a gated sun does not suppress the disc, and a prose
+    sun counts exactly like a diagram one. A custom scene_graph
+    owns the whole sky itself and never draws these props — never
+    suppress there. Never raises: on any error the disc stays.
+    """
+    if not isinstance(scene, dict):
+        return False
+    _graph = scene.get("scene_graph")
+    if isinstance(_graph, dict) and _graph.get("mode") == "custom_scene_graph":
+        return False
+    try:
+        props, _reasons = focal_props_for_description(scene)
+        return focal_props_have_celestial(props)
+    except Exception:
+        return False
+
+
+def scene_objects_from_bg(bg_description: str) -> list[dict]:
+    """Deterministic diagram entries derived from bg_description ONLY.
+
+    The fallback the storyboard uses when the LLM returns too few
+    scene objects: every object ``extract_bg_objects`` finds gets a
+    diagram entry on a per-layer position grid (left / centre /
+    right within its layer, cycling). No narration, no title, no
+    keyword guessing beyond the shared bg-object extraction — the
+    same extraction the recipe reconcile already trusts.
+    """
+    entries: list[dict] = []
+    _x_by_layer: dict[str, int] = {}
+    _xs = (0.24, 0.50, 0.76)
+    for obj in extract_bg_objects(bg_description):
+        layer = str(obj.get("layer") or "midground").lower()
+        if layer not in _SCENE_OBJECT_LAYERS:
+            layer = "midground"
+        _n = _x_by_layer.get(layer, 0)
+        _x_by_layer[layer] = _n + 1
+        entries.append({
+            "query": str(obj.get("query") or ""),
+            "layer": layer,
+            "x": _xs[_n % len(_xs)],
+        })
+    return entries
+
+
 def reconcile_recipe_with_description(recipe, scene: Optional[dict] = None) -> tuple[dict, list[str]]:
     """Add bg_description objects missing from a recipe; gate the rest.
 
@@ -735,7 +993,15 @@ def reconcile_recipe_with_description(recipe, scene: Optional[dict] = None) -> t
     # focal props, so the gate sees the repaired place, not the leak.
     _repair_recipe_geometry(rc, scene, theme, reasons)
 
-    kept: list[dict] = []
+    # Stream B (until-clean): the scene diagram OUTRANKS the
+    # recipe's existing focal props. Inferred recipes carry preset
+    # filler props (e.g. shield/chest) that bg_description never
+    # names; filling the 4-prop cap with those first let explicit,
+    # per-shot diagram objects be dropped as scene_object_cap. So
+    # the gated existing props are collected first, the diagram
+    # loop below builds `kept` from the diagram, and the remaining
+    # existing props only fill slots the diagram left free.
+    existing: list[dict] = []
     for fp in (rc.get("focal_props") or []):
         if not isinstance(fp, dict):
             continue
@@ -751,9 +1017,140 @@ def reconcile_recipe_with_description(recipe, scene: Optional[dict] = None) -> t
             continue
         ok, reason = object_allowed(gate_scene, q, theme)
         if ok:
-            kept.append(dict(fp))
+            existing.append(dict(fp))
         else:
             reasons.append(f"focal_gated:{q}:{reason}")
+
+    kept: list[dict] = []
+
+    # Stream B (until-clean): the scene diagram is consumed FIRST,
+    # before bg-prose extraction, on every path (explicit recipe,
+    # offline inference, null-recipe synthetic). An explicit
+    # diagram position/scale beats a recipe prop's guessed slot: a
+    # prop naming the same object is UPGRADED to the diagram
+    # geometry (recorded, and only when the geometry actually
+    # changes, so re-reconciling stays a no-op). Diagram objects
+    # are exempt from the prose non-focal exclusion (a diagram sun
+    # / cliff is explicit evidence, not a painter's sky/ground
+    # word), but they still pass the shared context gate, the
+    # combined-part rule and the 4-prop cap, each with a
+    # scene_object_* reason. Runs even with no bg_description: the
+    # diagram is the fallback when the prose is thin or absent.
+    from modules.focal_registry import canonical_query as _cq_diag
+    _diagram, _diagram_reasons = normalize_scene_objects(scene.get("scene_objects"), scene)
+    reasons.extend(_diagram_reasons)
+    _covered_diag: set[str] = set()
+    for _mod in (rc.get("arch_modules") or []):
+        _covered_diag |= _ARCH_COVERAGE.get(str(_mod), set())
+    _covered_diag |= _HORIZON_COVERAGE.get(str(rc.get("horizon") or ""), set())
+    _kept_by_canon: dict[str, dict] = {}
+    _existing_by_canon: dict[str, dict] = {}
+    for _fp in existing:
+        _c = _cq_diag(str(_fp.get("query") or ""))
+        if _c and _c not in _existing_by_canon:
+            _existing_by_canon[_c] = _fp
+    # _replaced_canons: one existing prop per canon was replaced
+    # by a diagram entry (only its FIRST placement is skipped —
+    # repeated same-canon props are distinct placements and stay).
+    # _victim_canons: canons of parts subsumed by a diagram whole
+    # (ALL their placements are skipped).
+    _replaced_canons: set[str] = set()
+    _victim_canons: set[str] = set()
+    _merged_recorded: set[str] = set()
+    for _obj in sorted(_diagram, key=lambda o: _LAYER_RANK[o["layer"]]):
+        _canon = _obj["canonical"]
+        if _canon in _kept_by_canon:
+            continue
+        # An existing prop naming the same object: the diagram
+        # entry below IS its geometry (recorded only when the
+        # geometry actually changes, so re-reconciling stays a
+        # no-op). This short-circuits the covered/gate/cap checks
+        # exactly as the old kept-first order did: the existing
+        # prop already passed the gate, and it occupies no new
+        # slot.
+        _existing_fp = _existing_by_canon.get(_canon)
+        if _existing_fp is not None:
+            _changed = (
+                str(_existing_fp.get("slot") or "") != _obj["slot"]
+                or float(_existing_fp.get("scale") or 0) != _obj["scale"]
+                or _existing_fp.get("painter_params") != _obj["painter_params"])
+            if _changed:
+                reasons.append(f"scene_object_positioned:{_obj['query']}")
+            _replaced_canons.add(_canon)
+            _new_fp = {"query": _obj["query"], "slot": _obj["slot"], "scale": _obj["scale"],
+                       "painter_params": _obj["painter_params"],
+                       "width_px": _obj["width_px"], "height_px": _obj["height_px"]}
+            kept.append(_new_fp)
+            _kept_by_canon[_canon] = _new_fp
+            continue
+        if _canon in _covered_diag:
+            reasons.append(f"scene_object_covered:{_obj['query']}")
+            continue
+        # A diagram part covered by an existing WHOLE prop
+        # ("clock" when the recipe already stands a "clock tower")
+        # adds nothing — same as the old kept-first order.
+        if any(_canon in _COMBINED_PARTS.get(_ec, ()) for _ec in _existing_by_canon
+               if _ec not in _replaced_canons and _ec not in _victim_canons):
+            reasons.append(f"scene_object_covered:{_obj['query']}")
+            continue
+        if any(_cb in _COMBINED_PARTS and _canon in _COMBINED_PARTS[_cb]
+               for _cb in _kept_by_canon):
+            reasons.append(f"scene_object_covered:{_obj['query']}")
+            continue
+        ok, reason = object_allowed(gate_scene, _obj["query"], theme)
+        if not ok:
+            reasons.append(f"scene_object_gated:{_obj['query']}:{reason}")
+            continue
+        _merge_victims = []
+        if _canon in _COMBINED_PARTS:
+            _merge_victims = [fp for fp in existing
+                              if _cq_diag(str(fp.get("query") or "")) in _COMBINED_PARTS[_canon]]
+        if len(kept) >= 4 and not _merge_victims:
+            reasons.append(f"scene_object_cap:{_obj['query']}")
+            continue
+        _slot = _obj["slot"]
+        if _merge_victims:
+            _first = _merge_victims[0]
+            _slot = str(_first.get("slot") or _slot)
+            for _v in _merge_victims:
+                _victim_canons.add(_cq_diag(str(_v.get("query") or "")))
+            _merged_recorded.add(_canon)
+            reasons.append(
+                "scene_object_merged:" + ",".join(str(v.get("query")) for v in _merge_victims)
+                + f"->{_obj['query']}")
+        _new_fp = {"query": _obj["query"], "slot": _slot, "scale": _obj["scale"],
+                   "painter_params": _obj["painter_params"],
+                   "width_px": _obj["width_px"], "height_px": _obj["height_px"]}
+        kept.append(_new_fp)
+        _kept_by_canon[_canon] = _new_fp
+
+    # Remaining existing props fill only the slots the diagram left
+    # free, in their original order. A part subsumed by a diagram
+    # whole is skipped (merge already recorded); the FIRST placement
+    # of a diagram-replaced object is skipped silently (its geometry
+    # is the diagram's, recorded above when it changed) — further
+    # same-canon placements stay, as before.
+    _skipped_one: set[str] = set()
+    for _fp in existing:
+        _c = _cq_diag(str(_fp.get("query") or ""))
+        if _c in _victim_canons:
+            continue
+        if _c in _replaced_canons and _c not in _skipped_one:
+            _skipped_one.add(_c)
+            continue
+        if _c and any(_cb in _COMBINED_PARTS and _c in _COMBINED_PARTS[_cb]
+                      for _cb in _kept_by_canon):
+            if _c not in _merged_recorded:
+                _whole = next(_cb for _cb in _kept_by_canon
+                              if _cb in _COMBINED_PARTS and _c in _COMBINED_PARTS[_cb])
+                reasons.append(f"scene_object_merged:{_fp.get('query')}->{_whole}")
+                _merged_recorded.add(_c)
+            continue
+        if len(kept) >= 4:
+            continue
+        kept.append(_fp)
+        if _c:
+            _kept_by_canon[_c] = _fp
 
     bg = str(scene.get("bg_description") or "")
     if bg:
@@ -879,7 +1276,10 @@ def focal_props_for_description(scene: dict, existing_props=None) -> tuple[list[
     recipe (no shell/floor/horizon of its own), so the null branch and
     the recipe branch agree on gating, the 4-prop cap, slots and
     reasons. ``existing_props`` (already-deduped props, if any) are
-    kept and not duplicated.
+    kept and not duplicated. A scene diagram (``scene_objects``) is
+    consumed by the same reconcile first, so the null-recipe branch
+    translates an explicit diagram — not just bg prose — into
+    objects, including when bg_description is thin or absent.
     """
     synthetic = {
         "shell": "outdoor_open",
@@ -974,7 +1374,8 @@ def compile_world_recipe_to_svg(
             _head_x = None
         parts.append(_svg_sky_v2(eff_mood, rng, hy if shell != "aerial_sky" else 1920,
                                  theme=str((scene or {}).get("world_theme") or ""), head_x=_head_x,
-                                 lightning=scene_has_lightning_evidence(scene)))
+                                 lightning=scene_has_lightning_evidence(scene),
+                                 skip_celestial=focal_props_have_celestial(rc.get("focal_props") or [])))
         parts.append(_svg_horizon(str(rc.get("horizon") or "none"), hy, is_dark, rng))
 
     # 2. Floor / Deck / Ground Plane (calibrated to dynamic camera horizon hy!)
@@ -1010,9 +1411,13 @@ def compile_world_recipe_to_svg(
         # Stream B: hand-drawn registry first, Iconify only as fallback.
         # The embed function is read off the module at call time so
         # monkeypatch harnesses keep intercepting fallback queries.
+        # Stream B (until-clean): a diagram-derived prop carries its
+        # painter parameters + explicit box; both reach the painter.
         g_xml, _src = resolve_focal_fragment(
             q, px, py, size_px=210.0 * sc_f, flip_x=bool(fp.get("flip_x", False)),
-            embed_fn=_sa.embed_iconify_into_svg)
+            embed_fn=_sa.embed_iconify_into_svg,
+            painter_params=fp.get("painter_params") if isinstance(fp.get("painter_params"), dict) else None,
+            width_px=fp.get("width_px"), height_px=fp.get("height_px"))
         if g_xml:
             parts.append(g_xml)
 

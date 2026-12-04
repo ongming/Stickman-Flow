@@ -163,6 +163,33 @@ _QUERY_ALIASES = {
     "gem": "jewel",
     "wind jewel": "jewel",
     "fire jewel": "jewel",
+    # Stream B (until-clean): objects the verification renders proved
+    # absent — sun / sunset, lake, cliff. They are real drawable
+    # objects now (modules/object_painters.py), so they get registry
+    # keys instead of vanishing as "sky painter's job" / non-focal
+    # words. "sunset" names the low sun disc; a bare "sun" is the
+    # day disc. Neither names a planet/globe.
+    "sun": "sun",
+    "the sun": "sun",
+    "sun disc": "sun",
+    "setting sun": "sunset_sun",
+    "sunset": "sunset_sun",
+    "sunset sun": "sunset_sun",
+    "red sun": "sunset_sun",
+    "golden sun": "sunset_sun",
+    "lake": "lake",
+    "mountain lake": "lake",
+    "glowing lake": "lake",
+    "cliff": "cliff",
+    "rock cliff": "cliff",
+    "stone cliff": "cliff",
+    "cliff face": "cliff",
+    "sea cliff": "cliff",
+    "watchtower": "tower",
+    "fortress": "castle",
+    "dinosaur herd": "herd",
+    "herd of dinosaurs": "herd",
+    "flock of birds": "flock",
 }
 
 
@@ -860,32 +887,38 @@ _FRAGMENTS = {
     "gold_coins": _gold_coins,
     "gold_bars": _gold_bars,
     "cannon": _cannon,
-    # Fix-6 Stream B families: one parameterised builder per family,
-    # recoloured/re-crowned by variant — no per-topic drawings.
-    "tower": lambda: _structure("#94a3b8", "#64748b", "spire", "#facc15"),
-    "clock_tower": lambda: _structure("#94a3b8", "#b45309", "clock", "#facc15"),
-    "stone_tower": lambda: _structure("#78716c", "#57534e", "flat", "#44403c"),
-    "cloud_tower": lambda: _structure("#f8fafc", "#dbeafe", "spire", "#93c5fd"),
+    # Stream B (until-clean): the tower / creature / bridge / castle /
+    # herd families are drawn by the parameterised painters in
+    # modules/object_painters.py (pose / palette / variant / count),
+    # consulted here with default parameters. The old single-drawing
+    # builders below are kept for compatibility but no longer feed
+    # the registry: at frame scale their fragments read as small
+    # icons, which is exactly how tower / robot / monster / bridge /
+    # castle stayed invisible in the verification renders.
+    "tower": lambda: _paint("tower"),
+    "clock_tower": lambda: _paint("clock_tower"),
+    "stone_tower": lambda: _paint("stone_tower"),
+    "cloud_tower": lambda: _paint("cloud_tower"),
     "pillar": lambda: _structure("#d6c29f", "#c08e44", "capital", "#a16207"),
     "chimney": lambda: _structure("#b45309", "#78350f", "smoke", "#451a03"),
     "wall": lambda: _wall_fragment("#94a3b8", "#64748b", False),
     "coral_wall": lambda: _wall_fragment("#78716c", "#57534e", True),
-    "bridge": lambda: _bridge_fragment("#94a3b8", "#64748b", False),
-    "stone_bridge": lambda: _bridge_fragment("#78716c", "#57534e", False),
-    "wooden_bridge": lambda: _bridge_fragment("#92400e", "#78350f", False),
-    "cloud_bridge": lambda: _bridge_fragment("#f8fafc", "#cbd5e1", True),
+    "bridge": lambda: _paint("bridge"),
+    "stone_bridge": lambda: _paint("stone_bridge"),
+    "wooden_bridge": lambda: _paint("wooden_bridge"),
+    "cloud_bridge": lambda: _paint("cloud_bridge"),
     "whale": lambda: _whale_fragment(False),
     "sky_whale": lambda: _whale_fragment(True),
     "golem": lambda: _creature("golem"),
-    "robot": lambda: _creature("robot"),
-    "monster": lambda: _creature("monster"),
+    "robot": lambda: _paint("robot"),
+    "monster": lambda: _paint("monster"),
     "dragon": lambda: _creature("dragon"),
     "dinosaur": lambda: _creature("dinosaur"),
-    "herd": lambda: _group_fragment("herd"),
-    "flock": lambda: _group_fragment("flock"),
+    "herd": lambda: _paint("herd"),
+    "flock": lambda: _paint("flock"),
     "city": _city_fragment,
-    "castle": lambda: _castle_fragment(False),
-    "cloud_castle": lambda: _castle_fragment(True),
+    "castle": lambda: _paint("castle"),
+    "cloud_castle": lambda: _paint("cloud_castle"),
     "coral": _coral_fragment,
     "volcano": _volcano_fragment,
     "dome": _dome_fragment,
@@ -896,38 +929,80 @@ _FRAGMENTS = {
     "airship": _airship_fragment,
     "pedestal": _pedestal_fragment,
     "jewel": _jewel_fragment,
+    # Stream B (until-clean): sun / sunset / lake / cliff painters.
+    "sun": lambda: _paint("sun"),
+    "sunset_sun": lambda: _paint("sunset_sun"),
+    "lake": lambda: _paint("lake"),
+    "cliff": lambda: _paint("cliff"),
 }
+
+
+def _paint(canonical: str, params=None) -> str:
+    """Parameterised painter fragment (default parameters).
+
+    Lazy import: object_painters.py imports nothing from the repo,
+    but keeping the import here mirrors the registry's existing
+    lazy-import style and keeps module import order irrelevant.
+    """
+    from modules.object_painters import paint_object
+    return paint_object(canonical, params)
 
 HAND_DRAWN_QUERIES = frozenset(_FRAGMENTS)
 
 
 def _wrap(canonical: str, inner: str, cx: float, cy: float, size_px: float,
-          rot_deg: float = 0.0, flip_x: bool = False, plan: bool = False) -> str:
-    k = max(8.0, float(size_px)) / 200.0
-    sx = -k if flip_x else k
+          rot_deg: float = 0.0, flip_x: bool = False, plan: bool = False,
+          width_px: float = None, height_px: float = None) -> str:
+    """Wrap a 200x200 fragment at a canvas position.
+
+    Square by default (``size_px`` scales both axes, as before). When
+    a caller supplies an explicit rectangle (a scene-diagram object
+    with w/h), the fragment scales non-uniformly to that box: a tall
+    tower stays tall, a wide bridge stays wide, instead of both
+    being squeezed into the same square.
+    """
+    if width_px is not None and height_px is not None:
+        sx = (-1 if flip_x else 1) * max(8.0, float(width_px)) / 200.0
+        sy = max(8.0, float(height_px)) / 200.0
+        k = sy
+    else:
+        k = max(8.0, float(size_px)) / 200.0
+        sx = -k if flip_x else k
+        sy = k
     marker = "data-plan-focal" if plan else "data-focal"
     return (
         f'<g {marker}="{canonical}" data-focal-source="hand_drawn" '
-        f'transform="translate({cx:.1f},{cy:.1f}) rotate({float(rot_deg):.1f}) scale({sx:.4f},{k:.4f}) translate(-100,-100)">'
+        f'transform="translate({cx:.1f},{cy:.1f}) rotate({float(rot_deg):.1f}) scale({sx:.4f},{sy:.4f}) translate(-100,-100)">'
         f"{inner}</g>"
     )
 
 
 def resolve_focal_fragment(query: str, x_norm: float, y_norm: float,
                            size_px: float = 220.0, rot_deg: float = 0.0,
-                           flip_x: bool = False, embed_fn=None) -> tuple[str, str]:
+                           flip_x: bool = False, embed_fn=None,
+                           painter_params=None, width_px: float = None,
+                           height_px: float = None) -> tuple[str, str]:
     """Return (svg_group, source) for one focal prop.
 
     Registry first; Iconify only when the registry has no fragment for
     the query. ``embed_fn`` overrides the Iconify call (the compile
     path passes the call-time ``scene_architect`` attribute so
     monkeypatch harnesses keep intercepting fallback queries).
+    ``painter_params`` / ``width_px`` / ``height_px`` are honoured
+    only on the parameterised-painter path; every other caller keeps
+    the exact old behaviour (square, default parameters).
     """
     canonical = canonical_query(query)
     cx = max(0.0, min(1.0, float(x_norm))) * 1080.0
     cy = max(0.0, min(1.0, float(y_norm))) * 1920.0
     if canonical and canonical in _FRAGMENTS:
-        return _wrap(canonical, _FRAGMENTS[canonical](), cx, cy, size_px, rot_deg, flip_x), "hand_drawn"
+        from modules.object_painters import PAINTER_CANONICALS
+        if canonical in PAINTER_CANONICALS:
+            inner = _paint(canonical, painter_params)
+        else:
+            inner = _FRAGMENTS[canonical]()
+        return _wrap(canonical, inner, cx, cy, size_px, rot_deg, flip_x,
+                     width_px=width_px, height_px=height_px), "hand_drawn"
     if embed_fn is None:
         from modules import scene_architect as _sa
         embed_fn = _sa.embed_iconify_into_svg
@@ -1131,6 +1206,19 @@ def _plan_symbol(canonical: str) -> str:
     if canonical == "jewel":
         return (f'<polygon points="100,46 140,84 118,154 82,154 60,84" fill="#38bdf8" stroke="{INK}" stroke-width="6" stroke-linejoin="round"/>'
                 f'<polygon points="100,46 140,84 100,102 60,84" fill="#7dd3fc" stroke="{INK}" stroke-width="3"/>')
+    if canonical == "lake":
+        return (f'<ellipse cx="100" cy="100" rx="76" ry="46" fill="#d6c29f" stroke="{INK}" stroke-width="6"/>'
+                f'<ellipse cx="100" cy="100" rx="62" ry="36" fill="#38bdf8" stroke="{INK}" stroke-width="5"/>'
+                f'<path d="M58,96 Q100,86 142,96" fill="none" stroke="#e0f2fe" stroke-width="4" stroke-linecap="round"/>'
+                f'<path d="M70,112 Q100,104 130,112" fill="none" stroke="#e0f2fe" stroke-width="4" stroke-linecap="round"/>')
+    if canonical == "cliff":
+        return (f'<polygon points="56,40 144,40 156,160 44,160" fill="#78716c" stroke="{INK}" stroke-width="6" stroke-linejoin="round"/>'
+                f'<path d="M50,76 Q100,64 150,76" fill="none" stroke="{INK}" stroke-width="3"/>'
+                f'<path d="M48,116 Q100,104 152,116" fill="none" stroke="{INK}" stroke-width="3"/>'
+                f'<polyline points="100,48 92,84 104,104 94,136" fill="none" stroke="{INK}" stroke-width="3"/>')
+    # Sky objects (sun / sunset) deliberately have NO footprint glyph:
+    # a sun has no footprint on a map, and the plan builder drops it
+    # with a note instead of drawing a placeholder square.
     return ""
 
 

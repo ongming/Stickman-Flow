@@ -1,0 +1,548 @@
+"""
+object_painters.py — parameterised hand-drawn object painters.
+
+One painter per object FAMILY (tower, robot, monster, bridge, castle,
+sun/sunset, herd, lake, cliff). Every painter draws in the same
+200x200 local box the focal registry uses (centre 100,100, ink
+``#141724`` outlines, flat colours), and takes ONLY geometry /
+pose / palette parameters — never a topic name, never a per-topic
+branch. A painter fills its box in its dominant dimension (a tower
+fills the height, a bridge fills the width) so that, at the same
+``size_px``, every family reads at frame scale instead of shrinking
+into an icon in a corner.
+
+Parameters (all optional, all validated/clamped here):
+  pose:    a pose name the painter understands (unknown -> default).
+  variant: a structural variant (e.g. tower crown, bridge material).
+  palette: a named palette, or ``colors``: an explicit
+           {body, trim, accent} colour override.
+  count / formation: herd size / arrangement (herd only).
+  glow:    0..1 halo strength (sun only).
+
+``paint_object(canonical, params)`` is the single dispatcher;
+``aspect_for(canonical)`` is the width/height ratio the family is
+drawn at when a caller gives it a rectangular box.
+"""
+
+import math
+
+INK = "#141724"
+
+_PALETTES = {
+    "tower": {
+        "stone": {"body": "#94a3b8", "trim": "#64748b", "accent": "#facc15"},
+        "brass": {"body": "#b45309", "trim": "#78350f", "accent": "#fde047"},
+        "ice": {"body": "#e0f2fe", "trim": "#7dd3fc", "accent": "#ffffff"},
+        "brick": {"body": "#b45309", "trim": "#7c2d12", "accent": "#fef3c7"},
+        "cloud": {"body": "#f8fafc", "trim": "#dbeafe", "accent": "#93c5fd"},
+    },
+    "robot": {
+        "brass": {"body": "#b45309", "trim": "#78350f", "accent": "#facc15"},
+        "steel": {"body": "#94a3b8", "trim": "#475569", "accent": "#38bdf8"},
+        "lava": {"body": "#57534e", "trim": "#292524", "accent": "#f97316"},
+    },
+    "monster": {
+        "violet": {"body": "#312e81", "trim": "#1e1b4b", "accent": "#dc2626"},
+        "lava": {"body": "#7c2d12", "trim": "#431407", "accent": "#f97316"},
+        "deep": {"body": "#0f172a", "trim": "#020617", "accent": "#ef4444"},
+    },
+    "bridge": {
+        "stone": {"body": "#78716c", "trim": "#57534e", "accent": "#e7e5e4"},
+        "wood": {"body": "#92400e", "trim": "#78350f", "accent": "#fde68a"},
+        "cloud": {"body": "#f8fafc", "trim": "#cbd5e1", "accent": "#ffffff"},
+    },
+    "castle": {
+        "stone": {"body": "#94a3b8", "trim": "#64748b", "accent": "#facc15"},
+        "cloud": {"body": "#f8fafc", "trim": "#dbeafe", "accent": "#93c5fd"},
+        "sand": {"body": "#d6c29f", "trim": "#a16207", "accent": "#dc2626"},
+    },
+    "sun": {
+        "day": {"body": "#fde047", "trim": "#f59e0b", "accent": "#fef9c3"},
+        "sunset": {"body": "#fb923c", "trim": "#ea580c", "accent": "#fdba74"},
+        "red": {"body": "#f87171", "trim": "#dc2626", "accent": "#fca5a5"},
+    },
+    "herd": {
+        "green": {"body": "#16a34a", "trim": "#15803d", "accent": "#fef9c3"},
+        "brown": {"body": "#92400e", "trim": "#78350f", "accent": "#fde68a"},
+        "grey": {"body": "#78716c", "trim": "#57534e", "accent": "#e7e5e4"},
+    },
+    "lake": {
+        "blue": {"body": "#38bdf8", "trim": "#0369a1", "accent": "#e0f2fe"},
+        "teal": {"body": "#2dd4bf", "trim": "#0f766e", "accent": "#ccfbf1"},
+        "dusk": {"body": "#818cf8", "trim": "#3730a3", "accent": "#e0e7ff"},
+    },
+    "cliff": {
+        "stone": {"body": "#78716c", "trim": "#57534e", "accent": "#22c55e"},
+        "red": {"body": "#b45309", "trim": "#7c2d12", "accent": "#f59e0b"},
+        "ice": {"body": "#cbd5e1", "trim": "#94a3b8", "accent": "#ffffff"},
+    },
+}
+
+_DEFAULT_PALETTE = {
+    "tower": "stone", "robot": "brass", "monster": "violet",
+    "bridge": "stone", "castle": "stone", "sun": "day",
+    "herd": "green", "lake": "blue", "cliff": "stone",
+}
+
+# Width / height ratio (in PIXELS) of the drawing inside its
+# 200x200 box, measured from each painter's drawn bounding box.
+# Informational only: the diagram normaliser keeps the pixel box
+# SQUARE (the focal wrapper scales the whole box, so a non-square
+# box would stretch circles into ellipses); tall/wide shape lives
+# inside each painter's drawing, and this table documents it.
+_ASPECTS = {
+    "tower": 0.50, "clock_tower": 0.50, "stone_tower": 0.50,
+    "cloud_tower": 0.50, "cliff": 0.74, "robot": 0.80,
+    "monster": 0.93, "castle": 1.01, "cloud_castle": 1.01,
+    "bridge": 1.56, "stone_bridge": 1.56, "wooden_bridge": 1.56,
+    "cloud_bridge": 1.56, "lake": 1.64, "herd": 1.41, "flock": 1.41,
+    "sun": 1.0, "sunset_sun": 1.62,
+}
+
+
+def aspect_for(canonical: str) -> float:
+    """Width/height ratio for a canonical object (1.0 = square)."""
+    return _ASPECTS.get(str(canonical or "").strip().lower(), 1.0)
+
+
+def _clamp(value, lo, hi, default):
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return default
+    if math.isnan(v) or math.isinf(v):
+        return default
+    return min(hi, max(lo, v))
+
+
+def _colours(family: str, params: dict) -> dict:
+    """Resolve {body, trim, accent} for a painter family.
+
+    A named ``palette`` picks a preset; an explicit ``colors`` dict
+    overrides individual keys (unknown keys ignored). Anything
+    unrecognised falls back to the family default — a painter never
+    fails on a bad parameter.
+    """
+    palettes = _PALETTES.get(family, {})
+    name = str((params or {}).get("palette") or "").strip().lower()
+    base = dict(palettes.get(name) or palettes.get(_DEFAULT_PALETTE.get(family, ""), {}) or
+                {"body": "#94a3b8", "trim": "#64748b", "accent": "#facc15"})
+    colors = (params or {}).get("colors")
+    if isinstance(colors, dict):
+        for key in ("body", "trim", "accent"):
+            val = colors.get(key)
+            if isinstance(val, str) and val.startswith("#") and len(val) in (4, 7):
+                base[key] = val
+    return base
+
+
+def _choice(params: dict, key: str, allowed, default: str) -> str:
+    val = str((params or {}).get(key) or "").strip().lower()
+    return val if val in allowed else default
+
+
+def _hex_to_rgb(hexcol: str) -> tuple[int, int, int]:
+    h = hexcol.lstrip("#")
+    if len(h) == 3:
+        h = "".join(c * 2 for c in h)
+    try:
+        return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    except ValueError:
+        return 148, 163, 184
+
+
+def _rgba(hexcol: str, alpha: float) -> str:
+    r, g, b = _hex_to_rgb(hexcol)
+    return f"rgba({r},{g},{b},{alpha:.2f})"
+
+
+# ── Tower ─────────────────────────────────────────────────────────────────
+# Tall shaft filling the box height, crown variant on top, a clock
+# face large enough to read at frame scale, arched windows + door.
+
+def paint_tower(params=None) -> str:
+    params = params or {}
+    c = _colours("tower", params)
+    variant = _choice(params, "variant", ("clock", "spire", "flat"), "clock")
+    # The clock variant is the default: the "clock tower" shots that
+    # stayed invisible were a clock face too small to read.
+    shaft = (
+        f'<polygon points="74,58 126,58 136,192 64,192" fill="{c["body"]}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+        f'<line x1="70" y1="96" x2="130" y2="96" stroke="{INK}" stroke-width="3"/>'
+        f'<line x1="68" y1="134" x2="132" y2="134" stroke="{INK}" stroke-width="3"/>'
+        f'<line x1="66" y1="168" x2="134" y2="168" stroke="{INK}" stroke-width="3"/>'
+        f'<rect x="88" y="104" width="24" height="28" rx="12" fill="{INK}"/>'
+        f'<rect x="88" y="142" width="24" height="28" rx="12" fill="{INK}"/>'
+        f'<path d="M86,192 L86,164 Q100,152 114,164 L114,192 Z" fill="{c["accent"]}" stroke="{INK}" stroke-width="4"/>'
+    )
+    if variant == "clock":
+        crown = (
+            f'<rect x="60" y="18" width="80" height="44" fill="{c["trim"]}" stroke="{INK}" stroke-width="5"/>'
+            f'<polygon points="54,20 146,20 100,2" fill="{c["trim"]}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+            f'<circle cx="100" cy="40" r="17" fill="#fef3c7" stroke="{INK}" stroke-width="3.5"/>'
+            f'<line x1="100" y1="40" x2="100" y2="29" stroke="{INK}" stroke-width="3.5" stroke-linecap="round"/>'
+            f'<line x1="100" y1="40" x2="109" y2="43" stroke="{INK}" stroke-width="3.5" stroke-linecap="round"/>'
+            f'<circle cx="100" cy="40" r="2.5" fill="{INK}"/>'
+        )
+    elif variant == "spire":
+        crown = (
+            f'<polygon points="58,60 142,60 100,6" fill="{c["trim"]}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+            f'<line x1="100" y1="6" x2="100" y2="-2" stroke="{INK}" stroke-width="3"/>'
+            f'<circle cx="100" cy="40" r="9" fill="{c["accent"]}" stroke="{INK}" stroke-width="3"/>'
+        )
+    else:  # flat crenellated parapet
+        crown = (
+            f'<rect x="60" y="42" width="80" height="18" fill="{c["trim"]}" stroke="{INK}" stroke-width="5"/>'
+            f'<rect x="60" y="26" width="18" height="18" fill="{c["trim"]}" stroke="{INK}" stroke-width="4"/>'
+            f'<rect x="91" y="26" width="18" height="18" fill="{c["trim"]}" stroke="{INK}" stroke-width="4"/>'
+            f'<rect x="122" y="26" width="18" height="18" fill="{c["trim"]}" stroke="{INK}" stroke-width="4"/>'
+            f'<rect x="88" y="66" width="24" height="26" rx="12" fill="{INK}"/>'
+        )
+    return shaft + crown
+
+
+# ── Robot ─────────────────────────────────────────────────────────────────
+# Boxy body/head, antenna + visor, gear chest, posed arms. Poses only
+# move the arms (and a slight lean for "lean"): the silhouette stays
+# the same object in every pose.
+
+def paint_robot(params=None) -> str:
+    params = params or {}
+    c = _colours("robot", params)
+    pose = _choice(params, "pose", ("standing", "wave", "lean", "point"), "standing")
+    if pose == "wave":
+        arms = (
+            f'<rect x="30" y="60" width="22" height="52" rx="9" fill="{c["trim"]}" stroke="{INK}" stroke-width="5" transform="rotate(38 41 86)"/>'
+            f'<rect x="148" y="92" width="22" height="52" rx="9" fill="{c["trim"]}" stroke="{INK}" stroke-width="5"/>'
+        )
+    elif pose == "point":
+        arms = (
+            f'<rect x="30" y="94" width="22" height="50" rx="9" fill="{c["trim"]}" stroke="{INK}" stroke-width="5" transform="rotate(78 41 119)"/>'
+            f'<rect x="148" y="92" width="22" height="52" rx="9" fill="{c["trim"]}" stroke="{INK}" stroke-width="5"/>'
+        )
+    else:
+        arms = (
+            f'<rect x="32" y="92" width="22" height="54" rx="9" fill="{c["trim"]}" stroke="{INK}" stroke-width="5"/>'
+            f'<rect x="146" y="92" width="22" height="54" rx="9" fill="{c["trim"]}" stroke="{INK}" stroke-width="5"/>'
+        )
+    body = (
+        f'<g transform="rotate({"-6" if pose == "lean" else "0"} 100 120)">'
+        f'<rect x="58" y="88" width="84" height="62" rx="10" fill="{c["body"]}" stroke="{INK}" stroke-width="6"/>'
+        f'<rect x="70" y="44" width="60" height="42" rx="10" fill="{c["body"]}" stroke="{INK}" stroke-width="5"/>'
+        f'<line x1="100" y1="44" x2="100" y2="28" stroke="{INK}" stroke-width="4"/>'
+        f'<circle cx="100" cy="23" r="8" fill="#dc2626" stroke="{INK}" stroke-width="3"/>'
+        f'<rect x="78" y="56" width="44" height="16" rx="8" fill="#fef3c7" stroke="{INK}" stroke-width="3"/>'
+        f'<circle cx="89" cy="64" r="3.5" fill="{INK}"/><circle cx="111" cy="64" r="3.5" fill="{INK}"/>'
+        f'<circle cx="100" cy="118" r="17" fill="{c["accent"]}" stroke="{INK}" stroke-width="4"/>'
+        f'<circle cx="100" cy="118" r="8" fill="{c["trim"]}" stroke="{INK}" stroke-width="3"/>'
+        f'<circle cx="100" cy="118" r="3" fill="{INK}"/>'
+        f'<circle cx="68" cy="98" r="3" fill="{INK}"/><circle cx="132" cy="98" r="3" fill="{INK}"/>'
+        f'<circle cx="68" cy="140" r="3" fill="{INK}"/><circle cx="132" cy="140" r="3" fill="{INK}"/>'
+        f'</g>'
+    )
+    legs = (
+        f'<rect x="66" y="148" width="26" height="34" fill="{c["trim"]}" stroke="{INK}" stroke-width="5"/>'
+        f'<rect x="108" y="148" width="26" height="34" fill="{c["trim"]}" stroke="{INK}" stroke-width="5"/>'
+        f'<rect x="60" y="178" width="38" height="12" rx="6" fill="{INK}"/>'
+        f'<rect x="102" y="178" width="38" height="12" rx="6" fill="{INK}"/>'
+    )
+    return arms + body + legs
+
+
+# ── Monster ───────────────────────────────────────────────────────────────
+# Hulking blob body, horns, glowing eyes, fanged mouth, back spikes.
+# "charge" leans the whole body forward; "lurk" lowers it into shadow.
+
+def paint_monster(params=None) -> str:
+    params = params or {}
+    c = _colours("monster", params)
+    pose = _choice(params, "pose", ("charge", "lurk", "roar"), "charge")
+    tilt = "-7" if pose == "charge" else ("4" if pose == "lurk" else "0")
+    body = (
+        f'<g transform="rotate({tilt} 100 120)">'
+        f'<polygon points="70,58 60,26 88,48" fill="#e2e8f0" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+        f'<polygon points="130,58 140,26 112,48" fill="#e2e8f0" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+        f'<path d="M46,152 Q32,80 100,60 Q168,80 154,152 Q128,172 100,172 Q72,172 46,152 Z" fill="{c["body"]}" stroke="{INK}" stroke-width="6" stroke-linejoin="round"/>'
+        f'<polygon points="52,84 66,58 78,82" fill="{c["trim"]}" stroke="{INK}" stroke-width="3" stroke-linejoin="round"/>'
+        f'<polygon points="122,82 134,58 148,84" fill="{c["trim"]}" stroke="{INK}" stroke-width="3" stroke-linejoin="round"/>'
+        f'<circle cx="76" cy="102" r="14" fill="#fef9c3" stroke="{INK}" stroke-width="4"/>'
+        f'<circle cx="76" cy="102" r="6" fill="{c["accent"]}"/>'
+        f'<circle cx="124" cy="102" r="14" fill="#fef9c3" stroke="{INK}" stroke-width="4"/>'
+        f'<circle cx="124" cy="102" r="6" fill="{c["accent"]}"/>'
+        f'<path d="M70,136 Q100,152 130,136" fill="none" stroke="{INK}" stroke-width="4"/>'
+        f'<polygon points="80,138 86,152 92,139" fill="#ffffff" stroke="{INK}" stroke-width="2.5"/>'
+        f'<polygon points="108,139 114,152 120,138" fill="#ffffff" stroke="{INK}" stroke-width="2.5"/>'
+        f'<path d="M154,142 Q182,152 180,180" fill="none" stroke="{INK}" stroke-width="6" stroke-linecap="round"/>'
+        f'<rect x="64" y="168" width="26" height="20" rx="6" fill="{c["body"]}" stroke="{INK}" stroke-width="4"/>'
+        f'<rect x="110" y="168" width="26" height="20" rx="6" fill="{c["body"]}" stroke="{INK}" stroke-width="4"/>'
+        f'</g>'
+    )
+    if pose == "lurk":
+        body = (
+            f'<ellipse cx="100" cy="188" rx="86" ry="10" fill="{INK}" fill-opacity="0.25"/>' + body
+        )
+    return body
+
+
+# ── Bridge ────────────────────────────────────────────────────────────────
+# A span that fills the box width: arched deck, piers, rail + posts.
+# The cloud variant floats on mist instead of standing on piers.
+
+def paint_bridge(params=None) -> str:
+    params = params or {}
+    c = _colours("bridge", params)
+    variant = _choice(params, "variant", ("stone", "wood", "cloud"), "stone")
+    out = (
+        f'<path d="M8,132 Q100,92 192,132 L192,150 Q100,112 8,150 Z" fill="{c["body"]}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+        f'<path d="M18,122 Q100,88 182,122" fill="none" stroke="{c["trim"]}" stroke-width="6" stroke-linecap="round"/>'
+        f'<line x1="28" y1="120" x2="28" y2="98" stroke="{INK}" stroke-width="4"/>'
+        f'<line x1="100" y1="110" x2="100" y2="88" stroke="{INK}" stroke-width="4"/>'
+        f'<line x1="172" y1="120" x2="172" y2="98" stroke="{INK}" stroke-width="4"/>'
+        f'<path d="M28,98 Q100,74 172,98" fill="none" stroke="{c["trim"]}" stroke-width="5" stroke-linecap="round"/>'
+        f'<line x1="52" y1="138" x2="52" y2="124" stroke="{INK}" stroke-width="2.5"/>'
+        f'<line x1="76" y1="132" x2="76" y2="118" stroke="{INK}" stroke-width="2.5"/>'
+        f'<line x1="124" y1="132" x2="124" y2="118" stroke="{INK}" stroke-width="2.5"/>'
+        f'<line x1="148" y1="138" x2="148" y2="124" stroke="{INK}" stroke-width="2.5"/>'
+    )
+    if variant == "cloud":
+        out += (
+            f'<ellipse cx="58" cy="168" rx="36" ry="14" fill="#ffffff" fill-opacity="0.9" stroke="#cbd5e1" stroke-width="3"/>'
+            f'<ellipse cx="142" cy="168" rx="36" ry="14" fill="#f1f5f9" fill-opacity="0.9" stroke="#cbd5e1" stroke-width="3"/>'
+        )
+    else:
+        out += (
+            f'<polygon points="42,150 60,150 56,188 46,188" fill="{c["body"]}" stroke="{INK}" stroke-width="4"/>'
+            f'<polygon points="140,150 158,150 154,188 144,188" fill="{c["body"]}" stroke="{INK}" stroke-width="4"/>'
+            f'<path d="M56,188 Q100,168 144,188" fill="none" stroke="{INK}" stroke-width="3"/>'
+            f'<path d="M8,182 Q30,172 52,182 T96,182 T140,182 T184,182" fill="none" stroke="#38bdf8" stroke-width="4" stroke-linecap="round"/>'
+        )
+    if variant == "wood":
+        out += (
+            f'<line x1="20" y1="138" x2="180" y2="138" stroke="{INK}" stroke-width="2.5" stroke-dasharray="10 8"/>'
+        )
+    return out
+
+
+# ── Castle ────────────────────────────────────────────────────────────────
+# Central keep + two side towers + gate + flags, filling the box width.
+
+def paint_castle(params=None) -> str:
+    params = params or {}
+    c = _colours("castle", params)
+    variant = _choice(params, "variant", ("stone", "cloud"), "stone")
+    mist = ""
+    if variant == "cloud":
+        mist = (
+            f'<ellipse cx="42" cy="176" rx="34" ry="12" fill="#ffffff" fill-opacity="0.9" stroke="#cbd5e1" stroke-width="3"/>'
+            f'<ellipse cx="158" cy="176" rx="34" ry="12" fill="#f1f5f9" fill-opacity="0.9" stroke="#cbd5e1" stroke-width="3"/>'
+        )
+    return (
+        f'<rect x="62" y="84" width="76" height="92" fill="{c["body"]}" stroke="{INK}" stroke-width="5"/>'
+        f'<rect x="62" y="68" width="17" height="18" fill="{c["body"]}" stroke="{INK}" stroke-width="4"/>'
+        f'<rect x="91" y="68" width="18" height="18" fill="{c["body"]}" stroke="{INK}" stroke-width="4"/>'
+        f'<rect x="121" y="68" width="17" height="18" fill="{c["body"]}" stroke="{INK}" stroke-width="4"/>'
+        f'<rect x="20" y="52" width="30" height="124" fill="{c["trim"]}" stroke="{INK}" stroke-width="5"/>'
+        f'<polygon points="16,54 35,22 54,54" fill="{c["trim"]}" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+        f'<rect x="150" y="52" width="30" height="124" fill="{c["trim"]}" stroke="{INK}" stroke-width="5"/>'
+        f'<polygon points="146,54 165,22 184,54" fill="{c["trim"]}" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+        f'<line x1="35" y1="22" x2="35" y2="10" stroke="{INK}" stroke-width="3"/>'
+        f'<polygon points="35,10 53,14 35,19" fill="{c["accent"]}" stroke="{INK}" stroke-width="3"/>'
+        f'<line x1="165" y1="22" x2="165" y2="10" stroke="{INK}" stroke-width="3"/>'
+        f'<polygon points="165,10 183,14 165,19" fill="{c["accent"]}" stroke="{INK}" stroke-width="3"/>'
+        f'<rect x="84" y="102" width="16" height="18" rx="8" fill="{INK}"/>'
+        f'<rect x="100" y="102" width="16" height="18" rx="8" fill="{INK}"/>'
+        f'<rect x="84" y="70" width="10" height="12" fill="{INK}"/>'
+        f'<rect x="106" y="70" width="10" height="12" fill="{INK}"/>'
+        f'<path d="M86,176 L86,146 Q100,134 114,146 L114,176 Z" fill="{INK}"/>'
+        f'<rect x="32" y="86" width="8" height="14" fill="{INK}"/>'
+        f'<rect x="160" y="86" width="8" height="14" fill="{INK}"/>'
+        + mist
+    )
+
+
+# ── Sun / sunset ──────────────────────────────────────────────────────────
+# Disc + rays + halo. The sunset variant sits low with horizontal
+# glow bands and a horizon line, so a "sunset" shot finally has a
+# sun instead of only a tinted sky gradient.
+
+def paint_sun(params=None) -> str:
+    params = params or {}
+    c = _colours("sun", params)
+    variant = _choice(params, "variant", ("day", "sunset", "red"), "day")
+    glow = _clamp(params.get("glow", 0.55), 0.0, 1.0, 0.55)
+    rays = ""
+    for k in range(12):
+        ang = math.radians(k * 30)
+        x1, y1 = 100 + 58 * math.cos(ang), 100 + 58 * math.sin(ang)
+        x2, y2 = 100 + 78 * math.cos(ang), 100 + 78 * math.sin(ang)
+        rays += (f'<line x1="{x1:.0f}" y1="{y1:.0f}" x2="{x2:.0f}" y2="{y2:.0f}" '
+                 f'stroke="{c["trim"]}" stroke-width="7" stroke-linecap="round"/>')
+    if variant == "sunset":
+        return (
+            f'<ellipse cx="100" cy="128" rx="86" ry="16" fill="{_rgba(c["body"], 0.35)}"/>'
+            f'<ellipse cx="100" cy="140" rx="64" ry="11" fill="{_rgba(c["trim"], 0.55)}"/>'
+            f'<circle cx="100" cy="118" r="46" fill="{c["body"]}" stroke="{INK}" stroke-width="5"/>'
+            f'<ellipse cx="86" cy="106" rx="16" ry="10" fill="{c["accent"]}" fill-opacity="0.85"/>'
+            f'<line x1="20" y1="166" x2="180" y2="166" stroke="{INK}" stroke-width="4"/>'
+            f'<line x1="34" y1="178" x2="166" y2="178" stroke="{c["trim"]}" stroke-width="4" stroke-linecap="round"/>'
+            f'<line x1="20" y1="118" x2="44" y2="118" stroke="{c["trim"]}" stroke-width="6" stroke-linecap="round"/>'
+            f'<line x1="156" y1="118" x2="180" y2="118" stroke="{c["trim"]}" stroke-width="6" stroke-linecap="round"/>'
+        )
+    return (
+        f'<circle cx="100" cy="100" r="82" fill="{_rgba(c["body"], glow * 0.35)}"/>'
+        f'<circle cx="100" cy="100" r="66" fill="{_rgba(c["body"], glow * 0.5)}"/>'
+        + rays +
+        f'<circle cx="100" cy="100" r="48" fill="{c["body"]}" stroke="{INK}" stroke-width="5"/>'
+        f'<ellipse cx="84" cy="86" rx="16" ry="10" fill="{c["accent"]}" fill-opacity="0.9"/>'
+        f'<circle cx="112" cy="112" r="5" fill="{c["accent"]}" fill-opacity="0.8"/>'
+    )
+
+
+# ── Herd ──────────────────────────────────────────────────────────────────
+# Repeated miniature members in a formation. "count" and "formation"
+# are the only parameters; the member shape is shared, so a herd is
+# one mechanism, not one drawing per species.
+
+def _mini_member(cx: float, cy: float, s: float, c: dict, member: str) -> str:
+    if member == "bird":
+        return (
+            f'<path d="M{cx - 24 * s:.0f},{cy} Q{cx},{cy - 16 * s:.0f} {cx},{cy} '
+            f'Q{cx},{cy - 16 * s:.0f} {cx + 24 * s:.0f},{cy}" fill="none" stroke="{INK}" stroke-width="4" stroke-linecap="round"/>'
+            f'<circle cx="{cx:.0f}" cy="{cy + 6 * s:.0f}" r="{4 * s:.0f}" fill="{INK}"/>'
+        )
+    # Dino in profile, facing right: head + eye + crest ride ABOVE
+    # the body line, tail to the left, legs below — so each member
+    # reads on its own even when the herd overlaps slightly.
+    return (
+        f'<g transform="translate({cx:.0f},{cy:.0f}) scale({s:.2f}) translate(-100,-100)">'
+        f'<ellipse cx="94" cy="118" rx="32" ry="22" fill="{c["body"]}" stroke="{INK}" stroke-width="5"/>'
+        f'<polygon points="66,112 40,100 48,124 68,122" fill="{c["body"]}" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+        f'<polygon points="118,104 142,86 148,104 122,110" fill="{c["body"]}" stroke="{INK}" stroke-width="4" stroke-linejoin="round"/>'
+        f'<circle cx="136" cy="94" r="3.5" fill="{INK}"/>'
+        f'<polygon points="98,96 106,78 114,96" fill="{c["accent"]}" stroke="{INK}" stroke-width="3" stroke-linejoin="round"/>'
+        f'<rect x="82" y="136" width="9" height="14" rx="3" fill="{c["trim"]}" stroke="{INK}" stroke-width="3"/>'
+        f'<rect x="102" y="136" width="9" height="14" rx="3" fill="{c["trim"]}" stroke="{INK}" stroke-width="3"/>'
+        f'</g>'
+    )
+
+
+def paint_herd(params=None) -> str:
+    params = params or {}
+    c = _colours("herd", params)
+    member = _choice(params, "member", ("dino", "bird"), "dino")
+    formation = _choice(params, "formation", ("line", "arc", "circle"), "arc")
+    count = int(_clamp(params.get("count", 5), 3, 7, 5))
+    if formation == "line":
+        spots = [(26 + i * (148.0 / max(1, count - 1)), 116.0, 0.62) for i in range(count)]
+    elif formation == "circle":
+        spots = []
+        for i in range(count):
+            ang = math.radians(i * 360.0 / count - 90)
+            spots.append((100 + 62 * math.cos(ang), 108 + 46 * math.sin(ang), 0.55))
+    else:
+        # Two staggered rows: back row smaller and higher, front row
+        # larger and lower, horizontally offset so no member hides
+        # the next one's head. No single giant leader in front.
+        back = (count + 1) // 2
+        front = count - back
+        spots = [(26 + i * (148.0 / max(1, back - 1)), 84.0, 0.56) for i in range(back)]
+        spots += [(40 + i * (120.0 / max(1, front - 1)), 140.0, 0.72) for i in range(front)]
+    ground = (
+        f'<ellipse cx="100" cy="178" rx="88" ry="10" fill="#d6c29f" fill-opacity="0.7"/>'
+        if member == "dino" else ""
+    )
+    members = "".join(_mini_member(x, y, s, c, member) for x, y, s in spots)
+    return ground + members
+
+
+# ── Lake ──────────────────────────────────────────────────────────────────
+# Wide water ellipse with a shore rim, reflection streaks and ripples.
+
+def paint_lake(params=None) -> str:
+    params = params or {}
+    c = _colours("lake", params)
+    return (
+        f'<ellipse cx="100" cy="112" rx="92" ry="52" fill="#d6c29f" stroke="{INK}" stroke-width="5"/>'
+        f'<ellipse cx="100" cy="110" rx="82" ry="44" fill="{c["body"]}" stroke="{INK}" stroke-width="5"/>'
+        f'<ellipse cx="100" cy="118" rx="62" ry="30" fill="{c["trim"]}" fill-opacity="0.35"/>'
+        f'<path d="M52,100 Q100,88 148,100" fill="none" stroke="{c["accent"]}" stroke-width="4" stroke-linecap="round"/>'
+        f'<path d="M66,122 Q100,112 134,122" fill="none" stroke="{c["accent"]}" stroke-width="4" stroke-linecap="round"/>'
+        f'<ellipse cx="70" cy="92" rx="18" ry="6" fill="{c["accent"]}" fill-opacity="0.8"/>'
+        f'<ellipse cx="128" cy="130" rx="14" ry="5" fill="{c["accent"]}" fill-opacity="0.7"/>'
+        f'<path d="M28,84 l-6,-14 M28,84 l2,-16 M28,84 l8,-13" stroke="#15803d" stroke-width="4" stroke-linecap="round"/>'
+        f'<path d="M172,84 l-6,-14 M172,84 l2,-16 M172,84 l8,-13" stroke="#15803d" stroke-width="4" stroke-linecap="round"/>'
+        f'<ellipse cx="142" cy="130" rx="12" ry="5" fill="#15803d" stroke="{INK}" stroke-width="2.5"/>'
+        f'<circle cx="142" cy="126" r="3" fill="#f472b6" stroke="{INK}" stroke-width="2"/>'
+    )
+
+
+# ── Cliff ─────────────────────────────────────────────────────────────────
+# Tall stratified rock mass: strata bands, ledges, cracks, a grassy
+# top and a scree base — a mass, not a single triangle.
+
+def paint_cliff(params=None) -> str:
+    params = params or {}
+    c = _colours("cliff", params)
+    return (
+        f'<polygon points="58,8 150,8 168,60 156,120 172,192 44,192 30,110 44,52" fill="{c["body"]}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+        f'<polygon points="56,16 148,6 154,44 52,44" fill="{c["accent"]}" fill-opacity="0.55" stroke="{INK}" stroke-width="3"/>'
+        f'<path d="M52,44 Q100,34 154,44" fill="none" stroke="{INK}" stroke-width="3"/>'
+        f'<path d="M40,96 Q100,82 158,96" fill="none" stroke="{INK}" stroke-width="3"/>'
+        f'<path d="M38,142 Q100,128 164,142" fill="none" stroke="{INK}" stroke-width="3"/>'
+        f'<polygon points="52,44 96,58 52,72" fill="{c["trim"]}" fill-opacity="0.5"/>'
+        f'<polygon points="148,96 104,110 148,124" fill="{c["trim"]}" fill-opacity="0.5"/>'
+        f'<polyline points="104,52 96,84 108,104 96,132" fill="none" stroke="{INK}" stroke-width="3.5"/>'
+        f'<polyline points="66,110 76,128 70,148" fill="none" stroke="{INK}" stroke-width="3"/>'
+        f'<rect x="44" y="96" width="30" height="8" rx="4" fill="{c["trim"]}" stroke="{INK}" stroke-width="3"/>'
+        f'<rect x="128" y="140" width="30" height="8" rx="4" fill="{c["trim"]}" stroke="{INK}" stroke-width="3"/>'
+        f'<path d="M66,12 l-4,-8 M84,10 l2,-10 M118,9 l-2,-10 M136,10 l4,-8" stroke="{c["accent"]}" stroke-width="5" stroke-linecap="round"/>'
+        f'<polygon points="52,192 66,168 80,192" fill="{c["trim"]}" stroke="{INK}" stroke-width="3" stroke-linejoin="round"/>'
+        f'<polygon points="122,192 136,170 150,192" fill="{c["trim"]}" stroke="{INK}" stroke-width="3" stroke-linejoin="round"/>'
+    )
+
+
+# ── Dispatcher ────────────────────────────────────────────────────────────
+
+_PAINTERS = {
+    "tower": paint_tower,
+    "clock_tower": lambda p=None: paint_tower({**(p or {}), "variant": "clock",
+                                               "palette": (p or {}).get("palette") or "stone"}),
+    "stone_tower": lambda p=None: paint_tower({**(p or {}), "variant": "flat",
+                                               "palette": (p or {}).get("palette") or "stone"}),
+    "cloud_tower": lambda p=None: paint_tower({**(p or {}), "variant": "spire",
+                                               "palette": (p or {}).get("palette") or "cloud"}),
+    "robot": paint_robot,
+    "monster": paint_monster,
+    "bridge": paint_bridge,
+    "stone_bridge": lambda p=None: paint_bridge({**(p or {}), "variant": "stone"}),
+    "wooden_bridge": lambda p=None: paint_bridge({**(p or {}), "variant": "wood"}),
+    "cloud_bridge": lambda p=None: paint_bridge({**(p or {}), "variant": "cloud"}),
+    "castle": paint_castle,
+    "cloud_castle": lambda p=None: paint_castle({**(p or {}), "variant": "cloud"}),
+    "sun": lambda p=None: paint_sun({**(p or {}), "variant": "day"}),
+    "sunset_sun": lambda p=None: paint_sun({**(p or {}), "variant": "sunset",
+                                           "palette": (p or {}).get("palette") or "sunset"}),
+    "herd": paint_herd,
+    "flock": lambda p=None: paint_herd({**(p or {}), "member": "bird",
+                                        "formation": (p or {}).get("formation") or "arc"}),
+    "lake": paint_lake,
+    "cliff": paint_cliff,
+}
+
+PAINTER_CANONICALS = frozenset(_PAINTERS)
+
+
+def paint_object(canonical: str, params=None) -> str:
+    """SVG fragment for one canonical object, or "" when unknown.
+
+    Parameters are validated inside each painter; an unknown
+    canonical or a bad parameter never raises — it draws the
+    family default, or nothing when the family does not exist.
+    """
+    fn = _PAINTERS.get(str(canonical or "").strip().lower())
+    if fn is None:
+        return ""
+    try:
+        return fn(params if isinstance(params, dict) else None)
+    except Exception:
+        return ""

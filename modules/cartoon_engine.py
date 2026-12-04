@@ -12,6 +12,7 @@ Upgraded visual richness & unified pipeline:
 import logging
 import math
 import re
+import threading
 from pathlib import Path
 from typing import Optional, Union
 
@@ -221,6 +222,20 @@ def actor_stage_bbox(scene: dict, t: float = 0.75, dur: float = 1.5,
 _HERO_OWNS_FRAME = frozenset({"captain_face", "glowing_eyes", "monster_silhouettes"})
 _SUBJECT_FRAMINGS = frozenset({"closeup", "macro", "silhouette", "top_down", "low_angle"})
 
+# ── Stream A (until-clean): per-frame hysteresis state ───────────────────
+# The per-frame (ctx) solver path is called once per rendered frame.
+# Its decision must NOT flip discretely as the camera zoom crosses an
+# overlap threshold (the F2 S10 hard scale pop). The hold/blend state
+# lives in a threading.local keyed by a shot fingerprint — never on
+# the scene dict (the render kit re-dumps scene dicts into episode.json
+# and reports any unexpected key; the renderer renders each segment on
+# one worker thread, sequentially, so thread-local state is exactly
+# per-shot state). A fingerprint change, a time rewind, or a missing
+# state all reset to the fresh decision. The design-time (ctx=None)
+# path is pure and never touches this state.
+_HYST = threading.local()
+_HYST_BLEND_DUR = 0.25  # seconds to glide between decisions (smoothstep)
+
 
 def _bbox_overlap_area(a: tuple[float, float, float, float],
                        b: tuple[float, float, float, float]) -> float:
@@ -281,6 +296,13 @@ def post_crop_state(scene: dict, t: float, dur: float = 1.5,
     _t, (_ax, _ay), _ss, _face = _design_sample(scene, _prog, dur, _W, _H)
     if edge_x is not None:
         _ax = edge_x
+    # Stream A (until-clean): the face the camera locks on follows the
+    # DECIDED scale (render_unified_2d_frame recomputes the face after
+    # applying actor_mult), so the design face here is scaled by
+    # ``mult`` too. With mult=1.0/edge=None this is identical to the
+    # design-sample face; with a shrink it stops the probe window
+    # from sitting 187*ss*(1-mult) too high.
+    _face = (_ax * _W, _ay * _H - 187.0 * _ss * float(mult) * (_W / 1080.0))
     _win = compute_crop_window(_W, _H, shot_type, camera_motion, t, dur,
                                (_ax, _ay), _face, _ss * mult, True, tr_in, tr_out)
     win_box = (_win[0], _win[1], _win[0] + _win[2], _win[1] + _win[3])
@@ -389,12 +411,20 @@ def resolve_hero_actor_adjustment(
                     _ss * _m, _W, _H)[:2]
             except Exception:
                 return _fb
-        return _fb
+        # Design mode: the face follows the CANDIDATE scale _m (the
+        # render path recomputes the face after applying actor_mult,
+        # and the JS computeFaceAnchor does the same). The old code
+        # returned the unshrunk design face, so a shrink candidate
+        # was scored against a crop window locked 187*ss*(1-m) too
+        # high — a shrink that dragged the real window onto the hero
+        # scored as harmless.
+        return (_ax * _W, _ay * _H - 187.0 * _ss * _m * _kx)
 
     def _sample_state(_t: float, _ax: float, _ay: float, _ss: float,
                       _face: tuple, _m: float) -> tuple:
+        _face_used = _face_for(_ax, _ay, _ss, _m, _t, _face)
         _win = compute_crop_window(_W, _H, shot_type, camera_motion, _t, _dur,
-                                   (_ax, _ay), _face_for(_ax, _ay, _ss, _m, _t, _face),
+                                   (_ax, _ay), _face_used,
                                    _ss * _m, True, tr_in, tr_out)
         _win_box = (_win[0], _win[1], _win[0] + _win[2], _win[1] + _win[3])
         _ab = actor_box_from_xy(_ax * _W, _ay * _H, (_W / 1080.0) * _ss * _m, anim, core=True)
@@ -402,7 +432,10 @@ def resolve_hero_actor_adjustment(
         _ab_vis = _bbox_intersect(_ab, _win_box)
         _ov = _bbox_overlap_area(_hb_vis, _ab_vis)
         _fill = max(0.0, _hb_vis[2] - _hb_vis[0]) / max(_win[2], 1.0)
-        return _win_box, _ab, _hb_vis, _ov, _fill
+        # Stream A: also return the crop zoom and the face actually
+        # used, so the search's head guard and dive exemption judge
+        # the same window the camera will crop.
+        return _win_box, _ab, _hb_vis, _ov, _fill, _win[4], _face_used
 
     _best = None
     _sample_states = []
@@ -414,7 +447,7 @@ def resolve_hero_actor_adjustment(
             _best = (_key, _t, _ax, _ay, _ss, _face, _st)
     assert _best is not None
     (_key, _t, _ax, _ay, _ss, _face, _st) = _best
-    _win_box, _ab, _hb_vis, _ov, _fill = _st
+    _win_box, _ab, _hb_vis, _ov, _fill, _zoom_best, _face_best = _st
     _actor_area = max(1.0, (_ab[2] - _ab[0]) * (_ab[3] - _ab[1]))
     _mult = 1.0
     _edge: Optional[float] = None
@@ -434,7 +467,7 @@ def resolve_hero_actor_adjustment(
     _is_ots = shot_type == "over_the_shoulder"
 
     def _aov_of(_st):
-        _wb, _ab2, _hbv2, _ov2, _fl2 = _st
+        _wb, _ab2, _hbv2, _ov2, _fl2, _zm2, _fc2 = _st
         _ah = max(1.0, (_hbv2[2] - _hbv2[0]) * max(0.0, _hbv2[3] - _hbv2[1]))
         _aav = max(1.0, _bbox_overlap_area(_ab2, _wb))
         _allow = 0.05 * _aav
@@ -455,7 +488,7 @@ def resolve_hero_actor_adjustment(
         # the old trigger: enforcing the sliver on one fixed pose
         # measurably harms other frames (see _search_actor_decision).
         for (_tt, _axx, _ayy, _sss, _ff, _stt) in _sample_states:
-            _wb2, _ab2, _hbv2, _ov2, _fl2 = _stt
+            _wb2, _ab2, _hbv2, _ov2, _fl2, _zm2, _fc2 = _stt
             _a2 = max(1.0, (_ab2[2] - _ab2[0]) * (_ab2[3] - _ab2[1]))
             _hw2 = max(0.0, _hbv2[2] - _hbv2[0])
             _ha2 = max(1.0, _hw2 * max(0.0, _hbv2[3] - _hbv2[1]))
@@ -464,42 +497,239 @@ def resolve_hero_actor_adjustment(
                     and _vis2 >= 0.85 and _aov_of(_stt) > 1.0):
                 _needs_search = True
                 break
+    # Stream A (until-clean): one evaluator shared by the search and
+    # the hysteresis hold-check. A candidate is judged by the window
+    # IT produces (face + head clamp follow the candidate scale and
+    # edge), at every sample — never by a window computed for a
+    # different pose.
+    def _eval_sample(_sample, _m, _edge_ax):
+        _st_t, _st_ax, _st_ay, _st_ss, _st_face = _sample
+        _wb, _abx, _hbv, _ovx, _flx, _zmx, _fcx = _sample_state(
+            _st_t, _edge_ax, _st_ay, _st_ss, _st_face, _m)
+        _visx = max(0.0, _hbv[2] - _hbv[0]) / _hero_w_full
+        _hareax = max(1.0, (_hbv[2] - _hbv[0]) * max(0.0, _hbv[3] - _hbv[1]))
+        _occx = _ovx / _hareax
+        _aareax = max(1.0, (_abx[2] - _abx[0]) * (_abx[3] - _abx[1]))
+        _avisx = _bbox_overlap_area(_abx, _wb) / _aareax
+        _aarea_vis = max(1.0, _bbox_overlap_area(_abx, _wb))
+        _allowx = 0.05 * _aarea_vis
+        if _is_ots:
+            _allowx = max(_allowx, 0.35 * min(_hareax, _aarea_vis))
+        _aovx = _ovx / _allowx
+        # Dual head model: the face-anchor circle (the pose-offset
+        # head the camera focuses on) AND the hips-centred box the
+        # fix-6 harness measures (head directly above the hips, no
+        # pose offset). A pose offset (idle_breathe lean/rotation)
+        # can push the face circle inside the window while the
+        # hips-centred head is half cut at the frame edge (OTS at
+        # edge 0.0 scored head_vis 0.500). Both must lie fully
+        # inside the window.
+        _kx2 = _W / 1080.0
+        _hrx = 59.0 * _kx2 * _st_ss * _m * 1.15 + 0.02 * _W
+        _fx2, _fy2 = _fcx
+        _narrow = (_wb[2] - _wb[0] < 2.0 * _hrx or _wb[3] - _wb[1] < 2.0 * _hrx)
+        _head_ok = (_fx2 - _hrx >= _wb[0] - 1.0 and _fx2 + _hrx <= _wb[2] + 1.0
+                    and _fy2 - _hrx >= _wb[1] - 1.0 and _fy2 + _hrx <= _wb[3] + 1.0)
+        if not _head_ok and _narrow:
+            _head_ok = _wb[0] <= _fx2 <= _wb[2] and _wb[1] <= _fy2 <= _wb[3]
+        _hx2 = _edge_ax * _W
+        _hy2 = _st_ay * _H - 187.0 * _st_ss * _m * _kx2
+        _hips_ok = (_hx2 - _hrx >= _wb[0] - 1.0 and _hx2 + _hrx <= _wb[2] + 1.0
+                    and _hy2 - _hrx >= _wb[1] - 1.0 and _hy2 + _hrx <= _wb[3] + 1.0)
+        if not _hips_ok and _narrow:
+            _hips_ok = _wb[0] <= _hx2 <= _wb[2] and _wb[1] <= _hy2 <= _wb[3]
+        _head_ok = _head_ok and _hips_ok
+        return {"vis": _visx, "occ": _occx, "avis": _avisx, "aov": _aovx,
+                "head_ok": _head_ok, "zoom": _zmx, "win_box": _wb, "hb_vis": _hbv}
+
+    _samples_all = [(_tt, _axx, _ayy, _sss, _ff)
+                    for (_tt, _axx, _ayy, _sss, _ff, _stt) in _sample_states]
+    _primary = (_t, _ax, _ay, _ss, _face)
     if _needs_search:
         _mult, _edge = _search_actor_decision(
-            _sample_state, _t, _ax, _ay, _ss, _face, hero_box, _W, _H,
-            _win_box, _hb_vis, _budget, _is_ots, bool(ctx))
+            _eval_sample, _primary, _samples_all, hero_box, _W, _H,
+            _budget, _is_ots, bool(ctx))
+    if ctx:
+        _mult, _edge = _apply_solver_hysteresis(
+            scene, _dur, _W, _H, _t, _ax, _mult, _edge,
+            _samples_all[0] if _samples_all else _primary,
+            _eval_sample, _budget, _is_ots, bool(ctx))
 
     return False, _mult, _edge
 
 
-def _search_actor_decision(_sample_state, _t, _ax, _ay, _ss, _face,
-                           hero_box, _W, _H, _win_box, _hb_vis,
+def _solver_fingerprint(scene: dict, dur: float, W: int, H: int) -> tuple:
+    """Identity of one shot for the per-frame hysteresis state."""
+    intent = scene.get("shot_intent") if isinstance(scene.get("shot_intent"), dict) else {}
+    return (
+        str(scene.get("shot_type") or ""), str(scene.get("camera_motion") or ""),
+        str(scene.get("transition_in") or ""), str(scene.get("transition_out") or ""),
+        str(intent.get("hero_prop") or ""), str(intent.get("framing") or ""),
+        str(intent.get("subject") or ""), str(scene.get("world_theme") or ""),
+        str(scene.get("stickman_anim") or ""), str(scene.get("stickman_x")),
+        str(scene.get("stickman_y")), str(scene.get("stickman_end_x")),
+        str(scene.get("stickman_end_y")), str(scene.get("stickman_scale")),
+        str(scene.get("scale_mode") or ""), float(dur), int(W), int(H),
+    )
+
+
+def _apply_solver_hysteresis(scene, dur, W, H, t, ax, fresh_mult, fresh_edge,
+                             current_sample, eval_sample, budget, is_ots,
+                             enforce_sliver):
+    """Hold/blend per-frame decisions so the actor never pops.
+
+    The fresh decision is returned as-is on the first frame of a
+    shot (or after a fingerprint change / time rewind). Afterwards
+    the held decision is kept unless the fresh one beats it by a
+    clear margin on a single cost (visibility shortfall dominates,
+    then occlusion excess, then occlusion level — a held pose that
+    crops the hero loses to one that keeps it whole). A switch
+    glides over 0.25s (smoothstep) instead of jumping.
+    State is thread-local and fingerprint-guarded; the scene dict
+    is never mutated (its dicts are re-dumped into episode.json).
+    """
+    _fp = _solver_fingerprint(scene, dur, W, H)
+    _st = getattr(_HYST, "state", None)
+    _fresh_edge = float(fresh_edge) if fresh_edge is not None else float(ax)
+    if _st is None or _st.get("fp") != _fp or float(t) < float(_st.get("last_t", 0.0)) - 1e-6:
+        _st = {"fp": _fp, "last_t": float(t), "held_mult": float(fresh_mult),
+               "held_edge": _fresh_edge, "blend": None}
+        _HYST.state = _st
+        return float(fresh_mult), (fresh_edge if fresh_edge is not None else None)
+
+    def _norm(_m, _e):
+        if abs(float(_m) - 1.0) < 0.005 and abs(float(_e) - float(ax)) < 0.005:
+            return 1.0, None
+        return float(_m), round(float(_e), 3)
+
+    def _cost(_mt):
+        # One scalar for hold-vs-switch among SOFT differences
+        # (occlusion level, sliver cover): hero visibility shortfall,
+        # occlusion excess, actor-in-frame shortfall and head
+        # violations are hard terms and are compared separately in
+        # _switch below — a soft term (the sliver term, capped at
+        # 0.5) must never veto a hard-bar recovery, e.g. a fresh
+        # full-size pose with a large sliver cover losing to a held
+        # pose that crops 7% of the hero.
+        _c = 0.0
+        if not _mt["head_ok"]:
+            _c += 5.0
+        if _mt["zoom"] <= 2.2:
+            _c += 10.0 * max(0.0, 0.95 - _mt["vis"])
+        _c += 3.0 * max(0.0, _mt["occ"] - budget)
+        _c += 0.3 * _mt["occ"]
+        _c += 2.0 * max(0.0, 0.30 - _mt["avis"])
+        if enforce_sliver:
+            _c += min(0.5, 0.05 * max(0.0, _mt["aov"] - 1.0))
+        return _c
+
+    def _hard_terms(_mt):
+        # (head violation, vis shortfall, occ excess, avis shortfall)
+        _vshort = (max(0.0, 0.95 - _mt["vis"])
+                   if _mt["zoom"] <= 2.2 else 0.0)
+        return (0 if _mt["head_ok"] else 1, _vshort,
+                max(0.0, _mt["occ"] - budget), max(0.0, 0.30 - _mt["avis"]))
+
+    _prev_t = float(_st.get("last_t", t))
+    _st["last_t"] = float(t)
+    _held_m, _held_e = float(_st["held_mult"]), float(_st["held_edge"])
+    # Evaluate held vs fresh at the current frame only.
+    try:
+        _mt_held = eval_sample(current_sample, _held_m, _held_e)
+        _mt_fresh = eval_sample(current_sample, float(fresh_mult), _fresh_edge)
+    except Exception:
+        return _norm(_held_m, _held_e)
+    _hh, _hf = _hard_terms(_mt_held), _hard_terms(_mt_fresh)
+    # Switch when the fresh pose is clearly better on the scalar
+    # cost OR when it recovers any hard bar the held pose violates
+    # (head, visibility, occlusion budget, actor-in-frame): a hard
+    # recovery always justifies leaving the held pose, whatever the
+    # soft sliver term says. The snap block below then applies it
+    # immediately instead of gliding through the violation.
+    _switch = (_cost(_mt_fresh) < _cost(_mt_held) - 0.05
+               or _hf[0] < _hh[0]
+               or (_hf[1] == 0.0 and _hh[1] > 0.0)
+               or _hf[1] < _hh[1] - 0.005
+               or (_hf[2] == 0.0 and _hh[2] > 0.0)
+               or _hf[2] < _hh[2] - 0.01
+               or (_hf[3] == 0.0 and _hh[3] > 0.0)
+               or _hf[3] < _hh[3] - 0.02)
+
+    def _hard(_mt):
+        return (not _mt["head_ok"] or _mt["occ"] > budget
+                or _mt["avis"] < 0.30
+                or (_mt["zoom"] <= 2.2 and _mt["vis"] < 0.95))
+
+    if _switch and _hard(_mt_held) and float(t) - _prev_t > _HYST_BLEND_DUR:
+        # Snap, don't glide — but ONLY for a coarse caller (gap
+        # since the last frame longer than the blend itself, e.g.
+        # the 0.75s-spaced harness grid): no intermediate frames
+        # exist to show a glide, and a coarse caller samples the
+        # blend start — i.e. the violating pose itself. A fine
+        # caller (the renderer, dt~=1/30s) always glides instead:
+        # the switch already fired at the marginal crossing, so
+        # the actor is most of the way there by the time the
+        # violation is deep, and a snap would be a visible pop.
+        _st["held_mult"], _st["held_edge"] = float(fresh_mult), _fresh_edge
+        _st["blend"] = None
+        _st["blend_current"] = (float(fresh_mult), _fresh_edge)
+        return _norm(float(fresh_mult), _fresh_edge)
+    if _switch and (abs(float(fresh_mult) - _held_m) > 0.005
+                    or abs(_fresh_edge - _held_e) > 0.005):
+        # Blend from the last RETURNED value (mid-blend restarts
+        # from where the actor actually is, never from a stale pose).
+        _from = _st.get("blend_current", (_held_m, _held_e))
+        _st["blend"] = {"from": _from, "to": (float(fresh_mult), _fresh_edge),
+                        "t0": float(t)}
+        _st["held_mult"], _st["held_edge"] = float(fresh_mult), _fresh_edge
+    if _st.get("blend") is not None:
+        _bl = _st["blend"]
+        _u = (float(t) - _bl["t0"]) / _HYST_BLEND_DUR
+        if _u >= 1.0:
+            _st["blend"] = None
+            _st["blend_current"] = _bl["to"]
+            return _norm(_bl["to"][0], _bl["to"][1])
+        _u = _u * _u * (3.0 - 2.0 * _u)  # smoothstep
+        _m = _bl["from"][0] + (_bl["to"][0] - _bl["from"][0]) * _u
+        _e = _bl["from"][1] + (_bl["to"][1] - _bl["from"][1]) * _u
+        _st["blend_current"] = (_m, _e)
+        return _norm(_m, _e)
+    _st["blend_current"] = (_held_m, _held_e)
+    return _norm(_held_m, _held_e)
+
+
+def _search_actor_decision(_eval_sample, _primary, _samples, hero_box, _W, _H,
                            _budget, _is_ots, _enforce_sliver):
     """Grid-search (mult, edge_x) for the least-occluding actor pose.
 
     Pure bbox geometry in post-crop space: every candidate is scored
-    by re-evaluating the real crop window (compute_crop_window via
-    _sample_state) at the decision sample, so a shrink that drags
-    the focus and crops the hero scores badly instead of being
-    silently reverted to full occlusion. Candidates span shrink
+    by re-evaluating the real crop window (compute_crop_window, via
+    ``_eval_sample``) with the candidate's own scale/edge — a shrink
+    that drags the focus and crops the hero scores badly instead of
+    being silently reverted to full occlusion. Candidates span shrink
     factors down to the existing 0.45 floor (unchanged) and edge
     positions derived from the crop window and the hero bbox — no
-    framing/hero-name rules. The winner must keep >=85% of the
-    hero's full width visible and >=30% of the actor core box in
-    frame (an OTS foreground actor legitimately extends past the
-    crop, so the box fraction is a low floor — the head itself is
-    kept in frame by compute_crop_window's head-safety clamp) and
-    stay within the occlusion budget on the hero's visible bbox. A
-    candidate whose head circle is less than 70% inside the crop
-    window is never chosen: the box fraction alone would allow a
-    full-size actor parked at the frame edge with half its face cut
-    off (the F1 S01 wide shot did exactly that before this guard).
-    Among winners the largest actor scale wins, then the smallest
-    shift, then the least occlusion, so the solver intervenes as
-    little as the budget allows. When no candidate meets all guards,
-    the best effort (least budget violation, then most hero visible,
-    then least occlusion) is returned if it strictly improves on
-    the unadjusted pose, else (1.0, None).
+    framing/hero-name rules.
+
+    Stream A (until-clean): a candidate must be feasible at EVERY
+    sample of the shot (the design-time grid, or the single frame on
+    the per-frame path), not just at the worst-overlap sample. The
+    old single-sample search chose poses that were feasible at the
+    widest frame and cropped 6-24% of the hero at full zoom, because
+    the decision itself moves the crop window (head-safety clamp +
+    focus follow the actor). Feasibility at every sample is the
+    PARTIAL bar: hero width >=95% visible (except dive-zoom samples,
+    where the camera is inside the actor by design), occlusion within
+    budget, >=30% of the actor core box in frame, and the head
+    circle FULLY inside the crop window (the old 70%-of-head-square
+    guard still allowed a quarter of the head to be cut at the
+    frame edge — the F1/F2 S10 regressions). Among feasible
+    candidates the worst-sample occlusion decides, then the largest
+    actor scale, then the smallest shift, so the solver intervenes
+    as little as the budget allows. When no candidate is feasible
+    everywhere, the best effort maximises the worst-sample hero
+    visibility, then minimises the worst-sample occlusion, and is
+    returned only if it strictly improves on the unadjusted pose.
 
     Sliver (_enforce_sliver, per-frame ctx path only): the winner
     must ALSO leave only a sliver of the actor itself covered by
@@ -514,33 +744,20 @@ def _search_actor_decision(_sample_state, _t, _ax, _ay, _ss, _face,
     mid-shot vis shortfalls). The per-frame path sees the exact
     frame geometry, so it enforces the sliver there; the design
     path keeps the budget-only rule that the canonical grid pins.
+
+    Cost: candidates are first scored at the primary (worst-overlap)
+    sample; only the best 48 survive to full-grid evaluation on the
+    multi-sample path (the single-sample path evaluates all of
+    them, as before). The 48-cap is a pure compute bound — the
+    primary sample is the hardest frame, so a candidate that is
+    mediocre there cannot win the worst-sample scoring.
     """
+    _t, _ax, _ay, _ss, _face = _primary
     _hero_w_full = max(1.0, hero_box[2] - hero_box[0])
     _full_w = (_W / 1080.0) * _ss * (_ACTOR_CORE_BOX[2] - _ACTOR_CORE_BOX[0])
-
-    def _metrics(_m, _edge_ax):
-        _wb, _ab, _hbv, _ov, _fill = _sample_state(_t, _edge_ax, _ay, _ss, _face, _m)
-        _vis = max(0.0, _hbv[2] - _hbv[0]) / _hero_w_full
-        _harea = max(1.0, (_hbv[2] - _hbv[0]) * max(0.0, _hbv[3] - _hbv[1]))
-        _occ = _ov / _harea
-        _aarea = max(1.0, (_ab[2] - _ab[0]) * (_ab[3] - _ab[1]))
-        _avis = _bbox_overlap_area(_ab, _wb) / _aarea
-        _aarea_vis = max(1.0, _bbox_overlap_area(_ab, _wb))
-        _allow = 0.05 * _aarea_vis
-        if _is_ots:
-            _allow = max(_allow, 0.35 * min(_harea, _aarea_vis))
-        _aov = _ov / _allow
-        # Head guard: head centre follows the design face formula
-        # (hip x, 187px above the hip, scaled), head radius as in
-        # compute_crop_window's head-safety clamp. The guard is the
-        # head circle bbox's fraction inside the crop window.
-        _kx = _W / 1080.0
-        _fx = _edge_ax * _W
-        _fy = _ay * _H - 187.0 * _ss * _m * _kx
-        _hr = 59.0 * _kx * _ss * _m * 1.15 + 0.02 * _W
-        _head = (_fx - _hr, _fy - _hr, _fx + _hr, _fy + _hr)
-        _hvis = _bbox_overlap_area(_head, _wb) / max(1.0, (2 * _hr) ** 2)
-        return _vis, _occ, _avis, _hvis, _aov
+    _prim_mt = _eval_sample(_primary, 1.0, _ax)
+    _win_box = _prim_mt["win_box"]
+    _hb_vis = _prim_mt["hb_vis"]
 
     _targets = set()
     _win_w = max(1.0, _win_box[2] - _win_box[0])
@@ -563,44 +780,104 @@ def _search_actor_decision(_sample_state, _t, _ax, _ay, _ss, _face,
         for _c in _cands:
             _c = min(1.0, max(0.0, float(_c)))
             _targets.add((_m, round(_c, 3)))
-    _base_vis, _base_occ, _base_avis, _base_hvis, _base_aov = _metrics(1.0, _ax)
+
+    def _all_metrics(_m, _e_ax):
+        return [_eval_sample(_s, _m, _e_ax) for _s in _samples]
+
+    def _worst(_mts):
+        _worst_occ = max(_mt["occ"] for _mt in _mts)
+        _min_vis = min(_mt["vis"] for _mt in _mts)
+        _min_avis = min(_mt["avis"] for _mt in _mts)
+        _head_all = all(_mt["head_ok"] for _mt in _mts)
+        _worst_aov = max(_mt["aov"] for _mt in _mts)
+        return _worst_occ, _min_vis, _min_avis, _head_all, _worst_aov
+
+    def _feasible(_mts):
+        _wocc, _mvis, _mavis, _head_all, _waov = _worst(_mts)
+        if not _head_all or _mavis < 0.30 or _wocc > _budget:
+            return False
+        for _mt in _mts:
+            if _mt["zoom"] <= 2.2 and _mt["vis"] < 0.95:
+                return False
+        if _enforce_sliver and _waov > 1.0:
+            return False
+        return True
+
+    _base_mts = _all_metrics(1.0, _ax)
+    _base_wocc, _base_mvis, _base_mavis, _base_head, _base_waov = _worst(_base_mts)
+
+    # Stage 1 (multi-sample only): score at the primary sample, keep
+    # the best 48 plus the unadjusted pose. The head guard and the
+    # actor-in-frame floor already apply here, at the old 85%
+    # visibility bar — the strict 95% bar is a stage-2, all-sample
+    # rule, so a candidate that is merely tight at one sample is
+    # never pruned before the full evaluation.
+    _stage1 = []
+    for _m, _e_ax in sorted(_targets):
+        _mt = _eval_sample(_primary, _m, _e_ax)
+        if not _mt["head_ok"] or _mt["avis"] < 0.30 or _mt["vis"] < 0.85:
+            continue
+        _key1 = (max(0.0, _mt["occ"] - _budget), -_m, abs(_e_ax - _ax), _mt["occ"])
+        _stage1.append((_key1, _m, _e_ax))
+    _stage1.sort(key=lambda _r: _r[0])
+    if len(_samples) > 1:
+        _kept = {(1.0, round(_ax, 3))}
+        for _k1, _m1, _e1 in _stage1[:48]:
+            _kept.add((_m1, _e1))
+        _candidates = sorted(_kept)
+    else:
+        _candidates = sorted(_targets)
+
     _best_feasible = None
     _best_budget = None
     _best_effort = None
-    for _m, _e_ax in sorted(_targets):
-        _vis, _occ, _avis, _hvis, _aov = _metrics(_m, _e_ax)
+    for _m, _e_ax in _candidates:
+        _mts = _all_metrics(_m, _e_ax)
+        _wocc, _mvis, _mavis, _head_all, _waov = _worst(_mts)
         _shift = abs(_e_ax - _ax)
-        if _hvis < 0.70:
-            continue
-        _sliver_ok = (not _enforce_sliver) or _aov <= 1.0
-        if _vis >= 0.85 and _avis >= 0.30 and _occ <= _budget and _sliver_ok:
-            _key = (max(0.0, _occ - _budget), -_m, _shift, _occ)
+        # Visibility shortfall below the 95% bar (dive-zoom samples
+        # exempt, as in _feasible): a candidate that keeps the hero
+        # fully visible must beat one that crops it, even at a
+        # larger scale — the old key ranked -m before vis and chose
+        # (1.0, 0.92) at vis 0.94 over (0.7, 0.76) at vis 1.00.
+        _vshort = max((max(0.0, 0.95 - _mt["vis"]) for _mt in _mts
+                       if _mt["zoom"] <= 2.2), default=0.0)
+        if _feasible(_mts):
+            _key = (max(0.0, _wocc - _budget), -_m, _shift, _wocc)
             if _best_feasible is None or _key < _best_feasible[0]:
-                _best_feasible = (_key, _m, _e_ax, _vis, _occ, _aov)
-        if _vis >= 0.85 and _avis >= 0.30:
+                _best_feasible = (_key, _m, _e_ax, _mvis, _wocc, _waov)
+        if _head_all and _mvis >= 0.85 and _mavis >= 0.30:
             # Budget-feasible fallback (sliver mode only): when no
             # pose clears the sliver, take the best budget-compliant
             # pose instead of sacrificing occlusion/visibility for
-            # actor-cover in the best-effort tier below.
-            _key = (max(0.0, _occ - _budget), -_m, _shift, _occ)
+            # actor-cover in the best-effort tier below. The head
+            # guard is hard in every tier: a head-clipped pose must
+            # never win a fallback just because its occlusion is low
+            # (OTS giant: (0.55, 0.0) at occ 0.175 beat every
+            # head-safe pose while cutting half the head off).
+            _key = (max(0.0, _wocc - _budget), _vshort, -_m, _shift, _wocc)
             if _best_budget is None or _key < _best_budget[0]:
-                _best_budget = (_key, _m, _e_ax, _vis, _occ, _aov)
+                _best_budget = (_key, _m, _e_ax, _mvis, _wocc, _waov)
         if _enforce_sliver:
-            _ekey = (max(0.0, _occ - _budget), -_vis, _occ, _aov, -_m, _shift)
+            _ekey = (max(0.0, _wocc - _budget), -_mvis, _wocc, _waov, -_m, _shift)
         else:
-            _ekey = (-_vis, _occ, -_m, _shift)
+            _ekey = (-_mvis, _wocc, -_m, _shift)
+        # Best effort still prefers a head-safe pose over any
+        # head-clipped one, whatever its visibility/occlusion key;
+        # only when NO candidate keeps the head in frame does the
+        # old key decide among head-clipped poses.
+        _ekey = (0 if _head_all else 1,) + _ekey
         if _best_effort is None or _ekey < _best_effort[0]:
-            _best_effort = (_ekey, _m, _e_ax, _vis, _occ, _aov)
+            _best_effort = (_ekey, _m, _e_ax, _mvis, _wocc, _waov)
     _chosen = _best_feasible or _best_budget or _best_effort
-    if _chosen is None:
-        return 1.0, None
-    _, _m, _e_ax, _vis, _occ, _aov = _chosen
+    _, _m, _e_ax, _mvis, _wocc, _waov = _chosen
     if _m == 1.0 and abs(_e_ax - _ax) < 0.005:
         return 1.0, None
-    if (_occ < _base_occ - 0.02 or _vis > _base_vis + 0.02
-            or (_enforce_sliver and _aov < _base_aov - 0.02)):
+    if (_wocc < _base_wocc - 0.02 or _mvis > _base_mvis + 0.02
+            or (_enforce_sliver and _waov < _base_waov - 0.02)):
         return _m, _e_ax
     return 1.0, None
+
 
 WORLD_PHYSICS = {
     "normal": "Trọng lực chuẩn",
@@ -2973,25 +3250,6 @@ def render_unified_2d_frame(
         else:
             facing = str((character_cfg or {}).get("facing") or "front").lower()
 
-    # Stream C: hero/actor layout from post-crop bboxes.
-    # Stream C (fix-6): the decision is SHOT-STABLE — it is taken
-    # once from the design-time sample grid (ctx=None), never from
-    # the live frame. The old per-frame ctx made the worst-sample
-    # evaluation follow the current camera zoom, so the scale
-    # multiplier / edge position could flip discretely mid-shot
-    # (the F2 S10 hard scale pop) as the zoom crossed an overlap
-    # threshold. The grid already mirrors the render-time anchor
-    # interpolation and face anchor, and decides from the worst
-    # sample over the whole shot, so one decision holds for every
-    # frame. The ctx path of the solver is kept for probes. The
-    # solver itself is Stream A's grid search (occlusion budgets),
-    # evaluated on this same design grid.
-    hide_actor, actor_mult, actor_edge_x = resolve_hero_actor_adjustment(scene)
-    if actor_edge_x is not None and not has_fg_lock:
-        sx = actor_edge_x
-    if actor_mult != 1.0:
-        s_scale *= actor_mult
-
     eff_t = (dur * 0.35) if (cam_motion == "freeze_punch" and 0.35 <= prog <= 0.55) else t
 
     cam_dx_norm = 0.0
@@ -3004,9 +3262,8 @@ def render_unified_2d_frame(
 
     # 2.5D Auto-Grounding: snap standing actor cleanly onto floor_y of
     # stage profile. Runs before the stage render so the drawn actor
-    # sits on the floor. The shot-stable layout decision above is
-    # design-time and does not depend on this snap; the solver's ctx
-    # path (probes) takes its own explicit values.
+    # sits on the floor. The solver below sees the snapped anchor via
+    # its ctx, so its crop-window evaluation matches the camera's.
     stage_prof = WORLD_STAGE_PROFILES.get(theme)
     if (
         stage_prof
@@ -3017,6 +3274,34 @@ def render_unified_2d_frame(
     ):
         tgt_sy = max(0.56, stage_prof["floor_y"] - 0.16 * s_scale)
         sy = sy * 0.35 + tgt_sy * 0.65
+
+    # Stream A (until-clean): hero/actor layout from post-crop
+    # bboxes, decided per frame with zoom-aware hysteresis. The ctx
+    # carries this frame's exact anchor/face/scale (after every
+    # shot-type override and the grounding snap above), so the
+    # solver judges the window the camera will actually crop. The
+    # edge position is applied AFTER all anchor overrides — the old
+    # order applied it before them, so the over_the_shoulder
+    # (0.28, 0.84) override silently discarded every OTS edge
+    # decision (the JS preview already applied the edge last).
+    # The solver's hysteresis (thread-local, fingerprint-guarded)
+    # holds a decision across frames unless a new one beats it by
+    # >=5pp of hero occlusion, and glides 0.25s on a switch, so the
+    # per-frame decision cannot pop like the old F2 S10 flip. The
+    # ctx=None design-time grid is unchanged and stays the probe
+    # path; the face is recomputed after the decision below, as
+    # before.
+    _face_pre = _compute_face_anchor(anim, eff_t, (sx, sy), s_scale,
+                                     canvas_size[0], canvas_size[1])
+    _solver_ctx = {"t": t, "dur": dur, "actor_xy": (sx, sy),
+                   "face_xy": (_face_pre[0], _face_pre[1]),
+                   "s_scale": s_scale, "stage_size": canvas_size,
+                   "anim": anim, "eff_t": eff_t}
+    hide_actor, actor_mult, actor_edge_x = resolve_hero_actor_adjustment(scene, ctx=_solver_ctx)
+    if actor_edge_x is not None and not has_fg_lock:
+        sx = actor_edge_x
+    if actor_mult != 1.0:
+        s_scale *= actor_mult
 
     stage = render_bg_layer(
         scene, eff_t, dur, canvas_size, bg_image=bg_image, project_dir=project_dir,

@@ -515,6 +515,18 @@ _MOTION_CUES: dict[str, tuple[str, ...]] = {
                 "run rẩy", "rùng mình", "shaking with fear",
                 "trembling with fear"),
 }
+# "flying <debris>" / "<debris> flying": the environment moves, not
+# the character. Debris nouns are a closed, general class (matter
+# thrown by a collapse/explosion/storm), not topic keywords.
+_DEBRIS_FLYING_RE = re.compile(
+    r"\bflying\s+(dust|debris|branches?|leaves?|sparks?|ash|embers?|smoke|"
+    r"sand|stones?|rocks?|dirt|shards?|petals?|papers?|snow|rain|mud|"
+    r"feathers?|fragments?|rubble)\b"
+    r"|\b(dust|debris|branches?|leaves?|sparks?|ash|embers?|smoke|"
+    r"sand|stones?|rocks?|dirt|shards?|petals?|papers?|snow|rain|mud|"
+    r"feathers?|fragments?|rubble)\s+flying\b",
+    flags=re.IGNORECASE,
+)
 # Specificity order: a falling beat must win over a walking mention.
 _MOTION_ORDER = ("fall", "fly", "float", "run", "walk", "sit", "kneel", "lie", "stand_still", "tremble")
 
@@ -559,9 +571,17 @@ def _script_motions(text: str) -> list[str]:
     A beat can narrate a sequence ("walks to the cliff and falls"), so
     only the most specific motion counts: checking every mentioned verb
     would convict the correct anim for the beat's climax.
+
+    Subject guard (same family as the "night falls" exclusion in the
+    cue list): "flying" that modifies debris ("flying dust",
+    "debris flying") describes the environment, not the character,
+    and must not convict a shielding/standing anim. The guard strips
+    only "flying" + debris-noun constructions; "flying through the
+    air" / "flies up" still count.
     """
+    scrubbed = _DEBRIS_FLYING_RE.sub(" ", str(text or ""))
     for m in _MOTION_ORDER:
-        if _has_kw(text, _MOTION_CUES[m]):
+        if _has_kw(scrubbed, _MOTION_CUES[m]):
             return [m]
     return []
 
@@ -699,9 +719,18 @@ def _check_theme_bg(scene: dict, theme: str) -> list[dict]:
         # without a concrete background description). Note: this scans
         # the narration text directly — _place_evidence("") cannot see
         # it, because its strong-phrase scan runs over bg segments.
+        # Until-round-2: the fallback runs ONLY when the place-bearing
+        # bg segments are actually near-empty. A substantive bg that
+        # names no canonical place is place-neutral evidence, not an
+        # empty/generic one — letting a narration sky-word override
+        # it produced false positives whose own message claimed the
+        # bg was empty (e.g. a full 3-segment steampunk bg flagged
+        # because the narration mentioned the sky).
+        _segs = _split_bg_segments(bg)
+        _place_text = ((_segs.get("fgmg") or "") + " " + (_segs.get("background") or "")).strip()
         narr_strong = {p for p, phrases in _PLACE_STRONG.items() if _has_kw(narr, phrases)}
         narr_contra = {p for p in narr_strong if p not in accepted}
-        if narr_contra and not (narr_strong & accepted):
+        if len(_place_text) < 20 and narr_contra and not (narr_strong & accepted):
             conflicts.append({
                 "code": "theme_bg",
                 "severity": "warning",

@@ -469,10 +469,16 @@ def _thick_lightning_bolt(lx: float, y_top: float, height: float = 640.0) -> str
 
 
 def _svg_sky_v2(mood: str, rng: random.Random, floor_y: int = 1450, theme: Optional[str] = None,
-                head_x: Optional[float] = None, lightning: Optional[bool] = None) -> str:
+                head_x: Optional[float] = None, lightning: Optional[bool] = None,
+                skip_celestial: bool = False) -> str:
     # Fidelity Round 4: sun/moon discs only under an open sky. With
     # theme=None (bare calls / legacy callers) the discs are kept, so
     # existing pins are unchanged.
+    # Until-round-2: skip_celestial suppresses the SUN disc/glow/rays
+    # (day_sunny / golden_sunset) when the reconciled focal props
+    # drawn for the scene already include a positioned sun — one
+    # celestial body per sky. Clouds, stars and the starry-night
+    # moon are unaffected (no diagram moon painter exists).
     # Stream C: the storm bolt is lightning evidence only. ``lightning``
     # is None for bare/legacy calls (bolt kept, pins unchanged); a
     # caller with a scene passes the shared
@@ -481,6 +487,10 @@ def _svg_sky_v2(mood: str, rng: random.Random, floor_y: int = 1450, theme: Optio
     # storm_overcast mood from a theme default or a "fog"/"storm"
     # intent mood must not put a bolt in every shot of the episode.
     _celestial = str(theme or "").strip().lower() not in _NO_OPEN_SKY_THEMES
+    # Until-round-2: the disc/glow block (sun moods only) is skipped
+    # when the diagram draws its own sun; the moon block below still
+    # keys off _celestial alone.
+    _show_sun_disc = _celestial and not skip_celestial
     top, mid, bot, is_dark = _sky_palette(mood)
     # Fix-6 Stream B: a fully-submerged camera has no sky at all. The
     # old code suppressed only the discs, so clouds (day_sunny),
@@ -506,7 +516,7 @@ def _svg_sky_v2(mood: str, rng: random.Random, floor_y: int = 1450, theme: Optio
     ]
     if mood == "day_sunny":
         sx = rng.randint(180, 900)
-        if _celestial:
+        if _show_sun_disc:
             out.append(f'<circle cx="{sx}" cy="220" r="130" fill="#fde047" fill-opacity="0.18"/>')
             out.append(f'<circle cx="{sx}" cy="220" r="88" fill="#fde047" fill-opacity="0.95" stroke="{INK}" stroke-width="4"/>')
             # Diagonal volumetric god rays
@@ -517,7 +527,7 @@ def _svg_sky_v2(mood: str, rng: random.Random, floor_y: int = 1450, theme: Optio
     elif mood == "golden_sunset":
         sx = rng.randint(280, 780)
         sun_y = min(1380, floor_y - 70)
-        if _celestial:
+        if _show_sun_disc:
             out.append(f'<ellipse cx="{sx}" cy="{sun_y}" rx="220" ry="90" fill="#fb923c" fill-opacity="0.30"/>')
             out.append(f'<ellipse cx="{sx}" cy="{sun_y}" rx="140" ry="60" fill="#f97316" fill-opacity="0.90"/>')
             out.append(f'<polygon points="{sx - 90},{sun_y} {sx + 90},{sun_y} {sx + 380},0 {sx - 380},0" fill="#fdba74" fill-opacity="0.07"/>')
@@ -553,8 +563,10 @@ def _svg_sky_v2(mood: str, rng: random.Random, floor_y: int = 1450, theme: Optio
 
 
 def _svg_sky_backdrop(mood: str, rng: random.Random, floor_y: int = 1450, theme: Optional[str] = None,
-                      head_x: Optional[float] = None, lightning: Optional[bool] = None) -> str:
-    return _svg_sky_v2(mood, rng, floor_y, theme=theme, head_x=head_x, lightning=lightning)
+                      head_x: Optional[float] = None, lightning: Optional[bool] = None,
+                      skip_celestial: bool = False) -> str:
+    return _svg_sky_v2(mood, rng, floor_y, theme=theme, head_x=head_x, lightning=lightning,
+                       skip_celestial=skip_celestial)
 
 
 def _svg_perspective_room(
@@ -3098,9 +3110,12 @@ def _bg_object_overlay(scene: dict, floor_y: int = 1460) -> str:
     ride in ``data-bg-object-notes`` so QA extraction can see them
     without mutating the scene.
     """
-    bg = str(scene.get("bg_description") or "").strip()
-    if not bg:
-        return ""
+    # Until-round-2: NO early return on an empty bg_description. The
+    # shared reconcile consumes the scene diagram even with no prose
+    # (focal_props_for_description's contract), so a diagram-only
+    # scene still draws its objects on the preset path. With no
+    # diagram and no prose, reconcile yields no props and the tail
+    # guard below still returns "".
     try:
         from modules.world_composer import focal_props_for_description as _fpd, _resolve_prop_slot_xy as _slot_xy
         from modules.focal_registry import canonical_query as _cq, resolve_focal_fragment as _rff
@@ -3268,8 +3283,19 @@ def _build_shot_intent_svg(scene: dict, theme: str, mood: str, rng: random.Rando
         # this branch is normally unreachable through the core).
         return _build_plan_view_svg(scene, theme, mood, rng)
     else:
+        # Until-round-2: one sun per sky — suppress the painter's
+        # disc when the reconciled focal props drawn later in this
+        # function (via _bg_object_overlay) include a sun, from the
+        # diagram, the prose, or an explicit prop. Never raises: on
+        # any error the disc stays, as before.
+        try:
+            from modules.world_composer import scene_has_drawn_celestial as _has_drawn_sun
+            _skip_celestial = _has_drawn_sun(scene)
+        except Exception:
+            _skip_celestial = False
         parts.append(_svg_sky_v2(sky_mood, rng, floor_y, theme=theme, head_x=_head_x,
-                                 lightning=_scene_has_lightning_evidence(scene)))
+                                 lightning=_scene_has_lightning_evidence(scene),
+                                 skip_celestial=_skip_celestial))
         # Midground horizon: sea band + distant silhouette for sea subjects.
         if intent.get("subject") in ("ship", "island", "chest", "dust", "general"):
             parts.append(f'<path d="M0,{floor_y - 170} Q270,{floor_y - 230} 540,{floor_y - 160} T1080,{floor_y - 180} L1080,{floor_y} L0,{floor_y} Z" fill="#155e75" stroke="{INK}" stroke-width="4"/>')
@@ -4549,6 +4575,28 @@ def rasterize_scene_vector_base(
         from modules.world_composer import world_recipe_signature
         wr_sig = world_recipe_signature(scene["world_recipe"], str(scene.get("shot_type") or "medium"))
 
+    # Until-round-2 integration fix (Stream B hole, confirmed): the SVG
+    # compiler reads scene["scene_objects"] (via reconcile, inside
+    # build_scene_svg) and scene["bg_description"] (via reconcile /
+    # the null-recipe overlay) on EVERY build, but neither was in the
+    # cache key — two scenes identical in seed/theme/intent/recipe
+    # but with different diagrams (or edited prose) shared one raster
+    # within a process. That is exactly the Studio edit-and-re-render
+    # case. Both inputs are hashed into the key now; the stored recipe
+    # signature alone cannot stand in for them because reconcile does
+    # not write the diagram back into scene["world_recipe"].
+    diagram_sig = ""
+    if isinstance(scene.get("scene_objects"), list) and scene["scene_objects"]:
+        try:
+            from modules.world_composer import normalize_scene_objects as _norm_diag
+            _objs, _ = _norm_diag(scene.get("scene_objects"), scene)
+            diagram_sig = json.dumps(_objs, sort_keys=True, default=str)
+        except Exception:
+            diagram_sig = json.dumps(scene.get("scene_objects"), sort_keys=True, default=str)
+    bg_sig = ""
+    if isinstance(scene.get("bg_description"), str) and scene["bg_description"].strip():
+        bg_sig = hashlib.sha1(scene["bg_description"].encode("utf-8")).hexdigest()
+
     sig_parts = [
         "v11_0",
         theme,
@@ -4561,6 +4609,8 @@ def rasterize_scene_vector_base(
         hints_sig,
         str(seed),
         f"{W}x{H}",
+        diagram_sig,
+        bg_sig,
         # Phase 6: the raster cache must vary with the shot intent, or two
         # scenes differing only by framing/hero would share one preview.
         json.dumps(scene.get("shot_intent") or {}, sort_keys=True, default=str),

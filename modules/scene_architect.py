@@ -10,6 +10,7 @@ import json
 import re
 from typing import Optional
 import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape as xml_esc
 
 INK = "#141724"
 
@@ -148,6 +149,46 @@ def compile_scene_graph_to_svg(scene_graph: dict, mood: str = "day_sunny") -> st
     if arch_svg:
         parts.append(arch_svg)
 
+    # Stream B (until-clean): the per-shot scene diagram travels
+    # inside the scene graph (attached by think_and_architect_episode
+    # from the scene's scene_objects) so a custom graph cannot
+    # silently drop it. Diagram objects draw here, after the
+    # architecture and before the static props, in layer order
+    # (sky/background first, foreground last). Only hand-drawn
+    # registry objects draw: anything else is recorded in
+    # data-scene-object-notes and drawn as nothing — an Iconify
+    # fallback on this path could smuggle in an ungated globe/planet
+    # icon, and the diagram contract only covers drawable objects.
+    _diagram_notes: list[str] = []
+    _diagram = sg.get("scene_objects") if isinstance(sg.get("scene_objects"), list) else []
+    if _diagram:
+        from modules.focal_registry import HAND_DRAWN_QUERIES, canonical_query as _cq_sg, resolve_focal_fragment
+        from modules.world_composer import normalize_scene_objects as _norm_sg
+        _sg_scene = {"world_theme": str(sg.get("world_theme") or ""),
+                     "bg_description": str(sg.get("bg_description") or "")}
+        _objs_sg, _reasons_sg = _norm_sg(_diagram, _sg_scene)
+        _diagram_notes.extend(_reasons_sg)
+        from modules.context_gate import object_allowed as _allowed_sg
+        for _obj in sorted(_objs_sg, key=lambda o: {"sky": 0, "background": 1, "midground": 2, "foreground": 3}[o["layer"]]):
+            _canon = _obj["canonical"]
+            if _canon not in HAND_DRAWN_QUERIES:
+                _diagram_notes.append(f"scene_object_unmapped:{_obj['query']}")
+                continue
+            _ok, _why = _allowed_sg(_sg_scene, _obj["query"], _sg_scene["world_theme"])
+            if not _ok:
+                _diagram_notes.append(f"scene_object_gated:{_obj['query']}:{_why}")
+                continue
+            _g, _src = resolve_focal_fragment(
+                _obj["query"], _obj["x"], _obj["y"],
+                painter_params=_obj["painter_params"] or None,
+                width_px=_obj["width_px"], height_px=_obj["height_px"])
+            if _g:
+                parts.append(_g)
+            else:
+                _diagram_notes.append(f"scene_object_undrawn:{_obj['query']}")
+    if _diagram_notes:
+        parts.append(f'<g data-scene-object-notes="{xml_esc(" | ".join(_diagram_notes))}"></g>')
+
     # Layer 4: Static Props embedded crisp from Open-Vocabulary Iconify
     for sp in sg.get("static_props") or []:
         if not isinstance(sp, dict):
@@ -160,7 +201,21 @@ def compile_scene_graph_to_svg(scene_graph: dict, mood: str = "day_sunny") -> st
         sz = float(sp.get("scale") or 1.0) * 180.0
         rot = float(sp.get("rot") or 0.0)
         flp = bool(sp.get("flip_x", False))
-        g_xml = embed_iconify_into_svg(q, px, py, size_px=sz, rot_deg=rot, flip_x=flp)
+        # Stream B (until-clean): hand-drawn registry first — the
+        # same painters the recipe path uses — Iconify only when the
+        # registry has no fragment for the query. A static prop may
+        # carry painter_params / w / h like a diagram object.
+        from modules.focal_registry import HAND_DRAWN_QUERIES as _hdq, canonical_query as _cq_sp
+        _canon_sp = _cq_sp(q)
+        if _canon_sp and _canon_sp in _hdq:
+            _pp = sp.get("painter_params") if isinstance(sp.get("painter_params"), dict) else None
+            _wp = float(sp["w"]) * 1080.0 if sp.get("w") is not None else None
+            _hp = float(sp["h"]) * 1920.0 if sp.get("h") is not None else None
+            g_xml, _src_sp = resolve_focal_fragment(
+                q, px, py, size_px=sz, rot_deg=rot, flip_x=flp,
+                painter_params=_pp, width_px=_wp, height_px=_hp)
+        else:
+            g_xml = embed_iconify_into_svg(q, px, py, size_px=sz, rot_deg=rot, flip_x=flp)
         if g_xml:
             parts.append(g_xml)
 
@@ -267,6 +322,27 @@ def build_offline_custom_scene_graph(narration: str, topic: str = "") -> Optiona
     return None
 
 
+def _attach_scene_diagram(sc: dict, sg: dict) -> None:
+    """Carry the scene's diagram into its scene graph.
+
+    The graph compiler only sees the graph dict, so the diagram
+    must travel inside it or the custom-graph path drops it. The
+    diagram is normalised (same helper the render reconcile uses)
+    and attached only when it has at least one drawable object;
+    normalisation reasons are kept on the scene for QA visibility.
+    """
+    try:
+        from modules.world_composer import normalize_scene_objects
+        objs, reasons = normalize_scene_objects(sc.get("scene_objects"), sc)
+    except Exception:
+        return
+    if reasons:
+        sc.setdefault("scene_object_reasons", []).extend(
+            r for r in reasons if r not in sc.get("scene_object_reasons", []))
+    if objs:
+        sg["scene_objects"] = objs
+
+
 def think_and_architect_episode(
     topic: str,
     scenes: list[dict],
@@ -296,6 +372,7 @@ def think_and_architect_episode(
         bp = build_offline_custom_scene_graph(narr, topic)
         if bp:
             sc["scene_graph"] = bp
+            _attach_scene_diagram(sc, bp)
             rec = bp.get("recommended_stickman") or {}
             if rec.get("x") is not None:
                 sc["stickman_x"] = float(rec["x"])
@@ -364,6 +441,7 @@ def think_and_architect_episode(
                 if sanitize_svg_fragment(sg.get("architecture_svg") or "") or sg.get("static_props"):
                     if not build_offline_custom_scene_graph(str(sc.get("narration") or ""), topic):
                         sc["scene_graph"] = sg
+                        _attach_scene_diagram(sc, sg)
             sm = str(d.get("scale_mode") or "").lower()
             if sm in ("normal", "giant", "tiny"):
                 sc["scale_mode"] = sm

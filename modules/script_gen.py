@@ -1415,15 +1415,16 @@ Directing rules for deep context comprehension, maximum viewer retention, and vi
 2. Scene 1 MUST open with an irresistible hook faithful to the topic's genre and setting (e.g., a 'What if...' premise for hypotheticals, a shocking paradox/myth-buster for psychology or finance, an eerie cold-open for mystery/horror, an urgent crisis beat for survival, or a relatable punchline setup for comedy) — NEVER force 'What if...' when the topic is a story, fact, mystery, or comedy skit.
 3.PREMISE CONTINUITY vs VISUAL CALLOUTS: When consecutive sentences explain internal biology, physics, or side effects (e.g. wrinkled skin, bacteria in pores, dropping body temperature, DNA, heart rate, kinetic energy, fragile bones, gravity), KEEP world_theme in the character's actual physical location (e.g. 'arctic_snow' or 'sky_clouds') and set visual_callout (e.g. 'skin_wrinkle', 'bacteria_pores', 'temp_drop_cold', 'dna_evolution', 'heart_bpm_spike') to illustrate the concept! NEVER teleport to 'science_lab' or 'outer_space' just because a sentence mentions physics, kinetic energy, gravity, bones, or 'Earth' — only use 'science_lab' if physically in a lab, and 'outer_space' if physically in space! Change world_theme ONLY when the character genuinely relocates (e.g. waking up in 'bedroom_night' or rushed to 'hospital_room').
 4. DYNAMIC CAMERA CHOREOGRAPHY: NEVER repeat the same shot_type OR camera_motion in consecutive scenes!
-5. CRITICAL LAYER SEPARATION + OBJECT LIST: bg_description MUST describe ONLY the concrete empty 2D environment with ZERO characters/people/stickmen. It MUST list 4-6 concrete objects in 3 depth layers, in this exact order: "FOREGROUND: <1-2 close objects>. MIDGROUND: <2-3 main objects>. BACKGROUND: <horizon/sky/wall>. LIGHT: <light source + mood>. PALETTE: <3 dominant colors>." NEVER use vague adjectives alone ("beautiful", "mysterious", "epic") without a concrete object. Every object named here MUST also appear in world_recipe.focal_props or bg_detail_hints.special_elements.
+5. CRITICAL LAYER SEPARATION + OBJECT LIST: bg_description MUST describe ONLY the concrete empty 2D environment with ZERO characters/people/stickmen. It MUST list 4-6 concrete objects in 3 depth layers, in this exact order: "FOREGROUND: <1-2 close objects>. MIDGROUND: <2-3 main objects>. BACKGROUND: <horizon/sky/wall>. LIGHT: <light source + mood>. PALETTE: <3 dominant colors>." NEVER use vague adjectives alone ("beautiful", "mysterious", "epic") without a concrete object. Every object named here MUST also appear in world_recipe.focal_props or bg_detail_hints.special_elements. AND in "scene_objects" (rule 13) with its position, size and layer.
 6. FAST-PACED SHORTS STORYTELLING (5-8s PER SHOT): Each scene narration MUST be 12 to 18 words (1-2 crisp spoken sentences) packed with concrete sensory/scientific details.
 7. Narrative arc: Match the pacing to the topic genre (Hypothetical Escalation -> Twist; Mystery -> Clues -> Reveal; Trap -> Consequence -> Smart Flip; Survival Crisis -> Wrong Move -> Clutch Save; Comedy Setup -> Escalating Chaos -> Punchline) — keep every video fresh instead of repeating one formula.
 8. SCENE ASSETS — TWO PATHS, DO NOT MIX: (a) animated_assets: ONLY keywords from the ATTACHED catalog list (the engine drops any other keyword silently). (b) For ANY other concrete object (treasure chest, ship mast, crystal, cannon...), put it in world_recipe.focal_props as {"query": "<1-2 word English noun>", "slot": "...", "scale": 1.2} — focal props resolve through live open-vocabulary icon search and are never dropped. NEVER put a non-catalog keyword in animated_assets. For character transformations/wearables/items, output "rig_attachments": {"back_wings"|"back_pack"|"hip_tail"|"head_top"|"face_front"|"hand_dynamic": "<1-word English noun>"}.
-9. WORLD RECIPE IS MANDATORY UNLESS THE PRESET FITS 100%: Set world_recipe to null ONLY if one of the allowed world_theme presets already depicts this exact location. Otherwise you MUST return a full world_recipe: {"shell": "...", "wall_mat": "...", "floor_mat": "...", "horizon": "...", "sky": "...", "arch_modules": ["1-3 items"], "focal_props": [{"query": "...", "slot": "...", "scale": 1.2}]}. Every focal_props query MUST be an object named in bg_description.
+9. WORLD RECIPE IS MANDATORY UNLESS THE PRESET FITS 100%: Set world_recipe to null ONLY if one of the allowed world_theme presets already depicts this exact location. Otherwise you MUST return a full world_recipe: {"shell": "...", "wall_mat": "...", "floor_mat": "...", "horizon": "...", "sky": "...", "arch_modules": ["1-3 items"], "focal_props": [{"query": "...", "slot": "...", "scale": 1.2}]}. Every focal_props query MUST be an object named in bg_description. world_recipe.focal_props MUST mirror scene_objects (same objects, same positions) when a recipe is returned.
 10. LOCATION CONTINUITY: Shots in the SAME location MUST share the SAME world_theme AND the SAME world_recipe (copy it verbatim, only lighting_mood/bg_detail_hints may change). Change world_theme ONLY when the character genuinely relocates. NEVER let two consecutive shots in the same location use different themes.
 11. bg_detail_hints — CLOSED VOCABULARY, ALWAYS FILL: "special_elements": ONLY from [cracked_ceiling, broken_window, puddle, graffiti, smoke, fire, palm_tree, treasure_chest, gold_coins, anchor, barrel, stalagmite, crystal_cluster, torch_wall, ship_wheel, lifebuoy, seagull, sand_dune, wooden_sign, hanging_lantern] (empty [] if none truly fits — NEVER invent other keys). Each item may be the bare key OR {"key": "<key>", "x": 0..1, "y": 0..1, "scale": 0.25..3.0} to place it precisely (x/y normalized on the 1080x1920 canvas). Prefer placed objects for shore/treasure/ship scenes: e.g. {"key": "palm_tree", "x": 0.14, "y": 0.74}, {"key": "treasure_chest", "x": 0.70, "y": 0.78}, {"key": "seagull", "x": 0.28, "y": 0.16}. "weather": ONLY rain|storm|snow|fog|none. "atmosphere": ONLY calm|tense|horror|epic|comedy. "color_palette": ONLY midnight_indigo|crimson_noir|frost_cyan|shadow_violet|amber_panic|pitch_black_red|emerald_toxic|golden_cinema. "depth_focus": near|mid|far.
 12. ACTION CHOREOGRAPHY: action_description MUST start with a verb from this list: walk, run, sprint, jump, leap, backflip, fall, freefall, tumble, crawl, climb, swim, sit, kneel, punch, kick, dodge, point, wave, dance, shiver, float, fly, type, read, drink, lift, sleep, faint, celebrate, hide. Then state the travel direction (left-to-right / right-to-left / upward / downward / in place) and the start and end body position. stickman_anim MUST be the preset whose name matches that verb (e.g. run -> run_fast, freefall -> freefall, sit+think -> sit_think). NEVER describe two different actions in one scene.
-13. NO GENERIC BACKGROUNDS: NEVER write bg_description as just the theme name ("a haunted mansion", "a beach"). A beach scene MUST name sand, water edge, cliff/rocks, sky state; a cave MUST name stalactites, floor material, light source; a tavern MUST name tables, bar, lamps, wall material."""
+13. SCENE DIAGRAM (scene_objects) — MANDATORY, REAL, PER SHOT: every scene MUST include "scene_objects": a list of EVERY concrete object named in bg_description (and NO object not named there — never copy an object from narration/title, which describe concepts, not places). Each entry: {"query": "<1-2 word English noun, e.g. clock tower>", "x": 0..1, "y": 0..1, "w": 0..1, "h": 0..1, "layer": "foreground|midground|background|sky", "pose": "<optional: standing|wave|charge|lurk|lean|point>", "palette": "<optional: stone|brass|steel|lava|ice|cloud|wood|green|blue|teal|red|sunset|day|violet|deep|sand|brown|grey|brick|dusk>", "variant": "<optional: clock|spire|flat|stone|wood|cloud>"}. x/y are the object CENTRE on the 1080x1920 canvas (0,0 top-left); w/h are fractions of canvas width/height; layer MUST match the bg_description segment the object came from (FOREGROUND -> foreground, MIDGROUND -> midground, BACKGROUND -> background); "sky" ONLY for sun / sunset / flying objects. A tower/cliff is TALL (h >> w, e.g. w 0.28 h 0.62); a bridge/lake is WIDE (w >> h, e.g. w 0.62 h 0.20); a herd lists ONE entry with the group query ("herd"), never one entry per animal. The renderer keeps each object's TRUE proportions in pixels, so w/h are a relative size hint, not an exact stretch. At most 6 entries. scene_objects is REQUIRED even when world_recipe is null (the renderer derives the objects from the diagram). If an object cannot be placed, OMIT it from scene_objects rather than inventing coordinates — never place an object at 0,0 or at the canvas centre by default.
+14. NO GENERIC BACKGROUNDS: NEVER write bg_description as just the theme name ("a haunted mansion", "a beach"). A beach scene MUST name sand, water edge, cliff/rocks, sky state; a cave MUST name stalactites, floor material, light source; a tavern MUST name tables, bar, lamps, wall material."""
 
 
 class _IPv4Adapter(HTTPAdapter):
@@ -2366,6 +2367,36 @@ def _sanitize_bg_description(raw_desc: str, fallback_theme: str) -> str:
     return text or fallback_theme.replace("_", " ")
 
 
+def _ensure_scene_objects(sc_obj: dict, raw_sc: dict) -> list[dict]:
+    """Deterministic scene-diagram fallback for one storyboard scene.
+
+    The storyboard's per-shot diagram (``scene_objects``) is
+    mandatory: the LLM's own entries are normalised by the shared
+    helper, and entries missing from the LLM return are completed
+    from bg_description ONLY (``scene_objects_from_bg``) — never
+    from narration or title, which describe concepts, not places.
+    Drops are recorded on ``scene_object_reasons`` for QA
+    visibility. Narration / voice / subtitle fields are never read
+    or written here.
+    """
+    try:
+        from modules.world_composer import normalize_scene_objects, scene_objects_from_bg
+    except Exception:
+        return []
+    raw_list = raw_sc.get("scene_objects") if isinstance(raw_sc, dict) else None
+    raw_list = raw_list if isinstance(raw_list, list) else []
+    named = {str(e.get("query") or "").strip().lower()
+             for e in raw_list if isinstance(e, dict)}
+    combined = list(raw_list)
+    for entry in scene_objects_from_bg(str(sc_obj.get("bg_description") or "")):
+        if str(entry.get("query") or "").lower() not in named:
+            combined.append(entry)
+    objs, reasons = normalize_scene_objects(combined, sc_obj)
+    if reasons:
+        sc_obj["scene_object_reasons"] = reasons
+    return objs
+
+
 def build_scene_prompts(
     visual_action: str,
     background: str,
@@ -2598,7 +2629,8 @@ Return ONLY valid JSON matching this schema:
         "time_override": null,
         "color_palette": "frost_cyan"
       }},
-      "world_recipe": {{"shell": "outdoor_open", "wall_mat": "none", "floor_mat": "sand_dune", "horizon": "ocean_waves", "sky": "storm_overcast", "arch_modules": [], "focal_props": [{{"query": "treasure chest", "slot": "left_floor", "scale": 1.2}}, {{"query": "palm tree", "slot": "right_floor", "scale": 1.1}}]}}
+      "world_recipe": {{"shell": "outdoor_open", "wall_mat": "none", "floor_mat": "sand_dune", "horizon": "ocean_waves", "sky": "storm_overcast", "arch_modules": [], "focal_props": [{{"query": "treasure chest", "slot": "left_floor", "scale": 1.2}}, {{"query": "palm tree", "slot": "right_floor", "scale": 1.1}}]}},
+      "scene_objects": [{{"query": "treasure chest", "x": 0.22, "y": 0.78, "w": 0.20, "h": 0.13, "layer": "foreground"}}, {{"query": "cliff", "x": 0.55, "y": 0.55, "w": 0.55, "h": 0.42, "layer": "midground"}}]
     }}
   ]
 }}
@@ -2606,7 +2638,8 @@ For each scene, ALWAYS fill:
 1. "shot_type" & "camera_motion": Match cinematography to action ("wide" to establish vast location, "over_the_shoulder" to look past the character's back at a focal object/monster/horizon, "closeup"/"extreme_closeup" for big facial shock, "low_angle"/"worm_eye_up" for giant/towering scale, "high_angle"/"bird_eye_down" for falling/tiny/vulnerable, "rule_thirds_left"/"rule_thirds_right" for off-center 1/3 cinematic framing, "tracking" for running/flying/falling, "silhouette_backlit" for eerie mystery/twist, "dutch_zoom" for chaos).
 2. "action_description", "stickman_anim", "facing" ("front"|"side_right"|"side_left"|"back_ots"|"silhouette") & optional "stickman_x"/"stickman_y"/"stickman_end_x"/"stickman_end_y" (0.15-0.85): ALWAYS write concrete physical pose/movement choreography in "action_description" in {language} (e.g., running left->right, backflipping over gap, sneaking crouched, sitting resting chin in thought, superhero 3-point landing, tumbling spin freefall). Match stickman_anim: "walk_casual", "walk_sneak", "run_fast", "jump_leap", "backflip_spin", "freefall", "fall_tumble", "crawl_ground", "climb_ladder", "sit_think", "kneel_plead", "hero_landing", "pose_arms_crossed", "pose_victory_v", "kick_attack", "punch_combo", "dodge_lean", "fly_sky", etc.; use "freefall"/"fall_tumble" with y 0.26->0.76 for falling, "run_fast"/"walk_casual" with x 0.22->0.78 for horizontal travel, "fly_sky"/"climb_ladder" with y 0.72->0.32 for ascending, and "none" ONLY for internal body/organ shots!
 3. "asset_directives" and "bg_detail_hints". Keep world_theme and bg_detail_hints consistent across consecutive shots in the same location.
-4. "world_recipe": Set to null ONLY if one of the standard world_theme presets already depicts this exact location (100% fit); OTHERWISE you MUST return a full world_recipe by returning {{"shell": "interior_room|corridor|outdoor_open|elevated_deck|aerial_sky|underwater|organic_cavity", "wall_mat": "wood_planks|stone_brick|concrete|marble_tile|metal_rivets|flesh_tissue|none", "floor_mat": "wood_planks|stone_brick|concrete|marble_tile|metal_rivets|snow_ice|sand_dune|grass_earth|asphalt_road|water_surface|clouds_floor|none", "horizon": "city_skyline|mountain_peaks|ocean_waves|dense_forest|starfield_planet|volcano_crater|desert_dunes|storm_clouds|sunset_hills|none", "sky": "day_sunny|golden_sunset|starry_night|cyber_neon|storm_overcast|red_emergency", "arch_modules": ["0-3 from: arched_window,wooden_stairs,bricked_door,chandelier,torches_sconces,cobwebs,columns_pillars,shopfronts,neon_signs,modern_window,bookshelves,railings,lab_screens,ship_mast_sail,pipes_machinery,stalactites,vanity_mirror_crimson,cracks_debris"], "focal_props": [{{"query": "1-2 word English noun", "slot": "left_floor|right_floor|center_back|back_wall_left|back_wall_right|ceiling_center", "scale": 1.2}}]}}. Every focal_props query MUST be an object named in bg_description.
+4. "world_recipe": Set to null ONLY if one of the standard world_theme presets already depicts this exact location (100% fit); OTHERWISE you MUST return a full world_recipe by returning {{"shell": "interior_room|corridor|outdoor_open|elevated_deck|aerial_sky|underwater|organic_cavity", "wall_mat": "wood_planks|stone_brick|concrete|marble_tile|metal_rivets|flesh_tissue|none", "floor_mat": "wood_planks|stone_brick|concrete|marble_tile|metal_rivets|snow_ice|sand_dune|grass_earth|asphalt_road|water_surface|clouds_floor|none", "horizon": "city_skyline|mountain_peaks|ocean_waves|dense_forest|starfield_planet|volcano_crater|desert_dunes|storm_clouds|sunset_hills|none", "sky": "day_sunny|golden_sunset|starry_night|cyber_neon|storm_overcast|red_emergency", "arch_modules": ["0-3 from: arched_window,wooden_stairs,bricked_door,chandelier,torches_sconces,cobwebs,columns_pillars,shopfronts,neon_signs,modern_window,bookshelves,railings,lab_screens,ship_mast_sail,pipes_machinery,stalactites,vanity_mirror_crimson,cracks_debris"], "focal_props": [{{"query": "1-2 word English noun", "slot": "left_floor|right_floor|center_back|back_wall_left|back_wall_right|ceiling_center", "scale": 1.2}}]}}. Every focal_props query MUST be an object named in bg_description. world_recipe.focal_props MUST mirror scene_objects (same objects, same positions) when a recipe is returned.
+5. "scene_objects": MANDATORY in every scene (see system rule 13): list EVERY concrete object named in bg_description with {{"query": "1-2 word English noun", "x": 0..1, "y": 0..1, "w": 0..1, "h": 0..1, "layer": "foreground|midground|background|sky"}} — x/y are the object centre, w/h fractions of the 1080x1920 canvas, layer matching the bg_description segment; tall objects (tower/cliff) get h >> w, wide objects (bridge/lake) get w >> h; at most 6 entries; never copy objects from narration/title. scene_objects is required even when world_recipe is null.
 Ensure there are EXACTLY {num_scenes} scenes with diverse narrative beats, NEVER repeating consecutive shot_type or camera_motion, while keeping world_theme faithful to the scene, and bg_description 100% rich & character-free.
 LOCATION RULE: if two consecutive scenes share the same location, copy world_theme AND world_recipe verbatim from the previous scene. If the location changes, world_theme MUST change too — never reuse the previous scene's theme for a new location."""
 
@@ -2815,6 +2848,11 @@ LOCATION RULE: if two consecutive scenes share the same location, copy world_the
             "image_prompt": bg_prompt,
             "video_prompt": vid_prompt,
         }
+        # Scene diagram (Stream B until-clean): the mandatory
+        # per-shot object diagram; deterministic bg-only completion
+        # when the LLM returns too few objects. Narration is never
+        # consulted for the diagram.
+        sc_obj["scene_objects"] = _ensure_scene_objects(sc_obj, sc)
         # Propagate the filler-scene flag (only present on synthesized scenes).
         if sc.get("needs_review"):
             sc_obj["needs_review"] = True
