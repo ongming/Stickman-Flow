@@ -17,6 +17,8 @@ from typing import Optional
 from PIL import Image
 import resvg_py
 
+from modules.context_gate import object_allowed
+
 INK = "#141724"
 
 INDOOR_THEMES = frozenset({
@@ -1494,9 +1496,105 @@ def plan_view_fragment(hero_prop: str, cx: float, cy: float, s: float,
             f'<circle cx="{x}" cy="{y + 90 * s:.0f}" r="{52 * s:.0f}" fill="#7f1d1d" stroke="{INK}" stroke-width="4"/>'
         )
         return _group(hp, int(340 * s), inner)
-    # No flat form: faces, floating eyes, silhouettes, swords held in a
-    # hand. Returning "" keeps the side-view drawing off the map.
+    if hp == "fire_sword":
+        # Stream B: the sword LYING FLAT on the ground — long thin
+        # blade along the ground plane, crossguard + grip at one end,
+        # small flame flickers along the trailing edge. The hero is
+        # present in plan view instead of vanishing (the old code had
+        # no flat form for it, so top-down fire-sword shots lost it).
+        flames = ""
+        for dx in (-160, -80, 0, 80):
+            flames += (f'<polygon points="{x + dx * s:.0f},{y + 34 * s:.0f} '
+                       f'{x + (dx + 26) * s:.0f},{y + 78 * s:.0f} {x + (dx + 52) * s:.0f},{y + 34 * s:.0f}" '
+                       f'fill="#f97316" stroke="{INK}" stroke-width="3" stroke-linejoin="round"/>')
+        inner = (
+            f'<polygon points="{x - 280 * s:.0f},{y - 16 * s:.0f} {x + 190 * s:.0f},{y - 16 * s:.0f} '
+            f'{x + 230 * s:.0f},{y} {x + 190 * s:.0f},{y + 16 * s:.0f} {x - 280 * s:.0f},{y + 16 * s:.0f}" '
+            f'fill="#e2e8f0" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+            f'<line x1="{x - 250 * s:.0f}" y1="{y}" x2="{x + 180 * s:.0f}" y2="{y}" stroke="#ffffff" stroke-width="5"/>'
+            f'<rect x="{x + 190 * s:.0f}" y="{y - 52 * s:.0f}" width="{22 * s:.0f}" height="{104 * s:.0f}" rx="8" fill="#f59e0b" stroke="{INK}" stroke-width="4"/>'
+            f'<rect x="{x + 212 * s:.0f}" y="{y - 18 * s:.0f}" width="{76 * s:.0f}" height="{36 * s:.0f}" rx="14" fill="#451a03" stroke="{INK}" stroke-width="4"/>'
+            f'<circle cx="{x + 300 * s:.0f}" cy="{y}" r="{18 * s:.0f}" fill="#f59e0b" stroke="{INK}" stroke-width="4"/>'
+            + flames
+        )
+        return _group(hp, int(600 * s), inner)
+    # No flat form: faces, floating eyes, silhouettes. Returning ""
+    # keeps the side-view drawing off the map.
     return "", 0
+
+
+# ── Stream B: plan-view animated assets ─────────────────────────────────
+# Side-view sprites composited over a plan-view (top-down) backdrop read
+# as floating cardboard cutouts. Only two fates are allowed there: a
+# sprite whose shape already reads flat from above keeps compositing,
+# or an asset with a flat plan-view form is redrawn flat inside the
+# plan-view SVG itself. Everything else is dropped with a recorded
+# reason (never drawn silently).
+
+PLAN_VIEW_FLAT_ASSETS = frozenset({
+    "sea_bubbles", "snowflakes", "lava_sparks", "cloud_fluffy",
+    "stardust_cloud", "lab_bubbles",
+})
+
+# asset id -> (plan_kind, plan_key): "hero" keys go through
+# plan_view_fragment, "focal" keys through the focal registry's flat
+# glyphs. Anything else is a side-view sprite with no flat form.
+PLAN_VIEW_ASSET_MAP = {
+    "ghost_ship_sea": ("hero", "ghost_ship"),
+    "treasure_chest": ("hero", "treasure_chest"),
+    "ancient_scroll": ("focal", "treasure map"),
+    "compass_gold": ("focal", "compass"),
+    "gold_coins": ("focal", "gold coins"),
+    "gold_bars": ("focal", "gold bars"),
+    "sword_crossed": ("focal", "sword"),
+    "shield_emblem": ("focal", "shield"),
+    "clock_hands": ("focal", "clock"),
+    "skull_danger": ("focal", "skull"),
+}
+
+
+def split_plan_view_assets(assets, scene: dict) -> tuple[list[dict], list[dict], list[str]]:
+    """Split animated assets for a top-down shot.
+
+    Returns (kept_sprites, flat_items, notes): ``kept_sprites`` are
+    flat-reading sprites that still composite; ``flat_items`` carry
+    ``plan_kind``/``plan_key``/``x``/``y`` for the plan-view SVG to
+    redraw; ``notes`` records every dropped asset and why, including
+    context-gate rejections (the shared gate runs here too, so a
+    directly-authored asset list cannot smuggle a planet onto a map).
+    """
+    kept: list[dict] = []
+    flat: list[dict] = []
+    notes: list[str] = []
+    theme = str((scene or {}).get("world_theme") or "")
+    for item in (assets or []):
+        if not isinstance(item, dict):
+            continue
+        aid = str(item.get("asset") or "")
+        if not aid:
+            continue
+        ok, reason = object_allowed(scene or {}, aid, theme)
+        if not ok:
+            notes.append(f"plan_view_dropped:{aid}:{reason}")
+            continue
+        if aid in PLAN_VIEW_ASSET_MAP:
+            kind, key = PLAN_VIEW_ASSET_MAP[aid]
+            try:
+                fx = float(item.get("x", 0.5))
+            except (TypeError, ValueError):
+                fx = 0.5
+            try:
+                fy = float(item.get("y", 0.5))
+            except (TypeError, ValueError):
+                fy = 0.5
+            flat.append({"asset": aid, "plan_kind": kind, "plan_key": key,
+                         "x": fx, "y": fy,
+                         "size_mult": item.get("size_mult", 1.0)})
+        elif aid in PLAN_VIEW_FLAT_ASSETS:
+            kept.append(item)
+        else:
+            notes.append(f"plan_view_dropped:{aid}:side_view_sprite")
+    return kept, flat, notes
 
 
 def _resolve_anchor_xy(spec: dict, meta: dict, seed_idx: int) -> tuple[float, float, float]:
@@ -1694,18 +1792,36 @@ def composite_animated_assets(
     dur: float,
     physics: str,
     cam_dx_norm: float = 0.0,
+    scene: Optional[dict] = None,
 ) -> Image.Image:
+    """Composite animated sprites. With ``scene`` given (the normal
+    render path), the shared context gate runs as defence-in-depth and
+    top-down shots keep only flat-reading sprites: plan-mapped assets
+    are already redrawn flat inside the plan-view SVG, and side-view
+    sprites are dropped rather than floated over the map. Without
+    ``scene`` the legacy unfiltered behaviour is preserved."""
     if not assets:
         return stage
     base = stage.convert("RGBA") if stage.mode != "RGBA" else stage
     W, H = base.size
     from modules.iconify_engine import is_iconify_id, rasterize_iconify_sprite
 
+    _top_down = False
+    if isinstance(scene, dict):
+        _intent = scene.get("shot_intent")
+        _top_down = isinstance(_intent, dict) and str(_intent.get("framing") or "").lower() == "top_down"
+
     for idx, spec in enumerate(assets):
         if not isinstance(spec, dict) or not spec.get("asset"):
             continue
         if (spec.get("layer") or "behind") != layer:
             continue
+        if isinstance(scene, dict):
+            _ok, _reason = object_allowed(scene, str(spec["asset"]), str(scene.get("world_theme") or ""))
+            if not _ok:
+                continue
+            if _top_down and str(spec["asset"]) not in PLAN_VIEW_FLAT_ASSETS:
+                continue
         aid = str(spec["asset"])
         is_ico = is_iconify_id(aid)
         if not is_ico and aid not in VECTOR_ASSET_CATALOG:
@@ -1794,6 +1910,14 @@ def infer_animated_assets(scene: dict) -> list[dict]:
         if asset not in VECTOR_ASSET_CATALOG or len(selected) >= 4:
             return
         if not is_asset_allowed_for_theme(asset, theme, scene):
+            return
+        # Stream B: every keyword->sprite channel passes the ONE shared
+        # context gate (theme family + bg_description location evidence).
+        # A narration that merely *mentions* a planet, a ship or a
+        # satellite must not summon it into a street / park / desert
+        # shot; the gate blocks recognised misplacements only.
+        _ok, _reason = object_allowed(scene, asset, theme)
+        if not _ok:
             return
         uid = unique_slot or asset
         if uid in seen_ids:

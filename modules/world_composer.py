@@ -10,8 +10,15 @@ import hashlib
 import json
 import math
 import random
+import re
 from typing import Optional
 from xml.sax.saxutils import escape as xml_esc
+
+from modules.context_gate import (
+    NON_FOCAL_WORDS,
+    match_described_objects,
+    object_allowed,
+)
 
 INK = "#141724"
 
@@ -349,16 +356,226 @@ def _resolve_prop_slot_xy(slot: str, hy: int) -> tuple[float, float]:
     return 0.80, fy
 
 
+# ── Stream B: bg_description -> focal objects ─────────────────────────────
+# The storyboard prompt requires bg_description to list 4-6 concrete
+# objects in FOREGROUND / MIDGROUND / BACKGROUND layers, and every
+# object named there to appear in world_recipe.focal_props. Offline
+# recipes and LLM recipes both drift from that contract, so the
+# compiler reconciles them at render time through ONE helper shared by
+# the explicit-recipe path (compile) and the auto-recipe path (infer):
+# a described object with no matching focal prop is ADDED (gated by
+# context_gate), and a described object that cannot be drawn is
+# reported in the returned reasons instead of silently vanishing.
+
+_LEADING_ADJECTIVES = (
+    "a", "an", "the", "some", "several", "two", "three", "four", "five",
+    "many", "scattered", "old", "broken", "giant", "huge", "massive",
+    "dark", "wooden", "iron", "golden", "glowing", "fiery", "ancient",
+    "weathered", "towering", "shimmering", "rough", "jagged", "tall",
+    "small", "big", "empty", "abandoned", "rusty", "dusty", "mossy",
+    "porous", "flickering", "burning", "churning", "swirling",
+    "overflowing", "rotting", "cracked", "torn", "charred",
+)
+
+_CHUNK_VERBS = frozenset({
+    "stands", "lies", "hangs", "floats", "covers", "fills", "rises",
+    "falls", "glows", "burns", "sways", "drifts", "shines", "sits",
+    "rests", "leans", "blocks", "flows", "flow", "pours", "erupts",
+})
+
+# Described things the painters already draw (horizon / sky / shell),
+# so they must never become focal props of their own.
+_NON_FOCAL_CANONICALS = frozenset({
+    "castle", "cave", "tree", "mountain", "river", "star", "moon",
+    "sun", "cloud",
+})
+
+# Arch modules / horizons that already draw a described object.
+_ARCH_COVERAGE = {
+    "ship_mast_sail": {"ship", "ghost_ship"},
+    "bookshelves": {"bookshelf", "book"},
+}
+_HORIZON_COVERAGE = {
+    "starfield_planet": {"planet", "star"},
+    "volcano_crater": {"volcano"},
+    "mountain_peaks": {"mountain"},
+    "dense_forest": {"tree"},
+    "storm_clouds": {"cloud"},
+}
+
+
+def _clean_bg_chunk(chunk: str) -> str:
+    c = str(chunk or "").strip().strip(".").lower()
+    c = re.sub(r"\(.*?\)", "", c).strip()
+    changed = True
+    while changed:
+        changed = False
+        for adj in _LEADING_ADJECTIVES:
+            if c.startswith(adj + " "):
+                c = c[len(adj) + 1:].strip()
+                changed = True
+                break
+    m = re.search(r"\s+(on|in|under|behind|near|beside|above|below|against|around|across|through|within)\s+", c)
+    if m:
+        c = c[:m.start()].strip()
+    return c
+
+
+def extract_bg_objects(bg_description: str) -> list[dict]:
+    """Concrete objects named in bg_description, with their depth layer.
+
+    Parses the FOREGROUND: / MIDGROUND: / BACKGROUND: layer format the
+    storyboard prompt mandates; LIGHT: / PALETTE: tails are not objects
+    and are dropped. Each entry is {query, canonical, layer, mapped}:
+    ``canonical`` is the shared vocabulary key (or None for an
+    unmapped concrete noun, which keeps its raw words as the query).
+    """
+    text = str(bg_description or "")
+    for marker in ("LIGHT:", "PALETTE:"):
+        idx = text.upper().find(marker)
+        if idx >= 0:
+            text = text[:idx]
+    layer_re = re.compile(r"(FOREGROUND|MIDGROUND|BACKGROUND)\s*:", re.IGNORECASE)
+    parts = layer_re.split(text)
+    segments: list[tuple[str, str]] = []
+    if len(parts) > 1:
+        pre = parts[0].strip()
+        if pre:
+            segments.append(("midground", pre))
+        for i in range(1, len(parts) - 1, 2):
+            segments.append((parts[i].lower(), parts[i + 1]))
+    else:
+        segments.append(("midground", text))
+    objects: list[dict] = []
+    seen: set[tuple] = set()
+    for layer, body in segments:
+        for chunk in re.split(r"[,;]", body):
+            for sub in re.split(r"\s+and\s+", chunk, flags=re.IGNORECASE):
+                cleaned = _clean_bg_chunk(sub)
+                if not cleaned:
+                    continue
+                canonicals = match_described_objects(cleaned)
+                if canonicals:
+                    for canonical in canonicals:
+                        key: tuple = ("c", canonical)
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        objects.append({"query": canonical.replace("_", " "), "canonical": canonical,
+                                        "layer": layer, "mapped": True})
+                    continue
+                words = cleaned.split()
+                if len(words) > 3 or any(w in _CHUNK_VERBS for w in words):
+                    continue
+                if any(w in NON_FOCAL_WORDS or w.rstrip("s") in NON_FOCAL_WORDS for w in words):
+                    continue
+                raw = " ".join(words[-2:]) if len(words) >= 2 else words[0]
+                if not raw or any(w in NON_FOCAL_WORDS or w.rstrip("s") in NON_FOCAL_WORDS for w in raw.split()):
+                    continue
+                key = ("r", raw)
+                if key in seen:
+                    continue
+                seen.add(key)
+                objects.append({"query": raw, "canonical": None, "layer": layer, "mapped": False})
+    return objects
+
+
+def reconcile_recipe_with_description(recipe, scene: Optional[dict] = None) -> tuple[dict, list[str]]:
+    """Add bg_description objects missing from a recipe; gate the rest.
+
+    Returns (recipe_copy, reasons). ``reasons`` names every described
+    object that was NOT drawn and why (context-gated, or the 4-prop
+    cap) — the caller surfaces them instead of drawing silently.
+    Existing focal props that the context gate rejects are dropped
+    with a reason too. Pure: neither the recipe nor the scene is
+    mutated, and reconciling an already-reconciled recipe is a no-op.
+    """
+    if not isinstance(recipe, dict):
+        return {}, []
+    scene = scene if isinstance(scene, dict) else {}
+    rc = dict(recipe)
+    # The recipe being compiled IS this shot's place when the caller
+    # did not attach it to the scene (bare compile calls): its shell /
+    # floor / horizon are location evidence for the gate.
+    gate_scene = scene
+    if not isinstance(scene.get("world_recipe"), dict):
+        gate_scene = dict(scene)
+        gate_scene["world_recipe"] = rc
+    theme = str(scene.get("world_theme") or "")
+    reasons: list[str] = []
+
+    kept: list[dict] = []
+    for fp in (rc.get("focal_props") or []):
+        if not isinstance(fp, dict):
+            continue
+        q = str(fp.get("query") or "").strip()
+        if not q:
+            continue
+        ok, reason = object_allowed(gate_scene, q, theme)
+        if ok:
+            kept.append(dict(fp))
+        else:
+            reasons.append(f"focal_gated:{q}:{reason}")
+
+    bg = str(scene.get("bg_description") or "")
+    if bg:
+        covered: set[str] = set()
+        for mod in (rc.get("arch_modules") or []):
+            covered |= _ARCH_COVERAGE.get(str(mod), set())
+        covered |= _HORIZON_COVERAGE.get(str(rc.get("horizon") or ""), set())
+        from modules.focal_registry import canonical_query
+        existing: set[str] = set()
+        for fp in kept:
+            cq = canonical_query(str(fp.get("query") or ""))
+            existing.add(cq or str(fp.get("query") or "").strip().lower().replace(" ", "_"))
+        fg_i = bg_i = 0
+        for obj in extract_bg_objects(bg):
+            canon = obj["canonical"]
+            if canon is not None:
+                if canon in _NON_FOCAL_CANONICALS or canon in covered:
+                    continue
+                ident = canon
+            else:
+                ident = obj["query"].strip().lower().replace(" ", "_")
+            if ident in existing:
+                continue
+            if canon is None and obj["query"] in _NON_FOCAL_CANONICALS:
+                continue
+            ok, reason = object_allowed(gate_scene, obj["query"], theme)
+            if not ok:
+                reasons.append(f"bg_object_gated:{obj['query']}:{reason}")
+                continue
+            if len(kept) >= 4:
+                reasons.append(f"bg_object_cap:{obj['query']}")
+                continue
+            layer = obj["layer"]
+            if layer == "foreground":
+                slot = "left_floor" if fg_i % 2 == 0 else "right_floor"
+                fg_i += 1
+            elif layer == "background":
+                slot = "center_back" if bg_i == 0 else ("back_wall_left" if bg_i % 2 == 1 else "back_wall_right")
+                bg_i += 1
+            else:
+                slot = "center_back"
+            kept.append({"query": obj["query"], "slot": slot, "scale": 1.15})
+            existing.add(ident)
+    rc["focal_props"] = kept
+    return rc, reasons
+
+
 def compile_world_recipe_to_svg(
     recipe: dict,
     scene: Optional[dict] = None,
     mood: str = "day_sunny",
 ) -> str:
     """Compile a 6-Layer Modular World Recipe into a rich 1080x1920 SVG document."""
-    from modules.scene_architect import embed_iconify_into_svg
+    from modules import scene_architect as _sa
+    from modules.focal_registry import resolve_focal_fragment
     from modules.svg_vector_engine import _sky_palette, _svg_sky_v2, _svg_wrap
 
-    rc = recipe if isinstance(recipe, dict) else {}
+    # Stream B: reconcile against bg_description (adds missing objects,
+    # gates misplaced ones) before any layer is painted.
+    rc, _reconcile_reasons = reconcile_recipe_with_description(recipe, scene)
     shell = str(rc.get("shell") or "outdoor_open").lower()
     if shell not in SPACE_SHELLS:
         shell = "outdoor_open"
@@ -452,7 +669,12 @@ def compile_world_recipe_to_svg(
                 slot_name = "center_back"
         px, py = _resolve_prop_slot_xy(slot_name, hy)
         sc_f = max(0.5, min(2.6, float(fp.get("scale") or 1.15)))
-        g_xml = embed_iconify_into_svg(q, px, py, size_px=210.0 * sc_f, flip_x=bool(fp.get("flip_x", False)))
+        # Stream B: hand-drawn registry first, Iconify only as fallback.
+        # The embed function is read off the module at call time so
+        # monkeypatch harnesses keep intercepting fallback queries.
+        g_xml, _src = resolve_focal_fragment(
+            q, px, py, size_px=210.0 * sc_f, flip_x=bool(fp.get("flip_x", False)),
+            embed_fn=_sa.embed_iconify_into_svg)
         if g_xml:
             parts.append(g_xml)
 
@@ -460,6 +682,57 @@ def compile_world_recipe_to_svg(
 
 
 def infer_offline_world_recipe(scene: dict, topic: str = "") -> Optional[dict]:
+    """Offline recipe + Stream B reconcile: same assembly as before,
+    then bg_description objects are added / misplaced focal props are
+    gated through reconcile_recipe_with_description (the helper shared
+    with the explicit-recipe compile path). Returns None unchanged.
+
+    Water-backdrop guard (same mechanism as the context gate): a
+    keyword-matched ocean recipe is only kept when the shot's place
+    has water/shore evidence (theme family, recipe-independent
+    bg_description phrases). When the place is positively dry (desert,
+    ice, city, forest, ruins, interior, underground) and nothing
+    names water, a water-only recipe is dropped so the theme preset
+    paints the actual ground — a narration that merely mentions a
+    ship must not turn a desert into an ocean — while a recipe that
+    carries described objects keeps them with the water backdrop
+    stripped. Unknown/generic/sky/space places keep the recipe: a
+    ship there implies its own water.
+    """
+    rc = _infer_offline_world_recipe_impl(scene, topic)
+    if rc is None:
+        return None
+    _implies_water = (
+        str(rc.get("floor_mat") or "").lower() == "water_surface"
+        or str(rc.get("horizon") or "").lower() == "ocean_waves"
+        or str(rc.get("shell") or "").lower() == "underwater"
+    )
+    if _implies_water:
+        from modules.context_gate import location_evidence, theme_family_for_scene
+        _ev = location_evidence(scene, theme_family_for_scene(scene))
+        if not (_ev["has_water"] or _ev["has_shore"]) and _ev["family"] in (
+            "desert", "ice", "city", "forest", "ruins", "interior", "underground",
+        ):
+            # The recipe's whole content is the water itself (no focal
+            # props, no arch modules: e.g. the open-sea ship view) — drop
+            # it so the theme preset paints the real ground.
+            if not rc.get("focal_props") and not rc.get("arch_modules"):
+                return None
+            # Otherwise the recipe carries described objects (a map, a
+            # compass, a skull) whose ocean backdrop is incidental: strip
+            # only the water implication and keep the objects.
+            rc = dict(rc)
+            if str(rc.get("floor_mat") or "").lower() == "water_surface":
+                rc["floor_mat"] = "concrete"
+            if str(rc.get("horizon") or "").lower() == "ocean_waves":
+                rc["horizon"] = "none"
+            if str(rc.get("shell") or "").lower() == "underwater":
+                rc["shell"] = "outdoor_open"
+    rc2, _reasons = reconcile_recipe_with_description(rc, scene)
+    return rc2
+
+
+def _infer_offline_world_recipe_impl(scene: dict, topic: str = "") -> Optional[dict]:
     """
     Offline 6-Axis Component Assembler:
     Synthesizes novel custom worlds (pirate ships, medieval dungeons, ramen stalls, alien caves,

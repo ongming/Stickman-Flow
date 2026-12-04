@@ -1256,6 +1256,15 @@ def render_time_deduped_scene(scene: Optional[dict]) -> Optional[dict]:
     into a shot carried by the actor / an fx overlay. Returns the original
     scene object unchanged when there is no shot intent or nothing to
     filter, so caching and legacy renders are unaffected.
+
+    Stream B: on a top-down shot the same copy also runs the
+    plan-view asset split (``split_plan_view_assets``): side-view
+    sprites are removed from ``animated_assets`` (they would float
+    over the map), flat-redrawable assets move to
+    ``_plan_view_flat_assets`` for the plan-view SVG to draw, and
+    every removal is recorded in ``_plan_view_asset_notes`` on the
+    copy — the same render-time-copy pattern as the dedup above, so
+    the saved scene dict is never mutated.
     """
     if not isinstance(scene, dict):
         return scene
@@ -1263,24 +1272,32 @@ def render_time_deduped_scene(scene: Optional[dict]) -> Optional[dict]:
     hero_prop = str(intent.get("hero_prop") or "")
     subject = str(intent.get("subject") or "")
     decision = _dedup_decision(hero_prop, subject, _resolve_overlay_fx(scene, intent))
-    if decision is None:
-        return scene
     out = dict(scene)
     changed = False
     recipe = scene.get("world_recipe")
-    if isinstance(recipe, dict) and isinstance(recipe.get("focal_props"), list):
+    if decision is not None and isinstance(recipe, dict) and isinstance(recipe.get("focal_props"), list):
         kept = [fp for fp in recipe["focal_props"] if not _focal_suppressed(fp, decision)]
         if len(kept) != len(recipe["focal_props"]):
             new_recipe = dict(recipe)
             new_recipe["focal_props"] = kept
             out["world_recipe"] = new_recipe
             changed = True
-    assets = scene.get("animated_assets")
-    if isinstance(assets, list):
+    assets = out.get("animated_assets")
+    if decision is not None and isinstance(assets, list):
         kept_a = [a for a in assets if not _asset_suppressed(a, decision)]
         if len(kept_a) != len(assets):
             out["animated_assets"] = kept_a
             changed = True
+    if _is_top_down_scene(scene):
+        from modules.vector_assets import split_plan_view_assets
+        assets2 = out.get("animated_assets")
+        if isinstance(assets2, list) and assets2:
+            kept_p, flat_p, notes_p = split_plan_view_assets(assets2, scene)
+            if kept_p != assets2 or flat_p or notes_p:
+                out["animated_assets"] = kept_p
+                out["_plan_view_flat_assets"] = flat_p
+                out["_plan_view_asset_notes"] = notes_p
+                changed = True
     return out if changed else scene
 
 
@@ -2803,6 +2820,87 @@ def _build_plan_view_svg(scene: dict, theme: str, mood: str, rng: random.Random)
     # faint rings still read as map markings, not sky).
     for rr, op in ((430, 0.26), (300, 0.32), (175, 0.38)):
         parts.append(f'<ellipse cx="540" cy="960" rx="{rr}" ry="{int(rr * 0.78)}" fill="none" stroke="#ffffff" stroke-width="6" stroke-opacity="{op}"/>')
+    # ── Stream B: the world recipe is consumed as a PLAN, not dropped.
+    # Focal props are drawn as flat registry glyphs at their slots
+    # (reconciled + context-gated, the same helper the side-view
+    # compiler uses); arch_modules are side-view wall geometry and are
+    # skipped with a recorded note instead of being drawn standing up
+    # on the map; animated assets redrawn flat come from the
+    # render-time split, and dropped side-view sprites are recorded
+    # in data-plan-view-notes rather than drawn silently.
+    plan_notes: list[str] = list(scene.get("_plan_view_asset_notes") or [])
+    _recipe = scene.get("world_recipe") if isinstance(scene.get("world_recipe"), dict) else None
+    if not _recipe:
+        try:
+            from modules.world_composer import infer_offline_world_recipe as _infer_rc
+            _recipe = _infer_rc(scene, str(scene.get("_topic") or ""))
+        except Exception:
+            _recipe = None
+    _arch_skipped: list[str] = []
+    if isinstance(_recipe, dict) and _recipe:
+        _arch_skipped = [str(m) for m in (_recipe.get("arch_modules") or [])]
+        if _arch_skipped:
+            plan_notes.append("plan_view_arch_skipped:" + ",".join(_arch_skipped))
+        try:
+            from modules.world_composer import _resolve_prop_slot_xy as _slot_xy, reconcile_recipe_with_description as _reconcile
+            from modules.focal_registry import plan_view_fragment_for_query as _plan_focal
+            _rc_eff, _rc_reasons = _reconcile(_recipe, scene)
+            plan_notes.extend(f"recipe_bg:{r}" for r in _rc_reasons)
+            for _fp in (_rc_eff.get("focal_props") or [])[:4]:
+                if not isinstance(_fp, dict):
+                    continue
+                _q = str(_fp.get("query") or "").strip()
+                if not _q:
+                    continue
+                _slot = str(_fp.get("slot") or "right_floor")
+                _px_n, _py_n = _slot_xy(_slot, 1460)
+                try:
+                    _sc = max(0.5, min(2.6, float(_fp.get("scale") or 1.15)))
+                except (TypeError, ValueError):
+                    _sc = 1.15
+                _frag, _src = _plan_focal(_q, _px_n * 1080.0, _py_n * 1920.0, (210.0 * _sc) / 200.0)
+                if _frag:
+                    parts.append(_frag)
+        except Exception:
+            pass
+    _flat_items = scene.get("_plan_view_flat_assets")
+    if _flat_items is None:
+        # Direct call without the render-time dedup copy: compute the
+        # split here so flat assets are still redrawn (the caller
+        # keeps its own animated_assets list untouched).
+        try:
+            from modules.vector_assets import split_plan_view_assets as _split_pv
+            _kept_pv, _flat_items, _notes_pv = _split_pv(scene.get("animated_assets") or [], scene)
+            plan_notes.extend(_notes_pv)
+        except Exception:
+            _flat_items = []
+    if _flat_items:
+        try:
+            from modules.vector_assets import plan_view_fragment as _pv_frag
+            from modules.focal_registry import plan_view_fragment_for_query as _plan_focal2
+            for _it in _flat_items:
+                if not isinstance(_it, dict):
+                    continue
+                try:
+                    _cx = float(_it.get("x", 0.5)) * 1080.0
+                    _cy = float(_it.get("y", 0.5)) * 1920.0
+                    _sm = float(_it.get("size_mult", 1.0) or 1.0)
+                except (TypeError, ValueError):
+                    continue
+                if _it.get("plan_kind") == "hero":
+                    _frag2, _w2 = _pv_frag(str(_it.get("plan_key") or ""), _cx, _cy, 0.45 * _sm, rng)
+                    if _frag2:
+                        parts.append(_frag2)
+                else:
+                    _frag2, _src2 = _plan_focal2(str(_it.get("plan_key") or ""), _cx, _cy, 1.05 * _sm)
+                    if _frag2:
+                        parts.append(_frag2)
+        except Exception:
+            pass
+    if plan_notes:
+        parts.append(f'<g data-plan-view-notes="{xml_esc(" | ".join(plan_notes))}"></g>')
+    if _arch_skipped:
+        parts.append(f'<g data-plan-arch-skipped="{xml_esc(",".join(_arch_skipped))}"></g>')
     intent = scene.get("shot_intent") if isinstance(scene.get("shot_intent"), dict) else {}
     hero_prop = str(intent.get("hero_prop") or "")
     if hero_prop:

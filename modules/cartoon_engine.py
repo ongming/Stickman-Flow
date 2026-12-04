@@ -705,10 +705,22 @@ def _draw_context_props(
     physics: str,
     t: float,
     theme: str,
+    scene: Optional[dict] = None,
 ) -> Image.Image:
-    """Overlay crisp, non-obstructive contextual 2D vector props matching scene semantics."""
+    """Overlay crisp, non-obstructive contextual 2D vector props matching scene semantics.
+
+    Stream B: spatial props pass the ONE shared context gate first
+    (``gate_context_tags``): a wall calendar, floating food or an ECG
+    panel is only drawn when the shot's place can hold it. ``scene``
+    is also what the calendar branch reads for the lighting mood —
+    previously it referenced an undefined name and would crash on
+    calendar shots; it is now an explicit, None-safe parameter.
+    """
     if not tags:
         return stage
+    if scene is not None:
+        from modules.context_gate import gate_context_tags
+        tags, _dropped = gate_context_tags(tags, scene, theme)
     W, H = stage.size
     s = W / 1080.0
     lw = max(3, int(5 * s))
@@ -725,7 +737,7 @@ def _draw_context_props(
         "human_body_inside", "inside_brain", "bloodstream", "stomach_interior",
         "lungs_airway", "cellular_micro",
     }
-    if tags.get("has_calendar") and theme not in outdoor_themes and str(scene.get("lighting_mood") or "").lower() != "backlit_nightmare":
+    if tags.get("has_calendar") and theme not in outdoor_themes and str((scene or {}).get("lighting_mood") or "").lower() != "backlit_nightmare":
         cx, cy = W * 0.14, H * 0.21
         _draw_outlined_box(d, cx, cy, 118 * s, 126 * s, (246, 248, 252), 0.0, lw, shadow=(214, 220, 232))
         _draw_outlined_box(d, cx, cy - 46 * s, 118 * s, 32 * s, (224, 52, 68), 0.0, lw, highlight=(246, 86, 102))
@@ -1518,7 +1530,7 @@ def _draw_world_stage(
         stage = _draw_particles_and_vignette(stage, eff_t, (255, 232, 140), 16)
 
     if scene is not None:
-        stage = _draw_context_props(stage, _extract_context_tags(scene), physics, t, theme)
+        stage = _draw_context_props(stage, _extract_context_tags(scene), physics, t, theme, scene=scene)
 
     if img.mode == stage.mode and img.size == stage.size:
         img.paste(stage)
@@ -2059,7 +2071,7 @@ def render_bg_layer(
         stage = rasterize_scene_vector_base(eff_scene, project_dir=pdir, canvas_size=canvas_size)
         if include_animated:
             stage = _draw_scene_props_layer(stage, scene, "bg", eff_t, cam_dx_norm=cam_dx_norm)
-            stage = composite_animated_assets(stage, anim_assets, "behind", t, dur, physics, cam_dx_norm=cam_dx_norm)
+            stage = composite_animated_assets(stage, anim_assets, "behind", t, dur, physics, cam_dx_norm=cam_dx_norm, scene=eff_scene)
             stage = _draw_bio_world_fx(stage, theme, eff_t, cam_dx_norm=cam_dx_norm)
         pcol = {
             "bedroom_night": (185, 220, 255),
@@ -2076,7 +2088,7 @@ def render_bg_layer(
         stage = _draw_particles_and_vignette(stage, eff_t, pcol, 10,
                                              vignette=not _svg_has_vignette(scene))
         if include_animated:
-            stage = composite_animated_assets(stage, anim_assets, "front", t, dur, physics, cam_dx_norm=cam_dx_norm)
+            stage = composite_animated_assets(stage, anim_assets, "front", t, dur, physics, cam_dx_norm=cam_dx_norm, scene=eff_scene)
             stage = _draw_scene_props_layer(stage, scene, "mid", eff_t, cam_dx_norm=cam_dx_norm)
         stage = _apply_scene_vfx(stage, scene, eff_t)
     except Exception as exc:
