@@ -2631,6 +2631,86 @@ def _r8a_cover_frac(inner, outer) -> float:
     return (ox * oy / area) if area > 0 else 0.0
 
 
+def _r9_ots_disc_cover_frac(bbox) -> float:
+    """Fraction of a design bbox covered by the OTS shoulder disc.
+
+    Round 9 measurement (c): the ``hard_occlusion`` term in
+    ``_enforce_primary_frame_prominence`` models only solid focal
+    occluders drawn IN FRONT of the primary, so a carrier sitting
+    under the fixed OTS shoulder disc (circle 150,1500 r=430 +
+    shoulder path, painted after focals, before the hero) could
+    "pass" the bar while being fully hidden on the rendered
+    frame — the Round 8 clamp fix was byte-identical on video
+    for exactly this reason. The single source of the disc
+    geometry is ``modules.svg_vector_engine._ots_disc_cover_frac``
+    (Round 9 Stream A, which owns the disc's paint order); this
+    helper lazy-imports it so no import cycle forms. The fallback
+    below is the same geometry (same constants, same 13x13 grid)
+    for trees that predate Stream A; it must stay identical to
+    the svg_vector_engine implementation. Never raises: on a bad
+    bbox the answer is 0.0 (no disc). The value is a RECORD
+    only — it never changes the pass/fail bar; the remedy for a
+    disc-covered carrier is Stream A's re-paint, recorded
+    separately in the SVG.
+    """
+    try:
+        from modules.svg_vector_engine import (
+            _ots_disc_cover_frac as _cover)
+        return float(_cover(bbox))
+    except Exception:
+        pass
+    try:
+        _x0, _y0, _x1, _y1 = (float(v) for v in bbox)
+        if _x1 <= _x0 or _y1 <= _y0:
+            return 0.0
+        _poly = ((-80.0, 1920.0), (60.0, 1620.0),
+                 (420.0, 1700.0), (540.0, 1920.0))
+
+        def _in_disc(_x, _y):
+            if (_x - 150.0) ** 2 + (_y - 1500.0) ** 2 <= 430.0 ** 2:
+                return True
+            _inside = False
+            _j = len(_poly) - 1
+            for _i in range(len(_poly)):
+                _xi, _yi = _poly[_i]
+                _xj, _yj = _poly[_j]
+                if ((_yi > _y) != (_yj > _y)) and (
+                        _x < (_xj - _xi) * (_y - _yi) / (_yj - _yi) + _xi):
+                    _inside = not _inside
+                _j = _i
+            return _inside
+
+        _hits = _tot = 0
+        for _i in range(13):
+            for _j in range(13):
+                _x = _x0 + (_i + 0.5) / 13 * (_x1 - _x0)
+                _y = _y0 + (_j + 0.5) / 13 * (_y1 - _y0)
+                _tot += 1
+                if _in_disc(_x, _y):
+                    _hits += 1
+        return _hits / _tot if _tot else 0.0
+    except Exception:
+        return 0.0
+
+
+def _r9_scene_is_ots(scene: dict) -> bool:
+    """True exactly when the SVG builders draw the OTS disc.
+
+    The disc is painted iff ``shot_intent.framing == "ots"`` in
+    both overlay builders (``_build_shot_intent_svg`` and
+    ``_build_recipe_hero_overlay``); this test mirrors that
+    condition verbatim, so the disc-cover record appears exactly
+    on the shots whose rendered frame actually contains the disc
+    — no false positives on other framings, no misses on OTS.
+    """
+    if not isinstance(scene, dict):
+        return False
+    _intent = scene.get("shot_intent")
+    if not isinstance(_intent, dict):
+        return False
+    return str(_intent.get("framing") or "").strip().lower() == "ots"
+
+
 def _r8a_fragment_bbox(fragment: str):
     """Transform-aware drawn bbox of one focal fragment string.
 
@@ -3186,6 +3266,10 @@ def _enforce_primary_frame_prominence(kept: list, scene: dict,
                                else _r8a_slot_box(str(other.get("slot") or "right_floor"),
                                                   o_scale, hy))
         actor_box = _r8a_actor_core_box(scene)
+        # Round 9 (c): whether this shot's rendered frame contains
+        # the OTS shoulder disc — computed once, from the same
+        # condition the SVG builders paint the disc under.
+        _is_ots = _r9_scene_is_ots(scene)
 
         def _measure(slot: str, scale: float):
             trial = dict(fp)
@@ -3211,8 +3295,14 @@ def _enforce_primary_frame_prominence(kept: list, scene: dict,
             hard = max((_r8a_cover_frac(bbox, ob) for ob in front_boxes),
                        default=0.0)
             actor = _r8a_cover_frac(bbox, actor_box) if actor_box else 0.0
+            # Round 9 (c): disc cover is measured on the trial bbox
+            # but never feeds the bar — the bar (share/hard) is
+            # unchanged; the record below models the disc honestly
+            # so a "passing" carrier that the disc hides is visible
+            # in the audit trail instead of silently passing.
+            ots_disc = _r9_ots_disc_cover_frac(bbox) if _is_ots else 0.0
             return {"slot": slot, "scale": scale, "bbox": bbox, "share": share,
-                    "hard": hard, "actor": actor,
+                    "hard": hard, "actor": actor, "ots_disc": ots_disc,
                     "visible": share * (1.0 - actor),
                     "passes": bool(share >= _PRIMARY_SHARE_FLOOR
                                    and hard <= _PRIMARY_OCCLUSION_BUDGET)}
@@ -3255,19 +3345,23 @@ def _enforce_primary_frame_prominence(kept: list, scene: dict,
             _reason_kind = ("primary_carrier_prominence_enforced"
                             if for_primary else "primary_prominence_enforced")
             _suffix = f":for_primary={for_primary}" if for_primary else ""
+            _disc = (f":ots_disc_cover={best['ots_disc']:.2f}"
+                     if _is_ots else "")
             reasons.append(
                 f"{_reason_kind}:{query}:"
                 f"{cur_slot}@{cur_scale:g}->{best['slot']}@{best['scale']:g}:"
                 f"share={best['share']:.3f}:hard_occlusion={best['hard']:.2f}:"
-                f"actor_cover={best['actor']:.2f}{_suffix}")
+                f"actor_cover={best['actor']:.2f}{_disc}{_suffix}")
         elif not best["passes"]:
             _reason_kind = ("primary_carrier_prominence_unmet"
                             if for_primary else "primary_prominence_unmet")
             _suffix = f":for_primary={for_primary}" if for_primary else ""
+            _disc = (f":ots_disc_cover={best['ots_disc']:.2f}"
+                     if _is_ots else "")
             reasons.append(
                 f"{_reason_kind}:{query}:"
                 f"share={best['share']:.3f}:hard_occlusion={best['hard']:.2f}:"
-                f"actor_cover={best['actor']:.2f}{_suffix}")
+                f"actor_cover={best['actor']:.2f}{_disc}{_suffix}")
     except Exception:
         return
 

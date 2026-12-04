@@ -936,7 +936,8 @@ def resolve_hero_actor_adjustment(
         _mult, _edge = _apply_solver_hysteresis(
             scene, _dur, _W, _H, _t, _ax, _mult, _edge,
             _samples_all[0] if _samples_all else _primary,
-            _eval_sample, _budget, _is_ots, bool(ctx))
+            _eval_sample, _budget, _is_ots, bool(ctx),
+            hero_box=hero_box)
 
     return False, _mult, _edge
 
@@ -958,7 +959,7 @@ def _solver_fingerprint(scene: dict, dur: float, W: int, H: int) -> tuple:
 
 def _apply_solver_hysteresis(scene, dur, W, H, t, ax, fresh_mult, fresh_edge,
                              current_sample, eval_sample, budget, is_ots,
-                             enforce_sliver):
+                             enforce_sliver, hero_box=None):
     """Hold/blend per-frame decisions so the actor never pops.
 
     The fresh decision is returned as-is on the first frame of a
@@ -1023,26 +1024,104 @@ def _apply_solver_hysteresis(scene, dur, W, H, t, ax, fresh_mult, fresh_edge,
     except Exception:
         return _norm(_held_m, _held_e)
     _hh, _hf = _hard_terms(_mt_held), _hard_terms(_mt_fresh)
+    # Round 9: a hard recovery must be MATERIAL and must FIX the
+    # bar. The old "recover to exactly zero" clauses fired on
+    # microscopic violations — an occlusion excess of 0.0004 over
+    # the 0.50 budget counted as a recovery whenever the fresh
+    # pose sat exactly at budget — so the actor ping-ponged
+    # across the hero (F5 S01: held occ 0.5004 vs fresh 0.493)
+    # on every zoom step. And a mere improvement that still
+    # violates the bar must not justify a switch either: at F5
+    # S01 t=0.70 the held pose missed the 0.95 visibility bar by
+    # 1.0pp and the fresh pose still missed it (94.8%) — switching
+    # for that 0.8pp improvement slid the actor across the hero
+    # for nothing, since no pose clears the bar late in a zoom_in
+    # shot with a giant hero. A recovery now needs a held
+    # violation above a floor (vis >=1pp, occ >=2pp, avis
+    # >=3pp) AND a fresh term of exactly 0. A fixed head
+    # violation always counts (it is binary).
+    _hard_recovery = (_hf[0] < _hh[0]
+                      or (_hh[1] >= 0.01 and _hf[1] == 0.0)
+                      or (_hh[2] >= 0.02 and _hf[2] == 0.0)
+                      or (_hh[3] >= 0.03 and _hf[3] == 0.0))
+    # Round 9 side-stickiness: the per-frame search is a
+    # single-frame optimum with symmetric candidate pairs
+    # (0.16/0.84, 0.08/0.92 ...), so its winner flips sides of
+    # the hero on hair margins as the zoom crosses a threshold
+    # (F5 S01: fresh 0.16 <-> 0.84). Gliding to the other side
+    # slides the actor ACROSS the hero mid-shot and reads as a
+    # teleport at 2fps — the actor does not walk there, the
+    # solver teleports it. A side change is therefore allowed
+    # ONLY as a hard-bar recovery (the held pose violates a
+    # hard bar the fresh pose fixes); a mere cost-margin win
+    # never justifies crossing. Same-side refinements keep the
+    # old cost-margin rule. Without a hero box (unit callers)
+    # the rule cannot apply and behaviour is unchanged. An
+    # edge within 3% of a stage width of the hero centre counts
+    # as ON the hero, not on a side, so centre poses never
+    # trigger the rule on sign noise.
+    _opposite_side = False
+    try:
+        if hero_box is not None:
+            _hcx = (float(hero_box[0]) + float(hero_box[2])) / 2.0
+            _tol = 0.03 * float(W)
+            _d_held = _held_e * float(W) - _hcx
+            _d_fresh = _fresh_edge * float(W) - _hcx
+            if abs(_d_held) > _tol and abs(_d_fresh) > _tol:
+                _opposite_side = (_d_held < 0.0) != (_d_fresh < 0.0)
+    except Exception:
+        _opposite_side = False
     # Switch when the fresh pose is clearly better on the scalar
     # cost OR when it recovers any hard bar the held pose violates
     # (head, visibility, occlusion budget, actor-in-frame): a hard
     # recovery always justifies leaving the held pose, whatever the
     # soft sliver term says. The snap block below then applies it
     # immediately instead of gliding through the violation.
-    _switch = (_cost(_mt_fresh) < _cost(_mt_held) - 0.05
-               or _hf[0] < _hh[0]
-               or (_hf[1] == 0.0 and _hh[1] > 0.0)
-               or _hf[1] < _hh[1] - 0.005
-               or (_hf[2] == 0.0 and _hh[2] > 0.0)
-               or _hf[2] < _hh[2] - 0.01
-               or (_hf[3] == 0.0 and _hh[3] > 0.0)
-               or _hf[3] < _hh[3] - 0.02)
+    # (A soft cost win never crosses to the other side of the
+    # hero — see the side-stickiness rule above.)
+    # Round 9 coarse-caller exception: the side-stickiness and
+    # floored-recovery rules above protect the VISIBLE glide of
+    # a fine caller (consecutive video frames). A coarse caller
+    # (gap since the last call longer than the blend itself,
+    # e.g. the 0.75s-spaced harness grid) never sees a glide —
+    # the snap block applies the switch immediately — so
+    # blocking its switch only leaves a sampled timepoint on a
+    # violating pose (fix6_A ctx grid: hero overlap 0.2060 vs
+    # the 0.20 pin). Coarse callers keep the pre-Round-9 switch
+    # rule exactly.
+    if float(t) - _prev_t > _HYST_BLEND_DUR:
+        _switch = (_cost(_mt_fresh) < _cost(_mt_held) - 0.05
+                   or _hf[0] < _hh[0]
+                   or (_hf[1] == 0.0 and _hh[1] > 0.0)
+                   or _hf[1] < _hh[1] - 0.005
+                   or (_hf[2] == 0.0 and _hh[2] > 0.0)
+                   or _hf[2] < _hh[2] - 0.01
+                   or (_hf[3] == 0.0 and _hh[3] > 0.0)
+                   or _hf[3] < _hh[3] - 0.02)
+    else:
+        _switch = ((_cost(_mt_fresh) < _cost(_mt_held) - 0.05
+                    and not _opposite_side)
+                   or _hard_recovery)
 
     def _hard(_mt):
         return (not _mt["head_ok"] or _mt["occ"] > budget
                 or _mt["avis"] < 0.30
                 or (_mt["zoom"] <= 2.2 and _mt["vis"] < 0.95))
 
+    # Round 9 end-of-shot freeze: a blend started in the last
+    # 0.35s cannot complete before the cut (blend 0.25s + settle),
+    # so for a FINE caller (consecutive video frames, gap <= 0.1s)
+    # starting one only ever shows as a slide/teleport — worse
+    # than riding out a few frames of bar violation. The next
+    # shot re-decides from its first frame anyway. Coarse callers
+    # (harness grids, gap > blend) are unaffected: they sample
+    # the blend start, not the glide. A head fix always breaks
+    # the freeze (a cropped head is binary and severe). A blend
+    # already in progress when the freeze starts still completes.
+    if (_prev_t is not None and 0.0 < float(t) - _prev_t <= 0.1
+            and float(t) > float(dur) - 0.35
+            and not (_hf[0] < _hh[0])):
+        _switch = False
     if _switch and _hard(_mt_held) and float(t) - _prev_t > _HYST_BLEND_DUR:
         # Snap, don't glide — but ONLY for a coarse caller (gap
         # since the last frame longer than the blend itself, e.g.

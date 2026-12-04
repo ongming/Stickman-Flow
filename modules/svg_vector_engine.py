@@ -4373,9 +4373,137 @@ def _build_plan_view_svg(scene: dict, theme: str, mood: str, rng: random.Random)
     return _svg_wrap("", "\n".join(parts))
 
 
+def _ots_disc_svg() -> str:
+    """The fixed OTS shoulder-foreground elements, verbatim.
+
+    Both overlay builders paint this identical pair (dark disc +
+    shoulder path) after the focals and before the hero. It is a
+    helper — not a new drawing — so the paint order change in
+    round 9 (carrier re-paint) and the disc-cover measurement in
+    world_composer read the SAME geometry from the constants
+    below, never a second copy of the numbers.
+    """
+    return (
+        '<circle cx="150" cy="1500" r="430" fill="#0b1220" stroke="#141724" stroke-width="7"/>'
+        '<path d="M-80,1920 Q60,1620 420,1700 L540,1920 Z" fill="#0b1220" stroke="#141724" stroke-width="6"/>'
+    )
+
+
+# OTS shoulder-disc geometry (design coordinates, 1080x1920). The
+# circle is convex and the shoulder path is a convex quad, so the
+# union test below is exact for the gate's grid samples.
+_OTS_DISC_CIRCLE = (150.0, 1500.0, 430.0)
+_OTS_SHOULDER_POLY = ((-80.0, 1920.0), (60.0, 1620.0),
+                      (420.0, 1700.0), (540.0, 1920.0))
+
+
+def _ots_disc_covers_point(x: float, y: float) -> bool:
+    """True when a design point lies under the OTS shoulder disc."""
+    _cx, _cy, _r = _OTS_DISC_CIRCLE
+    if (x - _cx) ** 2 + (y - _cy) ** 2 <= _r ** 2:
+        return True
+    # Point-in-convex-quad for the shoulder path (its Q control point
+    # is approximated by the straight top edge, as the painter draws
+    # it: the gate only needs the covered/visible decision, and the
+    # straight edge is the conservative (larger-cover) reading).
+    _poly = _OTS_SHOULDER_POLY
+    _inside = False
+    _j = len(_poly) - 1
+    for _i in range(len(_poly)):
+        _xi, _yi = _poly[_i]
+        _xj, _yj = _poly[_j]
+        if ((_yi > y) != (_yj > y)) and (
+                x < (_xj - _xi) * (y - _yi) / (_yj - _yi) + _xi):
+            _inside = not _inside
+        _j = _i
+    return _inside
+
+
+def _ots_disc_cover_frac(bbox, samples: int = 13) -> float:
+    """Fraction of a bbox (design coords) covered by the OTS disc.
+
+    Deterministic grid sample; a bbox whose every sample is covered
+    is fully hidden by the disc. Used as the re-paint gate (a
+    partially covered focal must NOT be re-drawn: its visible part
+    would double) and by the world_composer disc-cover record.
+    Never raises: on a bad bbox the answer is 0.0 (no re-paint).
+    """
+    try:
+        _x0, _y0, _x1, _y1 = (float(v) for v in bbox)
+        if _x1 <= _x0 or _y1 <= _y0:
+            return 0.0
+        _hits = 0
+        _tot = 0
+        for _i in range(samples):
+            for _j in range(samples):
+                _x = _x0 + (_i + 0.5) / samples * (_x1 - _x0)
+                _y = _y0 + (_j + 0.5) / samples * (_y1 - _y0)
+                _tot += 1
+                if _ots_disc_covers_point(_x, _y):
+                    _hits += 1
+        return _hits / _tot if _tot else 0.0
+    except Exception:
+        return 0.0
+
+
+def _r9_carrier_query_from_reasons(reasons) -> tuple[str, str]:
+    """(carrier query, primary asset) from a carrier-transfer reason.
+
+    The R8-INT transfer records exactly one structured reason per
+    shot (``primary_carrier_prominence_enforced:<carrier>:...:
+    for_primary=<primary>`` or the ``..._unmet`` twin when the bar
+    stays unmet). Parsing that record — not re-deriving the carrier
+    by a second rule — keeps the re-paint target identical to the
+    enforcement target. Returns ("", "") when no such reason exists.
+    Never raises.
+    """
+    try:
+        for _r in (reasons or []):
+            if not isinstance(_r, str):
+                continue
+            for _prefix in ("primary_carrier_prominence_enforced:",
+                            "primary_carrier_prominence_unmet:"):
+                if _r.startswith(_prefix):
+                    _rest = _r[len(_prefix):]
+                    _query = _rest.split(":", 1)[0].strip()
+                    _primary = ""
+                    _m = _rest.rsplit("for_primary=", 1)
+                    if len(_m) == 2:
+                        _primary = _m[1].strip().split(":")[0].split()[0]
+                    return _query, _primary
+    except Exception:
+        pass
+    return "", ""
+
+
+def _r9_carrier_repaint_group(entry: dict) -> str:
+    """Wrap a carrier fragment for its re-paint above the OTS disc.
+
+    The fragment string is the EXACT string the focal draw already
+    resolved (same resolve call, same slot/scale) — re-emitted
+    verbatim, never re-resolved at a new position — so the re-paint
+    cannot ghost or drift from the hidden original. The group
+    carries the repaint record in the data-carrier-repaint channel
+    (query, slot@scale, primary served), visible to QA extraction
+    without touching the scene's review channel.
+    """
+    _q = str(entry.get("query") or "")
+    _slot = str(entry.get("slot") or "")
+    try:
+        _sc = float(entry.get("scale") or 1.15)
+    except (TypeError, ValueError):
+        _sc = 1.15
+    _label = f"{_q}:{_slot}@{_sc:g}"
+    if entry.get("for_primary"):
+        _label += f":for_primary={entry['for_primary']}"
+    return (f'<g data-carrier-repaint="{xml_esc(_label)}">'
+            f"{entry.get('fragment') or ''}</g>")
+
+
 def _bg_object_overlay(scene: dict, floor_y: int = 1460,
                        preset_occluders=None,
-                       entries_out: Optional[list] = None) -> str:
+                       entries_out: Optional[list] = None,
+                       carrier_out: Optional[list] = None) -> str:
     """Midground objects from bg_description for no-recipe backdrops.
 
     Fix-6 Stream B: shots with no world_recipe (preset painter /
@@ -4400,7 +4528,11 @@ def _bg_object_overlay(scene: dict, floor_y: int = 1460,
     moves for the focal (solve_hero_placement), so counting it
     would move both sides at once. Final drawn bboxes are appended
     to ``entries_out`` when given, so the hero builder places
-    against the focal positions actually drawn.
+    against the focal positions actually drawn. ``carrier_out``
+    (Round 9) collects the carrier fragment for OTS re-paint: the
+    one fragment the loop resolved for the carrier named by the
+    reconcile record, only when the OTS disc covers its drawn bbox
+    almost entirely (see the capture site in the loop).
     """
     # Until-round-2: NO early return on an empty bg_description. The
     # shared reconcile consumes the scene diagram even with no prose
@@ -4414,6 +4546,12 @@ def _bg_object_overlay(scene: dict, floor_y: int = 1460,
         props, reasons = _fpd(scene)
     except Exception:
         return ""
+    # Round 9: the carrier whose prominence the R8-INT transfer
+    # enforced (if any) is named by the reconcile record. Its
+    # fragment is captured below, in the same draw loop that draws
+    # it the first time, for re-paint above the OTS disc by the
+    # OTS builders. No second derivation runs here.
+    _carrier_query, _carrier_primary = _r9_carrier_query_from_reasons(reasons)
     intent = scene.get("shot_intent") if isinstance(scene.get("shot_intent"), dict) else {}
     hero_prop = str(intent.get("hero_prop") or "")
     decision = _dedup_decision(hero_prop, str(intent.get("subject") or ""), list(intent.get("fx") or []))
@@ -4625,6 +4763,23 @@ def _bg_object_overlay(scene: dict, floor_y: int = 1460,
                     _drawn_box = _dbx
             except Exception:
                 pass
+            # Round 9 carrier capture: the fragment just resolved is
+            # the carrier's one true drawing. It is handed to the
+            # OTS builder ONLY when the shoulder disc covers it
+            # almost entirely (>=0.95 of its drawn bbox) — a
+            # partially covered focal keeps its single drawing, so
+            # no visible part can ever be drawn twice at an offset.
+            if (carrier_out is not None and _carrier_query
+                    and q == _carrier_query):
+                try:
+                    if _ots_disc_cover_frac(_drawn_box) >= 0.95:
+                        carrier_out.append({
+                            "query": q, "fragment": g_xml,
+                            "bbox": _drawn_box, "slot": slot_name,
+                            "scale": sc_f, "for_primary": _carrier_primary,
+                        })
+                except Exception:
+                    pass
             if _is_primary_fp:
                 _hard_p, _actor_p, _kinds_p = _cover_of(_drawn_box)
                 if _hard_p >= 0.50:
@@ -4662,6 +4817,88 @@ def _bg_object_overlay(scene: dict, floor_y: int = 1460,
     notes = f' data-bg-object-notes="{xml_esc(" | ".join(reasons))}"' if reasons else ""
     inner = "\n".join(drawn)
     return (f'<g data-bg-objects="{xml_esc(", ".join(queries))}"{notes}>\n{inner}\n</g>')
+
+
+def _r9_recipe_carrier_repaint(scene: dict, base_svg: str) -> list:
+    """Carrier re-paint entries for the recipe-overlay path (Round 9).
+
+    The recipe compiler already drew the focals into ``base_svg``
+    from the reconciled recipe. This helper re-runs that SAME
+    reconcile (pure: neither recipe nor scene is mutated) to find
+    the carrier the record names, re-resolves its fragment with
+    the compiler's own call (focal_registry, same slot/scale/
+    painter parameters, same horizon), and returns it ONLY when
+    the resolved fragment occurs VERBATIM in ``base_svg`` — proof
+    the geometry matches the drawing the compiler actually made
+    — and the disc covers its drawn bbox almost entirely. Any
+    mismatch fails closed with no re-paint: a re-paint at even
+    slightly wrong geometry would double-draw a visible focal.
+    Never raises.
+    """
+    try:
+        _recipe = scene.get("world_recipe")
+        if not isinstance(_recipe, dict):
+            return []
+        from modules.world_composer import (
+            reconcile_recipe_with_description as _reconcile,
+            resolve_camera_horizon_y as _hy_fn,
+            _resolve_prop_slot_xy as _slot_xy,
+        )
+        from modules.focal_registry import resolve_focal_fragment as _rff
+        from modules import scene_architect as _sa
+        _rc, _reasons = _reconcile(_recipe, scene)
+        _query, _primary = _r9_carrier_query_from_reasons(_reasons)
+        if not _query:
+            return []
+        _fp = None
+        for _cand in (_rc.get("focal_props") or []):
+            if isinstance(_cand, dict) and str(_cand.get("query") or "").strip() == _query:
+                _fp = _cand
+                break
+        if _fp is None:
+            return []
+        _shell = str(_rc.get("shell") or "outdoor_open").lower()
+        _hy = _hy_fn(str(scene.get("shot_type") or "medium").lower(), _shell)
+        _slot = str(_fp.get("slot") or "right_floor")
+        # Compiler ceiling rule, verbatim (compile_world_recipe_to_
+        # svg): a ceiling slot has no ceiling outdoors and is
+        # remapped to center_back unless the prop is a sky asset.
+        if _shell in ("outdoor_open", "elevated_deck") and _slot.strip().lower() in ("ceiling_center", "top_center"):
+            if not any(_k in _query.lower() for _k in ("cloud", "bird", "seagull", "sun", "moon", "star", "kite", "airplane")):
+                _slot = "center_back"
+        _px, _py = _slot_xy(_slot, _hy)
+        try:
+            _sc = max(0.5, min(2.6, float(_fp.get("scale") or 1.15)))
+        except (TypeError, ValueError):
+            _sc = 1.15
+        _kwargs = {"flip_x": bool(_fp.get("flip_x", False)),
+                   "embed_fn": _sa.embed_iconify_into_svg}
+        _pp = _fp.get("painter_params")
+        if isinstance(_pp, dict):
+            _kwargs["painter_params"] = _pp
+        _w, _h = _fp.get("width_px"), _fp.get("height_px")
+        if _w is not None and _h is not None:
+            try:
+                _kwargs["width_px"] = float(_w)
+                _kwargs["height_px"] = float(_h)
+            except (TypeError, ValueError):
+                pass
+        _frag, _src = _rff(_query, _px, _py, size_px=210.0 * _sc, **_kwargs)
+        if not _frag or _frag not in base_svg:
+            return []
+        try:
+            _dbx, _recx = _measured_fragment_bbox(_frag, asset=_query, source=_src)
+        except Exception:
+            _dbx = None
+        if _dbx is None:
+            _dbx = (_px * 1080.0 - 105.0 * _sc, _py * 1920.0 - 105.0 * _sc,
+                    _px * 1080.0 + 105.0 * _sc, _py * 1920.0 + 105.0 * _sc)
+        if _ots_disc_cover_frac(_dbx) < 0.95:
+            return []
+        return [{"query": _query, "fragment": _frag, "bbox": _dbx,
+                 "slot": _slot, "scale": _sc, "for_primary": _primary}]
+    except Exception:
+        return []
 
 
 def _build_recipe_hero_overlay(scene: dict, base_svg: str, mood: str, rng: random.Random) -> str:
@@ -4752,10 +4989,13 @@ def _build_recipe_hero_overlay(scene: dict, base_svg: str, mood: str, rng: rando
     # background/focal layers below, but never the hero above it.
     # (Fixed geometry/colour; only the paint order changed.)
     if framing == "ots":
-        parts.append(
-            '<circle cx="150" cy="1500" r="430" fill="#0b1220" stroke="#141724" stroke-width="7"/>'
-            '<path d="M-80,1920 Q60,1620 420,1700 L540,1920 Z" fill="#0b1220" stroke="#141724" stroke-width="6"/>'
-        )
+        parts.append(_ots_disc_svg())
+        # Round 9: a carrier the reconcile record enforced is
+        # re-painted verbatim ABOVE the disc, BELOW the hero. The
+        # disc would otherwise hide the carrier's whole slot at
+        # every enforced scale (round-8 integration finding).
+        for _cr in _r9_recipe_carrier_repaint(scene, base_svg):
+            parts.append(_r9_carrier_repaint_group(_cr))
     if hero_prop:
         frag, _hero_w = _hero_fragment(hero_prop, hero_cx, hero_cy, hero_s, rng, anchor=anchor)
         parts.append(frag)
@@ -4857,7 +5097,9 @@ def _build_shot_intent_svg(scene: dict, theme: str, mood: str, rng: random.Rando
         # Round 4-A: the overlay reports the bboxes it actually drew
         # (after any slot retry) so the hero places against them.
         _focal_entries: list[dict] = []
-        _bg_ov = _bg_object_overlay(scene, floor_y, entries_out=_focal_entries)
+        _carrier_frags: list[dict] = []
+        _bg_ov = _bg_object_overlay(scene, floor_y, entries_out=_focal_entries,
+                                    carrier_out=_carrier_frags)
         if _bg_ov:
             parts.append(_bg_ov)
 
@@ -4902,10 +5144,12 @@ def _build_shot_intent_svg(scene: dict, theme: str, mood: str, rng: random.Rando
     # sky/ground/focal layers below, but never the hero above it.
     # (Fixed geometry/colour; only the paint order changed.)
     if framing == "ots":
-        parts.append(
-            '<circle cx="150" cy="1500" r="430" fill="#0b1220" stroke="#141724" stroke-width="7"/>'
-            '<path d="M-80,1920 Q60,1620 420,1700 L540,1920 Z" fill="#0b1220" stroke="#141724" stroke-width="6"/>'
-        )
+        parts.append(_ots_disc_svg())
+        # Round 9: carrier re-paint above the disc, below the hero
+        # (same mechanism as the recipe overlay; the fragments were
+        # captured verbatim by _bg_object_overlay above).
+        for _cr in _carrier_frags:
+            parts.append(_r9_carrier_repaint_group(_cr))
     frag, _hero_w = _hero_fragment(hero_prop, hero_cx, hero_cy, hero_s, rng, anchor=anchor)
     parts.append(frag)
     # Round 4-A: visibility decisions on the existing
