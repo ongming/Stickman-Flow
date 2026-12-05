@@ -867,6 +867,11 @@ def _cap_counts(kept, hy: int = 1460) -> tuple[dict, int]:
             continue
         if fp.get("width_px") is not None or fp.get("height_px") is not None:
             continue
+        if fp.get("from_shot_spec"):
+            # DRAWPATh-A: an authored shot_spec placement is an
+            # explicit per-shot placement, like a diagram prop: it
+            # never counts against the per-layer/total caps.
+            continue
         if _is_support_query(str(fp.get("query") or "")):
             continue
         per_layer[_kept_prop_layer(fp, hy)] += 1
@@ -906,6 +911,10 @@ def _enforce_layer_caps_post_marking(kept: list, scene: dict, reasons: list[str]
                 return False
             if fp.get("width_px") is not None or fp.get("height_px") is not None:
                 return False
+            if fp.get("from_shot_spec"):
+                # DRAWPATh-A: authored spec placements are never
+                # cap-orphans (see _cap_counts).
+                return False
             mark = fp.get("support_of")
             if mark is not None:
                 tgts = mark if isinstance(mark, (list, tuple)) else [mark]
@@ -930,6 +939,8 @@ def _enforce_layer_caps_post_marking(kept: list, scene: dict, reasons: list[str]
                 continue
             q = str(fp.get("query") or "").strip()
             if not q or not _is_support_query(q):
+                continue
+            if fp.get("from_shot_spec"):
                 continue
             if not _counted(fp):
                 continue
@@ -4050,6 +4061,291 @@ def _enforce_primary_frame_prominence(kept: list, scene: dict,
         return
 
 
+# ── DRAWPATh-A: shot_spec objects drive kept construction ─────────────────
+# Before this change the composer record and both draw paths consumed
+# the SAME reconcile kept list, but that list was built only from the
+# scene diagram + bg_description prose: a shot_spec object was merely
+# MATCHED against it for the record, never built into it, so an
+# authored object the prose never named (or named differently) drew
+# nothing. This helper is the ONE merge point: it runs inside
+# reconcile_recipe_with_description, after the diagram + prose
+# loops and before repetition demotion / support marking / cap
+# enforcement / primary prominence, so every consumer of reconcile
+# (the recipe compiler, the no-recipe overlay via
+# focal_props_for_description, the composer record, the plan-view
+# compiler, the depth solver) sees the SAME kept list — never a
+# second, re-derived one. It reads ONLY shot_spec objects[] (the
+# render-time copy's spec: authored wins, else the render derivation
+# populate_render_spec already placed upstream — no derivation is
+# run here, and narration / title / prose are never read to infer
+# objects). Spec objects are NOT context-gated and NOT cap-counted:
+# they are explicit per-shot placements, like diagram props; the
+# context gate vets inferred props only. Render-time dedup is
+# untouched: a merged prop that duplicates the hero is still
+# suppressed at draw time (_focal_suppressed /
+# _r8a_suppressed_indices) and still recorded as suppressed. The
+# _plan_no_props / _plan_no_gfx flags clear animated_assets /
+# scene_props / dynamic_prop only; they never touch shot_spec or
+# this merge. Never raises: on any unexpected failure `kept` and
+# `reasons` are restored to their pre-merge state (the pre-merge
+# behaviour) instead of crashing the render.
+
+
+def _spec_painter_fallback_fragment(query: str, x_norm: float, y_norm: float,
+                                  size_px: float = 220.0, flip_x: bool = False,
+                                  painter_params=None, width_px=None,
+                                  height_px=None) -> tuple[str, str]:
+    """Last-resort painter fragment for a spec-driven prop, or ("", "").
+
+    Follow-up (stream E probe): the single resolver cannot reach 14
+    painter canonicals whose fragment lives in object_painters but
+    not in _FRAGMENTS (``painter_unreachable``), and two of them —
+    ``clouds`` and ``smoke`` — have no canonical at all
+    (``canonical_query`` returns ""), so no canonical-keyed resolve
+    branch can ever reach them. This fallback is the in-scope
+    alternative to an alias in focal_registry._QUERY_ALIASES (a
+    forbidden file): when the normalised query is EXACTLY a painter
+    key (``_focal_norm`` with spaces as underscores — no substring,
+    no fuzzy match, no other query can be claimed), the painter
+    itself draws it, wrapped with focal_registry._wrap exactly as
+    resolve_focal_fragment wraps a registry painter entry.
+
+    Callers MUST invoke it only for spec-driven props (``from_shot_spec``)
+    and only AFTER the single resolver (registry -> library ->
+    painter) and, in the compile path, before the Iconify fallback —
+    so the order registry -> library -> painter is preserved and
+    no-spec scenes are untouched. Never raises.
+    """
+    try:
+        key = _focal_norm(query).replace(" ", "_")
+        if not key:
+            return "", ""
+        from modules.object_painters import PAINTER_CANONICALS, paint_object
+        if key not in PAINTER_CANONICALS:
+            return "", ""
+        inner = paint_object(key, painter_params)
+        if not inner:
+            return "", ""
+        from modules.focal_registry import _wrap as _focal_wrap
+        cx = max(0.0, min(1.0, float(x_norm))) * 1080.0
+        cy = max(0.0, min(1.0, float(y_norm))) * 1920.0
+        frag = _focal_wrap(key, inner, cx, cy, float(size_px), 0.0,
+                           flip_x, width_px=width_px, height_px=height_px)
+        return (frag, f"painter:{key}") if frag else ("", "")
+    except Exception:
+        return "", ""
+
+
+def _spec_slot_text(obj: dict, layer: str, used_slots: set) -> str:
+    """Slot text for one spec object: dict {x,y} -> xy:, else named.
+
+    A missing / malformed slot takes the first free slot in the
+    layer's preference order (the same free-slot rule the prose
+    loop uses), so two spec objects never stack on one slot by
+    default. Never raises.
+    """
+    raw = obj.get("slot") if isinstance(obj, dict) else None
+    if isinstance(raw, dict):
+        try:
+            return "xy:%.3f:%.3f" % (float(raw["x"]), float(raw["y"]))
+        except (TypeError, ValueError, KeyError):
+            pass
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    for cand in _SLOT_PREFS_BY_LAYER.get(layer, _SLOT_PREFS_BY_LAYER["midground"]):
+        if cand not in used_slots:
+            return cand
+    return _SLOT_PREFS_BY_LAYER.get(layer, _SLOT_PREFS_BY_LAYER["midground"])[0]
+
+
+def _merge_shot_spec_objects(kept: list, scene: dict, reasons: list) -> None:
+    """Merge shot_spec objects[] into `kept`, in place (never raises).
+
+    See _merge_shot_spec_objects_impl for the merge itself. On any
+    unexpected failure the kept list and reasons are restored to
+    their pre-merge state, so a malformed spec can never crash a
+    render or leave a half-merged list behind.
+    """
+    try:
+        _snapshot = [dict(fp) if isinstance(fp, dict) else fp for fp in kept]
+        _reasons_len = len(reasons)
+    except Exception:
+        return
+    try:
+        _merge_shot_spec_objects_impl(kept, scene, reasons)
+    except Exception:
+        try:
+            kept[:] = _snapshot
+            del reasons[_reasons_len:]
+        except Exception:
+            pass
+
+
+def _merge_shot_spec_objects_impl(kept: list, scene: dict, reasons: list) -> None:
+    """Merge shot_spec objects[] into `kept`, in place.
+
+    Dedup against props already kept (a kept prop naming the same
+    object is UPGRADED to the spec's slot / scale / layer / depth
+    and marked, never drawn twice); a spec object nothing kept
+    names is appended with the spec's slot (dict {x,y} -> xy:
+    centre, named slot as-is), scale clamped to
+    0.5.._PRIMARY_MAX_SCALE, layer/depth from the spec (depth grade
+    when the spec gives no scale/depth). Identity is the
+    normalised asset name, or the shared canonical when the
+    names differ — EXCEPT that two different painter keys are
+    always two distinct objects (``debris``/``rubble``,
+    ``speed_lines``/``speed_streaks`` share a painter family but
+    are distinct spec placements, never one dedup victim). A spec
+    component covered by a kept combined whole is skipped with a
+    reason; a spec whole replaces kept components with a reason.
+    Only an effect-phrase asset with no canonical AND no painter
+    key is dropped as undrawable (``smoke`` is a painter object,
+    not an effect phrase, and is kept).
+    """
+    try:
+        entries = _shot_spec_entries(scene)
+    except Exception:
+        return
+    if not entries:
+        return
+    try:
+        from modules.focal_registry import canonical_query as _cq
+    except Exception:
+        _cq = None  # type: ignore
+    try:
+        from modules.object_painters import PAINTER_CANONICALS as _pc
+    except Exception:
+        _pc = frozenset()
+
+    def _canon(query: str) -> str:
+        if _cq is None:
+            return ""
+        try:
+            return str(_cq(str(query or "")) or "")
+        except Exception:
+            return ""
+
+    def _painter_key(query: str):
+        _nk = _focal_norm(query).replace(" ", "_")
+        return _nk if _nk and _nk in _pc else None
+
+    def _kept_match_index(norm_key: str, canon: str, painter_key):
+        for _i, _fp in enumerate(kept):
+            if not isinstance(_fp, dict):
+                continue
+            _fq = str(_fp.get("query") or "").strip()
+            if not _fq:
+                continue
+            if _focal_norm(_fq).replace(" ", "_") == norm_key:
+                return _i
+            if canon and _canon(_fq) == canon:
+                _fpk = _painter_key(_fq)
+                if painter_key is not None and _fpk is not None \
+                        and _fpk != painter_key:
+                    continue
+                return _i
+        return None
+
+    used_slots = {str(_fp.get("slot") or "") for _fp in kept
+                  if isinstance(_fp, dict)}
+    seen_spec: set[tuple] = set()
+    for obj in entries:
+        if not isinstance(obj, dict):
+            continue
+        asset = str(obj.get("asset") or obj.get("query")
+                    or obj.get("name") or "").strip()
+        if not asset:
+            continue
+        norm_key = _focal_norm(asset).replace(" ", "_")
+        if not norm_key:
+            continue
+        canon = _canon(asset)
+        if not canon and _painter_key(asset) is None \
+                and any(w in _EFFECT_WORDS for w in asset.lower().split()):
+            reasons.append(f"spec_object_undrawable:{asset}:effect_not_object")
+            continue
+        raw_layer = str(obj.get("layer") or "").strip().lower()
+        # Slot first when the layer is missing/invalid: the layer
+        # is then derived from the slot, as for kept props.
+        _slot_probe = obj.get("slot")
+        if raw_layer in _SCENE_OBJECT_LAYERS:
+            layer = raw_layer
+        elif isinstance(_slot_probe, (str, dict)):
+            _probe_text = _spec_slot_text(obj, "midground", set())
+            layer = _prop_layer_for_slot(_probe_text)
+        else:
+            layer = "midground"
+        slot = _spec_slot_text(obj, layer, used_slots)
+        used_slots.add(slot)
+        if (norm_key, slot) in seen_spec:
+            continue
+        seen_spec.add((norm_key, slot))
+        try:
+            scale = float(obj.get("scale"))
+        except (TypeError, ValueError):
+            scale = 0.0
+        if scale <= 0:
+            try:
+                scale = depth_scale_for_layer(
+                    layer, obj.get("depth"))
+            except Exception:
+                scale = 1.15
+        scale = max(0.5, min(_PRIMARY_MAX_SCALE, scale))
+        try:
+            depth = float(obj.get("depth"))
+        except (TypeError, ValueError):
+            depth = _LAYER_DEPTH[layer]
+        # A spec component covered by a kept combined whole adds
+        # nothing (the whole already draws it).
+        if canon:
+            _covered = False
+            for _fp in kept:
+                if not isinstance(_fp, dict):
+                    continue
+                _whole = _canon(str(_fp.get("query") or ""))
+                if _whole and _whole in _COMBINED_PARTS \
+                        and canon in _COMBINED_PARTS[_whole]:
+                    _covered = True
+                    break
+            if _covered:
+                reasons.append(f"spec_object_covered:{asset}")
+                continue
+        # A spec whole replaces kept components (their slot is
+        # superseded by the spec's own slot).
+        if canon and canon in _COMBINED_PARTS:
+            _victims = [fp for fp in kept
+                        if isinstance(fp, dict)
+                        and _canon(str(fp.get("query") or "")) in _COMBINED_PARTS[canon]]
+            if _victims:
+                reasons.append(
+                    "spec_object_merged:" + ",".join(
+                        str(v.get("query")) for v in _victims) + f"->{asset}")
+                kept[:] = [fp for fp in kept if fp not in _victims]
+        _match_idx = _kept_match_index(norm_key, canon, _painter_key(asset))
+        existing_fp = kept[_match_idx] if _match_idx is not None else None
+        if existing_fp is not None:
+            try:
+                _changed = (
+                    str(existing_fp.get("slot") or "") != slot
+                    or float(existing_fp.get("scale") or 0) != scale
+                    or str(existing_fp.get("layer") or "").strip().lower() != layer
+                    or float(existing_fp.get("depth") or 0) != depth)
+            except (TypeError, ValueError):
+                _changed = True
+            if _changed:
+                reasons.append(f"spec_object_positioned:{asset}")
+            existing_fp["slot"] = slot
+            existing_fp["scale"] = scale
+            existing_fp["layer"] = layer
+            existing_fp["depth"] = depth
+            existing_fp["from_shot_spec"] = True
+            continue
+        new_fp = {"query": asset, "slot": slot, "scale": scale,
+                  "layer": layer, "depth": depth,
+                  "from_shot_spec": True}
+        kept.append(new_fp)
+
+
 def reconcile_recipe_with_description(recipe, scene: Optional[dict] = None, episode_scenes=None) -> tuple[dict, list[str]]:
     """Add bg_description objects missing from a recipe; gate the rest.
 
@@ -4109,6 +4405,13 @@ def reconcile_recipe_with_description(recipe, scene: Optional[dict] = None, epis
         if not q:
             continue
         from modules.focal_registry import canonical_query as _cq
+        if fp.get("from_shot_spec"):
+            # DRAWPATh-A: a spec placement merged by an earlier
+            # reconcile (re-reconcile path, e.g. infer -> compile)
+            # keeps its authored geometry: it is not an inferred
+            # prop, so the context gate must not re-vet it.
+            existing.append(dict(fp))
+            continue
         if not _cq(q) and any(w in _EFFECT_WORDS for w in q.lower().split()):
             # An effect phrase ("rings spreading") is not a drawable
             # object: drop it with a reason instead of letting it
@@ -4358,6 +4661,14 @@ def reconcile_recipe_with_description(recipe, scene: Optional[dict] = None, epis
             kept.append({"query": obj["query"], "slot": slot, "scale": 1.15,
                          "layer": layer, "depth": _LAYER_DEPTH[layer]})
             existing.add(ident)
+    # DRAWPATh-A: authored shot_spec objects drive kept construction.
+    # Runs after the diagram + prose loops and before repetition
+    # demotion / support marking / cap enforcement / primary
+    # prominence, so the merged props get the same exemptions,
+    # marking and prominence enforcement as every other kept prop,
+    # and so the record (which re-runs this reconcile) measures
+    # the exact list the draw paths draw.
+    _merge_shot_spec_objects(kept, scene, reasons)
     # R4-D: demote template focal props that repeat identically across
     # the episode without this shot naming them. Applied last, on the
     # kept list only: gating / diagram / cap / rule 3c above are
@@ -4919,11 +5230,45 @@ def compile_world_recipe_to_svg(
         # monkeypatch harnesses keep intercepting fallback queries.
         # Stream B (until-clean): a diagram-derived prop carries its
         # painter parameters + explicit box; both reach the painter.
-        g_xml, _src = resolve_focal_fragment(
-            q, px, py, size_px=210.0 * sc_f, flip_x=bool(fp.get("flip_x", False)),
-            embed_fn=_sa.embed_iconify_into_svg,
-            painter_params=fp.get("painter_params") if isinstance(fp.get("painter_params"), dict) else None,
-            width_px=fp.get("width_px"), height_px=fp.get("height_px"))
+        # DRAWPATh-A: a spec-driven prop resolves through the single
+        # scene_architect resolver (registry -> vendored library ->
+        # painter) — the same resolver the no-recipe overlay uses —
+        # with the registry/Iconify call below as fallback when it
+        # returns no fragment (e.g. a painter canonical the resolver
+        # cannot reach yet, or an Iconify-only query). Non-spec
+        # props keep the exact old call, so scenes without a spec
+        # render byte-identically.
+        _pp = fp.get("painter_params") if isinstance(fp.get("painter_params"), dict) else None
+        if fp.get("from_shot_spec"):
+            try:
+                g_xml, _src = _sa.resolve_scene_object_fragment(
+                    q, px, py, size_px=210.0 * sc_f, flip_x=bool(fp.get("flip_x", False)),
+                    painter_params=_pp, width_px=fp.get("width_px"), height_px=fp.get("height_px"))
+            except Exception:
+                g_xml, _src = "", "unresolved"
+            if not g_xml:
+                # Stream E follow-up: exact-key painter fallback
+                # (clouds / smoke have no canonical; the other
+                # painter_unreachable canonicals never reach the
+                # resolver's painter step). Registry -> library ->
+                # painter order is preserved: this runs only after
+                # the single resolver returned nothing, and before
+                # the Iconify fallback below.
+                g_xml, _src = _spec_painter_fallback_fragment(
+                    q, px, py, size_px=210.0 * sc_f, flip_x=bool(fp.get("flip_x", False)),
+                    painter_params=_pp, width_px=fp.get("width_px"), height_px=fp.get("height_px"))
+            if not g_xml:
+                g_xml, _src = resolve_focal_fragment(
+                    q, px, py, size_px=210.0 * sc_f, flip_x=bool(fp.get("flip_x", False)),
+                    embed_fn=_sa.embed_iconify_into_svg,
+                    painter_params=_pp,
+                    width_px=fp.get("width_px"), height_px=fp.get("height_px"))
+        else:
+            g_xml, _src = resolve_focal_fragment(
+                q, px, py, size_px=210.0 * sc_f, flip_x=bool(fp.get("flip_x", False)),
+                embed_fn=_sa.embed_iconify_into_svg,
+                painter_params=_pp,
+                width_px=fp.get("width_px"), height_px=fp.get("height_px"))
         if g_xml:
             parts.append(g_xml)
         else:

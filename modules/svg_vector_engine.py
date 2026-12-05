@@ -4648,6 +4648,32 @@ def _bg_object_overlay(scene: dict, floor_y: int = 1460,
         props, reasons = _fpd(scene)
     except Exception:
         return ""
+    # DRAWPATH-INT (integration fix 7): paint in depth order, like
+    # compile_world_recipe_to_svg (stable sort by layer rank, then
+    # depth). The overlay previously painted kept order, in which
+    # authored spec props are appended in spec order (foreground
+    # first) — so background spec props painted AFTER (on top of)
+    # foreground spec props: on the golden S02 frame, sorting
+    # changes 8.4% of pixels (mean absdiff 4.22, fresh-process
+    # probe), i.e. background ink was wrongly covering foreground
+    # ink. Scope is deliberately narrow: only scenes carrying an
+    # AUTHORED shot_spec (non-empty objects[], not the
+    # render-derived copy) are reordered. No-spec and render-derived
+    # scenes keep their exact old order (byte-identical guard).
+    _spec7 = scene.get("shot_spec") if isinstance(scene, dict) else None
+    if (isinstance(_spec7, dict) and isinstance(_spec7.get("objects"), list)
+            and len(_spec7["objects"]) > 0
+            and scene.get("_shot_spec_source") != "render_derived"):
+        try:
+            from modules.world_composer import (
+                _LAYER_RANK as _rank7, _kept_prop_depth as _kpd7,
+                _kept_prop_layer as _kpl7)
+            props = sorted(
+                props,
+                key=lambda fp: (_rank7.get(_kpl7(fp, floor_y), 2),
+                                _kpd7(fp, floor_y)))
+        except Exception:
+            pass
     # Round 9: the carrier whose prominence the R8-INT transfer
     # enforced (if any) is named by the reconcile record. Its
     # fragment is captured below, in the same draw loop that draws
@@ -4848,6 +4874,27 @@ def _bg_object_overlay(scene: dict, floor_y: int = 1460,
         except Exception:
             g_xml, _src = _rff(q, px, py, size_px=210.0 * sc_f, flip_x=bool(fp.get("flip_x", False)))
             _src = "registry" if _src == "hand_drawn" else str(_src)
+        if not g_xml and fp.get("from_shot_spec"):
+            # DRAWPATh-A + stream E follow-up, spec props only:
+            # exact-key painter fallback (clouds / smoke have no
+            # canonical; the other painter_unreachable canonicals
+            # never reach the resolver's painter step), then the
+            # Iconify fallback for queries no painter owns (e.g.
+            # a car). Order stays registry -> library -> painter
+            # -> Iconify; non-spec props keep the exact old path,
+            # so scenes without a spec render byte-identically.
+            try:
+                from modules.world_composer import (
+                    _spec_painter_fallback_fragment as _spec_paint_fb)
+                _pp_ov = fp.get("painter_params") if isinstance(fp.get("painter_params"), dict) else None
+                g_xml, _src = _spec_paint_fb(
+                    q, px, py, size_px=210.0 * sc_f, flip_x=bool(fp.get("flip_x", False)),
+                    painter_params=_pp_ov, width_px=fp.get("width_px"), height_px=fp.get("height_px"))
+            except Exception:
+                g_xml, _src = "", "unresolved"
+            if not g_xml:
+                g_xml, _src = _rff(q, px, py, size_px=210.0 * sc_f, flip_x=bool(fp.get("flip_x", False)))
+                _src = "registry" if _src == "hand_drawn" else str(_src)
         reasons.append(f"resolve_source:{q}:{_src}")
         if g_xml:
             drawn.append(g_xml)

@@ -189,9 +189,16 @@ _QUERY_ALIASES = {
     # R6-E: painter-family phrases (modules/object_painters.py). These
     # canonicals are painter families, not registry fragments; the
     # alias only gives canonical_query() a stable name for them.
-    # A bare "smoke" is deliberately NOT aliased: the gate classifies
-    # smoke as atmosphere/non-focal, and the painter is reached via
-    # "tire smoke" / "smoke plume" or directly via paint_object().
+    # DRAWPATH-B: "clouds", "smoke" and "hydrant spray" are aliased
+    # too — without a name, canonical_query() returned "" and the
+    # painter branch in resolve_focal_fragment() could never fire
+    # for them. The atmosphere gate (_EFFECT_WORDS in
+    # world_composer) is a separate word list and is unaffected;
+    # "cloud" (singular) stays unaliased: it collides with the
+    # vendored library cloud assets.
+    "clouds": "clouds",
+    "smoke": "smoke",
+    "hydrant spray": "hydrant_spray",
     "rubble": "rubble",
     "debris": "rubble",
     "cracked ground": "cracked_ground",
@@ -243,6 +250,14 @@ _QUERY_ALIASES = {
     # across vendored sets, so they resolve only via the qualified
     # "set:name" id or via the registry/painter that already owns
     # the name (see UNMAPPED_FILENAME_STEMS).
+    # DRAWPATH-B GAP objects (modules/object_painters.py): a car and
+    # a brick storefront. Painter canonicals, not registry fragments.
+    "car": "car",
+    "cars": "car",
+    "yellow car": "car",
+    "car yellow": "car",
+    "brick storefront": "brick_storefront",
+    "brick storefronts": "brick_storefront",
     "fern": "fern",
     "waterfall": "waterfall",
     "island": "island",
@@ -1284,7 +1299,8 @@ def resolve_focal_fragment(query: str, x_norm: float, y_norm: float,
                            height_px: float = None) -> tuple[str, str]:
     """Return (svg_group, source) for one focal prop.
 
-    Registry first; Iconify only when the registry has no fragment for
+    Registry first, then a parameterised painter for painter
+    canonicals outside the registry; Iconify only when neither has
     the query. ``embed_fn`` overrides the Iconify call (the compile
     path passes the call-time ``scene_architect`` attribute so
     monkeypatch harnesses keep intercepting fallback queries).
@@ -1295,14 +1311,29 @@ def resolve_focal_fragment(query: str, x_norm: float, y_norm: float,
     canonical = canonical_query(query)
     cx = max(0.0, min(1.0, float(x_norm))) * 1080.0
     cy = max(0.0, min(1.0, float(y_norm))) * 1920.0
+    from modules.object_painters import PAINTER_CANONICALS
     if canonical and canonical in _FRAGMENTS:
-        from modules.object_painters import PAINTER_CANONICALS
         if canonical in PAINTER_CANONICALS:
             inner = _paint(canonical, painter_params)
         else:
             inner = _FRAGMENTS[canonical]()
         return _wrap(canonical, inner, cx, cy, size_px, rot_deg, flip_x,
                      width_px=width_px, height_px=height_px), "hand_drawn"
+    # DRAWPATH-B: painter canonicals that are NOT registry fragments
+    # (clouds / rubble / smoke / speed streaks / ...) reach their
+    # parameterised painter here, with the same _paint /
+    # painter_params / width_px / height_px handling and the same
+    # "hand_drawn" source as the fragments above. _FRAGMENTS is
+    # deliberately NOT extended: HAND_DRAWN_QUERIES keeps its
+    # separate registry-only meaning, and the library-first order
+    # in scene_architect.resolve_scene_object_fragment is untouched
+    # (this function is only its step-3 fallback). An empty painter
+    # result falls through to Iconify, as before.
+    if canonical and canonical in PAINTER_CANONICALS:
+        inner = _paint(canonical, painter_params)
+        if inner:
+            return _wrap(canonical, inner, cx, cy, size_px, rot_deg, flip_x,
+                         width_px=width_px, height_px=height_px), "hand_drawn"
     if embed_fn is None:
         from modules import scene_architect as _sa
         embed_fn = _sa.embed_iconify_into_svg

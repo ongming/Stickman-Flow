@@ -118,6 +118,19 @@ _PALETTES = {
         "dark": {"body": "#57534e", "trim": "#292524", "accent": "#a8a29e"},
         "white": {"body": "#ffffff", "trim": "#e2e8f0", "accent": "#ffffff"},
     },
+    # DRAWPATH-B: golden S02 GAP objects (car / brick storefront).
+    # Same {body, trim, accent} shape; glass/water colours stay fixed
+    # inside the painters so a palette never turns glass orange.
+    "car": {
+        "yellow": {"body": "#facc15", "trim": "#a16207", "accent": "#fef9c3"},
+        "red": {"body": "#dc2626", "trim": "#7f1d1d", "accent": "#fef2f2"},
+        "teal": {"body": "#0d9488", "trim": "#134e4a", "accent": "#ccfbf1"},
+    },
+    "brick_storefront": {
+        "brick": {"body": "#b45309", "trim": "#7c2d12", "accent": "#fef3c7"},
+        "red": {"body": "#991b1b", "trim": "#450a0a", "accent": "#fef2f2"},
+        "grey": {"body": "#78716c", "trim": "#44403c", "accent": "#e7e5e4"},
+    },
     "airship": {
         "brass": {"body": "#b45309", "trim": "#78350f", "accent": "#fde047"},
         "red": {"body": "#dc2626", "trim": "#7f1d1d", "accent": "#fef3c7"},
@@ -133,6 +146,7 @@ _DEFAULT_PALETTE = {
     "layered_clouds": "day", "speed_streaks": "white",
     "dust_burst": "dust", "fire_hydrant": "red", "smoke": "grey",
     "airship": "brass",
+    "car": "yellow", "brick_storefront": "brick",
 }
 
 # Width / height ratio (in PIXELS) of the drawing inside its
@@ -157,6 +171,8 @@ _ASPECTS = {
     "fire_hydrant": 1.72, "hydrant_spray": 1.72,
     "smoke": 0.85, "smoke_plume": 0.85, "tire_smoke": 1.80,
     "airship": 1.90,
+    # DRAWPATH-B GAP families (measured from each painter's drawn box).
+    "car": 1.90, "brick_storefront": 1.06,
 }
 
 
@@ -932,6 +948,107 @@ def paint_airship(params=None) -> str:
     )
 
 
+# ── Car / brick storefront (DRAWPATH-B GAP) ─────────────────────────────────
+# Side-view car filling the box width, wheels + windows large enough
+# to read at frame scale; brick storefront filling the box, brick
+# courses above a large shop window with shattered glass. Params:
+# variant ("sedan"/"hatchback" for the car, "awning"/"plain" for
+# the storefront), palette, direction ("east"/"west" for the car).
+# Glass / tyre / crack colours stay fixed inside the painters.
+
+def paint_car(params=None) -> str:
+    params = params or {}
+    c = _colours("car", params)
+    variant = _choice(params, "variant", ("sedan", "hatchback"), "sedan")
+    direction = _choice(params, "direction", ("east", "west"), "east")
+    if variant == "hatchback":
+        cabin = (
+            f'<polygon points="48,122 62,90 142,90 156,122" fill="{c["body"]}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+            f'<polygon points="66,118 74,96 108,96 108,118" fill="#bfdbfe" stroke="{INK}" stroke-width="3.5" stroke-linejoin="round"/>'
+            f'<polygon points="114,96 138,96 148,118 114,118" fill="#bfdbfe" stroke="{INK}" stroke-width="3.5" stroke-linejoin="round"/>'
+        )
+    else:
+        cabin = (
+            f'<polygon points="60,122 72,90 128,90 140,122" fill="{c["body"]}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+            f'<polygon points="76,118 83,96 100,96 100,118" fill="#bfdbfe" stroke="{INK}" stroke-width="3.5" stroke-linejoin="round"/>'
+            f'<polygon points="106,96 122,96 130,118 106,118" fill="#bfdbfe" stroke="{INK}" stroke-width="3.5" stroke-linejoin="round"/>'
+        )
+    body = (
+        f'<ellipse cx="100" cy="188" rx="88" ry="7" fill="{INK}" fill-opacity="0.18"/>'
+        f'<path d="M14,158 Q14,122 34,120 L166,120 Q186,122 186,142 L186,154 Q186,164 174,164 L26,164 Q14,164 14,154 Z" '
+        f'fill="{c["body"]}" stroke="{INK}" stroke-width="5" stroke-linejoin="round"/>'
+        + cabin +
+        f'<line x1="104" y1="122" x2="104" y2="162" stroke="{INK}" stroke-width="3"/>'
+        f'<rect x="112" y="132" width="12" height="5" rx="2.5" fill="{INK}"/>'
+        f'<circle cx="182" cy="138" r="7" fill="#fde047" stroke="{INK}" stroke-width="3"/>'
+        f'<rect x="16" y="132" width="8" height="12" rx="3" fill="#dc2626" stroke="{INK}" stroke-width="3"/>'
+        f'<line x1="20" y1="122" x2="180" y2="122" stroke="{c["trim"]}" stroke-width="3"/>'
+    )
+    wheels = ""
+    for wx in (52, 148):
+        wheels += (
+            f'<circle cx="{wx}" cy="166" r="19" fill="#1f2937" stroke="{INK}" stroke-width="5"/>'
+            f'<circle cx="{wx}" cy="166" r="8" fill="{c["accent"]}" stroke="{INK}" stroke-width="3"/>'
+            f'<circle cx="{wx}" cy="166" r="2.5" fill="{INK}"/>'
+        )
+    inner = body + wheels
+    if direction == "west":
+        return f'<g transform="translate(200,0) scale(-1,1)">{inner}</g>'
+    return inner
+
+
+def paint_brick_storefront(params=None) -> str:
+    params = params or {}
+    c = _colours("brick_storefront", params)
+    variant = _choice(params, "variant", ("awning", "plain"), "awning")
+    # Brick courses above the shopfront: staggered joints, fixed rows.
+    courses = ""
+    for row, y in enumerate((58, 74, 90)):
+        courses += f'<line x1="10" y1="{y}" x2="190" y2="{y}" stroke="{INK}" stroke-width="2.5"/>'
+        off = 24 if row % 2 else 0
+        for jx in range(34 + off, 190, 48):
+            courses += f'<line x1="{jx}" y1="{y - 16}" x2="{jx}" y2="{y}" stroke="{INK}" stroke-width="2.5"/>'
+    top = (
+        f'<rect x="10" y="16" width="180" height="176" fill="{c["body"]}" stroke="{INK}" stroke-width="5"/>'
+        f'<rect x="10" y="16" width="180" height="30" fill="{c["trim"]}" stroke="{INK}" stroke-width="4"/>'
+        f'<rect x="34" y="24" width="132" height="14" rx="7" fill="{c["accent"]}" stroke="{INK}" stroke-width="3"/>'
+        f'<line x1="10" y1="46" x2="190" y2="46" stroke="{INK}" stroke-width="3"/>'
+        + courses +
+        f'<line x1="10" y1="102" x2="190" y2="102" stroke="{INK}" stroke-width="3.5"/>'
+    )
+    if variant == "awning":
+        stripes = ""
+        for i, x0 in enumerate(range(22, 130, 18)):
+            fill = c["accent"] if i % 2 == 0 else c["trim"]
+            stripes += (f'<polygon points="{x0},104 {x0 + 18},104 {x0 + 15},122 {x0 + 3},122" '
+                        f'fill="{fill}" stroke="{INK}" stroke-width="2.5" stroke-linejoin="round"/>')
+        top += stripes
+        win_y0 = 124
+    else:
+        win_y0 = 110
+    # Large shop window with shattered glass: mullion cross + a
+    # crack star with radiating jagged lines and loose shards.
+    window = (
+        f'<rect x="22" y="{win_y0}" width="106" height="52" fill="#bfdbfe" stroke="{INK}" stroke-width="5"/>'
+        f'<line x1="75" y1="{win_y0}" x2="75" y2="{win_y0 + 52}" stroke="{INK}" stroke-width="3"/>'
+        f'<line x1="22" y1="{win_y0 + 26}" x2="128" y2="{win_y0 + 26}" stroke="{INK}" stroke-width="3"/>'
+        f'<polyline points="75,{win_y0 + 26} 58,{win_y0 + 12} 48,{win_y0 + 4}" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round"/>'
+        f'<polyline points="75,{win_y0 + 26} 94,{win_y0 + 10} 106,{win_y0 + 2}" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round"/>'
+        f'<polyline points="75,{win_y0 + 26} 60,{win_y0 + 42} 52,{win_y0 + 50}" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round"/>'
+        f'<polyline points="75,{win_y0 + 26} 96,{win_y0 + 40} 108,{win_y0 + 48}" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round"/>'
+        f'<circle cx="75" cy="{win_y0 + 26}" r="5" fill="#ffffff" stroke="{INK}" stroke-width="2"/>'
+        f'<polygon points="100,{win_y0 + 34} 112,{win_y0 + 30} 108,{win_y0 + 44}" fill="#dbeafe" stroke="{INK}" stroke-width="2" stroke-linejoin="round"/>'
+    )
+    door = (
+        f'<rect x="138" y="104" width="40" height="86" fill="{c["trim"]}" stroke="{INK}" stroke-width="5"/>'
+        f'<rect x="144" y="112" width="28" height="34" fill="#bfdbfe" stroke="{INK}" stroke-width="3"/>'
+        f'<polyline points="144,129 158,120 172,129" fill="none" stroke="#ffffff" stroke-width="2.5" stroke-linecap="round"/>'
+        f'<circle cx="142" cy="156" r="3.5" fill="{c["accent"]}" stroke="{INK}" stroke-width="2"/>'
+        f'<rect x="10" y="176" width="180" height="14" fill="{c["trim"]}" stroke="{INK}" stroke-width="3.5"/>'
+    )
+    return top + window + door
+
+
 # ── Dispatcher ────────────────────────────────────────────────────────────
 
 _PAINTERS = {
@@ -975,6 +1092,9 @@ _PAINTERS = {
     "smoke_plume": lambda p=None: paint_smoke({**(p or {}), "variant": "plume"}),
     "tire_smoke": lambda p=None: paint_smoke({**(p or {}), "variant": "tire"}),
     "airship": paint_airship,
+    # DRAWPATH-B GAP families (golden S02): car / brick storefront.
+    "car": paint_car,
+    "brick_storefront": paint_brick_storefront,
 }
 
 PAINTER_CANONICALS = frozenset(_PAINTERS)

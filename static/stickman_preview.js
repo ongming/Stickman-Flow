@@ -664,6 +664,591 @@
     };
   }
 
+  // ── 1b. VERB → KEYFRAME DRIVER MIRROR (DRAWPATH-D) ──────────────────────
+  // Pure JS port of the director tables + samplers that previously lived
+  // only in the Python render path (modules/character_director.py:
+  // resolve_verb / director_verb_keyframes / _GESTURE_KEYFRAMES /
+  // _BLEND_KEYFRAMES / _GOLDEN_FLIGHT_KEYFRAMES, sampled by
+  // modules/stickman_rig.py: _sample_gesture_keyframes /
+  // _sample_weight_knots / _clamp_feet_to_ground). The sampler layer
+  // works on Python-shaped (snake_case) pose dicts so probe parity
+  // against the Python functions is exact; computeVerbPose converts
+  // to/from the camelCase pose computePose returns. Nothing here
+  // reads narration: the only staging inputs are an action_description
+  // / visual_action line or a shot_spec.character.action verb, exactly
+  // as in render_unified_2d_frame. Unknown / gap verbs yield
+  // needs_review and never a guessed pose. Fail-safe: computeVerbPose
+  // catches any driver error and returns the plain computePose pose.
+  // This section deliberately does NOT port resolve_anim_pose's
+  // 9-tap filter, frozen-pose breathing, or held-pose rescue: those
+  // remain pre-existing JS-vs-Python gaps, and scenes with no driver
+  // keep the old preview behaviour byte-identically.
+  function hasOwn(obj, key) {
+    return Object.prototype.hasOwnProperty.call(obj, key);
+  }
+  function escapeRegExp(s) {
+    return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+
+  const GENERIC_POSE_ANIMS = ["idle_breathe", "none", ""];
+  const VERB_RESOLUTION = {};
+  [
+    "backflip_spin", "celebrate_jump", "climb_ladder", "crawl_ground",
+    "cry_fountain", "dizzy_stars", "dodge_lean", "drink_coffee",
+    "exhausted_collapse", "facepalm", "faint_flat", "fall_tumble",
+    "float_panic", "fly_sky", "freefall", "hero_landing", "holding_eat",
+    "hungry_clutch", "idea_point", "idle_breathe", "jump_leap",
+    "kick_attack", "kneel_plead", "laugh_belly", "lie_flat_floor",
+    "lift_heavy", "make_it_rain", "mind_blown", "panic_wave",
+    "pose_arms_crossed", "pose_victory_v", "present_explain",
+    "punch_combo", "rage_stomp", "read_shock", "run_fast",
+    "scroll_phone", "shield_duck", "shiver_freeze", "shock_jump",
+    "sit_think", "sleep_snore", "slump_desk", "swim_tread", "trip_fall",
+    "typing_furious", "walk_casual", "walk_sneak", "walk_stagger",
+  ].forEach((preset) => { VERB_RESOLUTION[preset] = [preset, null, "preset", null]; });
+  VERB_RESOLUTION.reach = [null, "reach", "family-absolute", null];
+  VERB_RESOLUTION.wave = [null, "wave", "family-absolute", null];
+  VERB_RESOLUTION.look_up = [null, "look_up", "family-absolute", null];
+  VERB_RESOLUTION.look_down = [null, "look_down", "family-absolute", null];
+  VERB_RESOLUTION.point = [null, "point", "family-blend", "idea_point"];
+  VERB_RESOLUTION.shield = [null, "shield", "family-absolute", "shield_duck"];
+  VERB_RESOLUTION.freeze = [null, "freeze", "family-absolute", "shiver_freeze"];
+  VERB_RESOLUTION.swim = [null, "swim", "family-blend", "swim_tread"];
+  VERB_RESOLUTION.locomotion = [null, "locomotion", "family-blend", "walk_casual"];
+  VERB_RESOLUTION.locomotion_fast = [null, "locomotion_fast", "family-blend", "run_fast"];
+  VERB_RESOLUTION.walk = ["walk_casual", null, "alias", null];
+  VERB_RESOLUTION.run = ["run_fast", null, "alias", null];
+  VERB_RESOLUTION.fly = ["fly_sky", null, "alias", null];
+  VERB_RESOLUTION.fall = ["freefall", null, "alias", null];
+  VERB_RESOLUTION.float = ["float_panic", null, "alias", null];
+  VERB_RESOLUTION.sit = ["sit_think", null, "alias", null];
+  VERB_RESOLUTION.kneel = ["kneel_plead", null, "alias", null];
+  VERB_RESOLUTION.lie = ["lie_flat_floor", null, "alias", null];
+  VERB_RESOLUTION.climb = ["climb_ladder", null, "alias", null];
+  VERB_RESOLUTION.crawl = ["crawl_ground", null, "alias", null];
+  VERB_RESOLUTION.fly_forward_east = ["fly_sky", "locomotion_fast", "golden", null];
+
+  const VERB_GAPS = [
+    "violent_impact", "whip_pan_right", "crash_zoom_in", "amber_panic",
+    "speed_lines", "impact_shake", "motion_blur_background",
+  ];
+
+  function resolveVerb(verb) {
+    if (verb == null) {
+      return { verb: null, preset: null, family: null, kind: null,
+        nearest_preset: null, needs_review: true, reason: "empty verb" };
+    }
+    const key = String(verb).trim().toLowerCase().replace(/ /g, "_").replace(/-/g, "_");
+    if (!key) {
+      return { verb: verb, preset: null, family: null, kind: null,
+        nearest_preset: null, needs_review: true, reason: "empty verb" };
+    }
+    if (VERB_GAPS.indexOf(key) !== -1) {
+      return { verb: key, preset: null, family: null, kind: null,
+        nearest_preset: null, needs_review: true,
+        reason: "not an action verb (physics/camera/palette/fx vocabulary)" };
+    }
+    if (!hasOwn(VERB_RESOLUTION, key)) {
+      return { verb: key, preset: null, family: null, kind: null,
+        nearest_preset: null, needs_review: true,
+        reason: "verb not in the closed verb enum (no preset, no family)" };
+    }
+    const entry = VERB_RESOLUTION[key];
+    return { verb: key, preset: entry[0], family: entry[1], kind: entry[2],
+      nearest_preset: entry[3], needs_review: false, reason: "" };
+  }
+
+  // (family, cues), precedence order = Python _ACTION_POSE_FAMILIES.
+  const ACTION_POSE_FAMILIES = [
+    ["reach", ["reach toward", "reach out", "reach for", "reaching",
+      "vươn tay", "vươn tới", "chạm tới", "với tay", "đưa tay",
+      "chạm vào", "nắm lấy", "grab", "grasp", "touch",
+      "stretch", "extend", "reach"]],
+    ["wave", ["wave goodbye", "wave as", "waves goodbye", "waving",
+      "vẫy tay chào", "vẫy tay", "chào tạm biệt", "wave"]],
+    ["point", ["point at", "pointing", "point to", "chỉ tay", "chỉ vào",
+      "gesture at", "point"]],
+    ["shield", ["shield", "che đầu", "che mặt", "giơ tay che",
+      "duck", "dodge", "né", "flinch", "cower"]],
+    ["freeze", ["freeze in", "frozen in fear", "stand frozen",
+      "đứng sững", "đứng chết trân", "sững người", "đứng hình",
+      "tremble", "run rẩy", "shiver", "rùng mình", "freeze",
+      "petrified", "paralyzed"]],
+    ["look_up", ["look up", "gaze up", "stare up", "ngước lên", "nhìn lên"]],
+    ["look_down", ["look down", "gaze down", "stare down", "cúi xuống", "nhìn xuống"]],
+    ["swim", ["swim", "tread water", "bơi", "đạp nước"]],
+    ["locomotion_fast", ["sprint", "dash", "chạy nhanh", "lao đi", "run", "chạy"]],
+    ["locomotion", ["walk", "stroll", "đi bộ", "bước đi"]],
+  ];
+
+  function inflectedFirstWord(word) {
+    const base = escapeRegExp(word);
+    const alts = [base, base + "(?:es|s|ed|d|ing)"];
+    if (word.endsWith("e")) alts.push(escapeRegExp(word.slice(0, -1)) + "ing");
+    if (word.length >= 2 && "aeiouwxy".indexOf(word[word.length - 1]) === -1 &&
+        "aeiou".indexOf(word[word.length - 2]) !== -1) {
+      alts.push(base + escapeRegExp(word[word.length - 1]) + "ing");
+    }
+    return "(?:" + alts.join("|") + ")";
+  }
+  const _cueReCache = new Map();
+  function cueHit(textLow, cue) {
+    if (cue.indexOf(" ") !== -1) {
+      const sp = cue.indexOf(" ");
+      const first = cue.slice(0, sp), rest = cue.slice(sp + 1);
+      if (/^[A-Za-z]+$/.test(first)) {
+        let re = _cueReCache.get(cue);
+        if (!re) {
+          re = new RegExp("\\b" + inflectedFirstWord(first) + "\\s+" + escapeRegExp(rest) + "\\b");
+          if (_cueReCache.size > 512) _cueReCache.clear();
+          _cueReCache.set(cue, re);
+        }
+        return re.test(textLow);
+      }
+      return textLow.indexOf(cue) !== -1;
+    }
+    if (/^[A-Za-z]+$/.test(cue)) {
+      let re = _cueReCache.get(cue);
+      if (!re) {
+        re = new RegExp("\\b" + inflectedFirstWord(cue) + "\\b");
+        if (_cueReCache.size > 512) _cueReCache.clear();
+        _cueReCache.set(cue, re);
+      }
+      return re.test(textLow);
+    }
+    return textLow.indexOf(cue) !== -1;
+  }
+
+  function classifyActionFamily(actionText) {
+    if (!actionText) return null;
+    const textLow = String(actionText).trim().toLowerCase().replace(/\s+/g, " ");
+    if (!textLow) return null;
+    for (const pair of ACTION_POSE_FAMILIES) {
+      const family = pair[0], cues = pair[1];
+      for (const cue of cues) {
+        if (cueHit(textLow, cue)) return family;
+      }
+    }
+    return null;
+  }
+
+  function directorActionPoseFamily(actionText, currentAnim) {
+    if (currentAnim != null && GENERIC_POSE_ANIMS.indexOf(String(currentAnim)) === -1) return null;
+    return classifyActionFamily(actionText);
+  }
+
+  const GESTURE_KEYFRAMES = {
+    reach: [
+      [0.00, {}],
+      [0.42, { l_sh: 0.35, l_el: 0.55, r_sh: 0.15, r_el: 0.55, head_tilt: -0.03, rot: 0.03, dy: 2.0 }],
+      [0.70, { l_sh: -0.55, l_el: -0.45, r_sh: -0.55, r_el: -0.45, head_tilt: -0.07, rot: 0.06, dy: 3.0 }],
+      [1.00, { l_sh: -1.05, l_el: -1.14, r_sh: -1.05, r_el: -1.14, head_tilt: -0.10, rot: 0.08, dy: 2.0 }],
+    ],
+    look_down: [
+      [0.00, {}],
+      [0.45, { head_tilt: 0.22, rot: 0.10, dy: 8.0, l_sh: 2.30, l_el: 2.45, r_sh: 1.15, r_el: 0.65 }],
+      [1.00, { head_tilt: 0.34, rot: 0.16, dy: 12.0, l_sh: 2.35, l_el: 2.50, r_sh: 1.20, r_el: 0.70 }],
+    ],
+    look_up: [
+      [0.00, {}],
+      [0.45, { head_tilt: -0.22, rot: -0.08, dy: -5.0, l_sh: 1.95, l_el: 2.20, r_sh: 0.80, r_el: 0.45 }],
+      [1.00, { head_tilt: -0.34, rot: -0.13, dy: -8.0, l_sh: 1.90, l_el: 2.15, r_sh: 0.75, r_el: 0.40 }],
+    ],
+    wave: [
+      [0.00, {}],
+      [0.35, { r_sh: -1.00, r_el: -1.40, l_sh: 2.08, l_el: 2.35, head_tilt: -0.05, dy: 0.0 }],
+      [0.55, { r_sh: -1.42, r_el: -1.74, l_sh: 2.08, l_el: 2.35, head_tilt: -0.08, dy: -3.0 }],
+      [0.75, { r_sh: -0.58, r_el: -1.06, l_sh: 2.08, l_el: 2.35, head_tilt: -0.02, dy: 2.0 }],
+      [1.00, { r_sh: -1.10, r_el: -1.50, l_sh: 2.08, l_el: 2.35, head_tilt: -0.06, dy: 0.0 }],
+    ],
+    shield: [
+      [0.00, {}],
+      [0.45, { l_sh: -1.85, l_el: -0.55, r_sh: -1.25, r_el: -2.55,
+        dy: 48.0, rot: -0.18, sx_mod: 1.12, sy_mod: 0.88,
+        l_hip: 2.15, l_kn: 1.02, r_hip: 1.00, r_kn: 2.12,
+        eye_mode: "wide", brow_mode: "worried",
+        mouth_mode: "wavy_scared", fx: "sweat_drop" }],
+      [1.00, { l_sh: -1.85, l_el: -0.55, r_sh: -1.25, r_el: -2.55,
+        dy: 54.0, rot: -0.22, sx_mod: 1.12, sy_mod: 0.88,
+        l_hip: 2.15, l_kn: 1.02, r_hip: 1.00, r_kn: 2.12,
+        head_tilt: 0.05,
+        eye_mode: "wide", brow_mode: "worried",
+        mouth_mode: "wavy_scared", fx: "sweat_drop" }],
+    ],
+    freeze: [
+      [0.00, {}],
+      [0.50, { head_tilt: 0.04, dy: 3.0 }],
+      [1.00, { head_tilt: 0.06, dy: 4.0 }],
+    ],
+  };
+  const BLEND_KEYFRAMES = {
+    locomotion: [[0.00, 0.0], [0.65, 1.0], [1.00, 1.0]],
+    locomotion_fast: [[0.00, 0.0], [0.65, 1.0], [1.00, 1.0]],
+    swim: [[0.00, 0.0], [0.65, 1.0], [1.00, 1.0]],
+  };
+  const BLEND_PRESET = {
+    point: "idea_point",
+    locomotion: "walk_casual",
+    locomotion_fast: "run_fast",
+    swim: "swim_tread",
+  };
+
+  function directorGestureKeyframes(actionText, currentAnim) {
+    if (currentAnim != null && GENERIC_POSE_ANIMS.indexOf(String(currentAnim)) === -1) return null;
+    const family = classifyActionFamily(actionText);
+    if (!family || !hasOwn(GESTURE_KEYFRAMES, family)) return null;
+    return [family, GESTURE_KEYFRAMES[family]];
+  }
+
+  const GOLDEN_FLIGHT_KEYFRAMES = [
+    [0.00, { l_sh: 1.62, l_el: 1.34, r_sh: 1.52, r_el: 1.24,
+      l_hip: 1.57, l_kn: 1.89, r_hip: 1.57, r_kn: 1.89,
+      dy: 0.0, rot: 0.09, head_tilt: 0.0,
+      eye_mode: "normal", brow_mode: "happy", mouth_mode: "talk_pulse", fx: null }],
+    [0.20, { l_sh: -2.35, l_el: -1.12, r_sh: -0.79, r_el: -2.02,
+      l_hip: 2.12, l_kn: 1.08, r_hip: 1.02, r_kn: 2.06,
+      dy: 26.0, rot: 0.35, head_tilt: 0.11,
+      eye_mode: "wide", brow_mode: "shocked", mouth_mode: "open_shock", fx: "shock_lines" }],
+    [0.30, { l_sh: 0.05, l_el: 0.15, r_sh: -0.12, r_el: -0.35,
+      l_hip: 2.00, l_kn: 1.75, r_hip: 1.10, r_kn: 1.90,
+      dy: -22.0, rot: 0.85, head_tilt: 0.0,
+      eye_mode: "wide", brow_mode: "shocked", mouth_mode: "open_shock", fx: "speed_lines" }],
+    [0.40, { l_sh: 2.20, l_el: 2.70, r_sh: 1.95, r_el: 2.45,
+      l_hip: 1.90, l_kn: 2.45, r_hip: 1.20, r_kn: 1.75,
+      dy: -70.0, rot: 1.30, head_tilt: -0.10,
+      eye_mode: "wide", brow_mode: "shocked", mouth_mode: "open_shock", fx: "speed_lines" }],
+    [0.80, { l_sh: 2.20, l_el: 2.70, r_sh: 1.95, r_el: 2.45,
+      l_hip: 1.90, l_kn: 2.45, r_hip: 1.20, r_kn: 1.75,
+      dy: -70.0, rot: 1.30, head_tilt: -0.10,
+      eye_mode: "wide", brow_mode: "shocked", mouth_mode: "open_shock", fx: "speed_lines" }],
+    [0.90, { l_sh: 2.10, l_el: 2.60, r_sh: 2.05, r_el: 2.55,
+      l_hip: 1.85, l_kn: 2.40, r_hip: 1.25, r_kn: 1.80,
+      dy: -58.0, rot: 1.24, head_tilt: -0.06,
+      eye_mode: "wide", brow_mode: "shocked", mouth_mode: "open_shock", fx: "speed_lines" }],
+    [1.00, { l_sh: 2.30, l_el: 2.80, r_sh: 1.85, r_el: 2.35,
+      l_hip: 1.95, l_kn: 2.50, r_hip: 1.15, r_kn: 1.70,
+      dy: -64.0, rot: 1.34, head_tilt: -0.12,
+      eye_mode: "wide", brow_mode: "shocked", mouth_mode: "open_shock", fx: "speed_lines" }],
+  ];
+
+  function directorVerbKeyframes(actionText, currentAnim) {
+    if (!actionText) return null;
+    const text = String(actionText);
+    const low = text.trim().toLowerCase().replace(/\s+/g, " ");
+    if (/\bfly_forward_east\b/.test(low) || low.indexOf("fly forward east") !== -1) {
+      if (currentAnim == null ||
+          GENERIC_POSE_ANIMS.concat(["fly_sky"]).indexOf(String(currentAnim)) !== -1) {
+        return ["absolute", "fly_forward_east", GOLDEN_FLIGHT_KEYFRAMES];
+      }
+      return null;
+    }
+    if (currentAnim != null && GENERIC_POSE_ANIMS.indexOf(String(currentAnim)) === -1) return null;
+    const family = classifyActionFamily(text);
+    if (family == null) return null;
+    if (hasOwn(GESTURE_KEYFRAMES, family)) return ["absolute", family, GESTURE_KEYFRAMES[family]];
+    if (hasOwn(BLEND_KEYFRAMES, family)) return ["blend", BLEND_PRESET[family], BLEND_KEYFRAMES[family]];
+    if (family === "point") return ["blend", BLEND_PRESET.point, null];
+    return null;
+  }
+
+  // Canonical-verb driver: resolveVerb first, then the family tables
+  // directly for closed tokens the free-text classifier cannot see
+  // ("locomotion", "look_up", "look_down" have no cue that matches
+  // the token itself). Preset/alias verbs return null: the preset
+  // IS the pose (see resolveEffectiveAnim), never an overlay.
+  function driverForCanonicalVerb(verb, currentAnim) {
+    const resolved = resolveVerb(verb);
+    if (resolved.needs_review) return null;
+    if (resolved.kind === "preset" || resolved.kind === "alias") return null;
+    if (resolved.kind === "golden") return directorVerbKeyframes(resolved.verb, currentAnim);
+    const viaText = directorVerbKeyframes(resolved.verb, currentAnim);
+    if (viaText) return viaText;
+    if (currentAnim != null && GENERIC_POSE_ANIMS.indexOf(String(currentAnim)) === -1) return null;
+    const family = resolved.family;
+    if (hasOwn(GESTURE_KEYFRAMES, family)) return ["absolute", family, GESTURE_KEYFRAMES[family]];
+    if (hasOwn(BLEND_KEYFRAMES, family)) return ["blend", BLEND_PRESET[family], BLEND_KEYFRAMES[family]];
+    if (family === "point") return ["blend", BLEND_PRESET.point, null];
+    return null;
+  }
+
+  // ── Samplers (stickman_rig.py mirrors, snake_case pose dicts) ───────────
+  const MODE_KEYS = ["eye_mode", "brow_mode", "mouth_mode", "fx"];
+  const NUMERIC_POSE_KEYS_PY = ["dx", "dy", "rot", "sx_mod", "sy_mod", "head_tilt",
+    "string_swing", "l_sh", "l_el", "r_sh", "r_el", "l_hip", "l_kn", "r_hip", "r_kn"];
+  const JOINT_KEYS_PY = ["l_sh", "l_el", "r_sh", "r_el", "l_hip", "l_kn", "r_hip", "r_kn"];
+  const FULL_ROT_ANIMS = ["freefall", "fall_tumble", "backflip_spin",
+    "lie_flat_floor", "faint_flat", "crawl_ground", "fly_sky"];
+
+  function cosineEase(frac) {
+    if (frac <= 0.0) return 0.0;
+    if (frac >= 1.0) return 1.0;
+    return 0.5 - 0.5 * Math.cos(Math.PI * frac);
+  }
+  function smootherstep01(u) {
+    if (u <= 0.0) return 0.0;
+    if (u >= 1.0) return 1.0;
+    return u * u * u * (u * (u * 6.0 - 15.0) + 10.0);
+  }
+
+  function jsPoseToPyPose(pose) {
+    return {
+      dx: pose.dx, dy: pose.dy, rot: pose.rot,
+      sx_mod: pose.sxMod, sy_mod: pose.syMod,
+      head_tilt: pose.headTilt, string_swing: pose.stringSwing,
+      l_sh: pose.lSh, l_el: pose.lEl, r_sh: pose.rSh, r_el: pose.rEl,
+      l_hip: pose.lHip, l_kn: pose.lKn, r_hip: pose.rHip, r_kn: pose.rKn,
+      eye_mode: pose.eyeMode, brow_mode: pose.browMode,
+      mouth_mode: pose.mouthMode, fx: pose.fx, t: pose.t,
+    };
+  }
+  function pyPoseToJsPose(pose) {
+    return {
+      dx: pose.dx, dy: pose.dy, rot: pose.rot,
+      sxMod: pose.sx_mod, syMod: pose.sy_mod,
+      headTilt: pose.head_tilt, stringSwing: pose.string_swing,
+      lSh: pose.l_sh, lEl: pose.l_el, rSh: pose.r_sh, rEl: pose.r_el,
+      lHip: pose.l_hip, lKn: pose.l_kn, rHip: pose.r_hip, rKn: pose.r_kn,
+      eyeMode: pose.eye_mode, browMode: pose.brow_mode,
+      mouthMode: pose.mouth_mode, fx: pose.fx, t: pose.t,
+    };
+  }
+
+  function sampleGestureKeyframes(keyframes, u, base) {
+    const out = Object.assign({}, base);
+    if (!keyframes || keyframes.length === 0 || u < keyframes[0][0]) return out;
+    for (let i = 0; i < keyframes.length - 1; i++) {
+      const u0 = keyframes[i][0], d0 = keyframes[i][1];
+      const u1 = keyframes[i + 1][0], d1 = keyframes[i + 1][1];
+      if (u <= u1 || i === keyframes.length - 2) {
+        const frac = u1 <= u0 ? 1.0 : Math.min(1.0, Math.max(0.0, (u - u0) / (u1 - u0)));
+        const e = cosineEase(frac);
+        const keys = new Set(Object.keys(d0).concat(Object.keys(d1)));
+        keys.forEach((key) => {
+          if (MODE_KEYS.indexOf(key) !== -1) return;
+          let v0;
+          if (i === 0) v0 = hasOwn(d0, key) ? d0[key] : base[key];
+          else v0 = hasOwn(d0, key) ? d0[key] : d1[key];
+          const v1 = hasOwn(d1, key) ? d1[key] : v0;
+          if (v0 == null || v1 == null) return;
+          out[key] = v0 + (v1 - v0) * e;
+        });
+        MODE_KEYS.forEach((key) => {
+          for (const knot of keyframes) {
+            if (knot[0] <= u + 1e-9 && hasOwn(knot[1], key)) out[key] = knot[1][key];
+          }
+        });
+        return out;
+      }
+    }
+    return out;
+  }
+
+  function sampleWeightKnots(knots, u) {
+    if (!knots || knots.length === 0) return 1.0;
+    if (u <= knots[0][0]) return Number(knots[0][1]);
+    for (let i = 0; i < knots.length - 1; i++) {
+      const u0 = knots[i][0], w0 = knots[i][1];
+      const u1 = knots[i + 1][0], w1 = knots[i + 1][1];
+      if (u <= u1 || i === knots.length - 2) {
+        const frac = u1 <= u0 ? 1.0 : Math.min(1.0, Math.max(0.0, (u - u0) / (u1 - u0)));
+        return w0 + (w1 - w0) * cosineEase(frac);
+      }
+    }
+    return Number(knots[knots.length - 1][1]);
+  }
+
+  function footLocalYs(pose, anim) {
+    const legRot = FULL_ROT_ANIMS.indexOf(String(anim)) !== -1 ? pose.rot : pose.rot * 0.16;
+    const sxM = pose.sx_mod == null ? 1.0 : pose.sx_mod;
+    const syM = pose.sy_mod == null ? 1.0 : pose.sy_mod;
+    const ca = Math.cos(legRot), sa = Math.sin(legRot);
+    const hipOff = 21.0;
+    const foot = (ox, a1, a2) => {
+      const mx = ox + Math.cos(a1) * 82.0;
+      const my = 4.0 + Math.sin(a1) * 82.0;
+      const ex = mx + Math.cos(a2) * 80.0;
+      const ey = my + Math.sin(a2) * 80.0;
+      const lx = ex * sxM, ly = ey * syM;
+      return lx * sa + ly * ca;
+    };
+    return [foot(-hipOff, pose.l_hip, pose.l_kn), foot(hipOff, pose.r_hip, pose.r_kn)];
+  }
+
+  const _plantedLineCache = new Map();
+  function plantedLine(anim) {
+    const key = String(anim);
+    if (_plantedLineCache.has(key)) return _plantedLineCache.get(key);
+    const pose0 = jsPoseToPyPose(computePose(key, 0.0));
+    const ref = pose0.dy + Math.max(footLocalYs(pose0, key)[0], footLocalYs(pose0, key)[1]);
+    if (_plantedLineCache.size > 256) _plantedLineCache.clear();
+    _plantedLineCache.set(key, ref);
+    return ref;
+  }
+
+  function clampFeetToGround(pose, anim, ref, tol) {
+    const tolerance = tol == null ? 6.0 : tol;
+    const out = Object.assign({}, pose);
+    const ys = footLocalYs(pose, anim);
+    const lower = pose.dy + Math.max(ys[0], ys[1]);
+    if (lower < ref - tolerance) out.dy = pose.dy + (ref - lower);
+    else if (lower > ref + tolerance) out.dy = pose.dy - (lower - ref);
+    return out;
+  }
+
+  function clampPose(pose) {
+    const out = Object.assign({}, pose);
+    out.dx = Math.max(-200.0, Math.min(200.0, pose.dx));
+    out.dy = Math.max(-200.0, Math.min(200.0, pose.dy));
+    out.rot = Math.max(-1.6, Math.min(1.6, pose.rot));
+    out.head_tilt = Math.max(-0.6, Math.min(0.6, pose.head_tilt));
+    JOINT_KEYS_PY.forEach((key) => {
+      out[key] = Math.max(-3.5, Math.min(3.5, pose[key]));
+    });
+    return out;
+  }
+
+  // Driver branches of _apply_shot_pose_keyframes /
+  // _apply_action_family_pose, over a raw computePose base. Rig gates
+  // included: golden only on fly_sky, family drivers only on a
+  // generic current anim. Returns the base unchanged when no driver
+  // applies (held-rescue / legacy fallbacks are NOT reimplemented).
+  function applyDriverPose(base, driver, currentAnim, t, dur) {
+    if (!driver) return base;
+    if (!currentAnim || String(currentAnim) === "none") return base;
+    if (!dur || dur <= 0) return base;
+    const kind = driver[0], name = driver[1], knots = driver[2];
+    const u = Math.min(1.0, Math.max(0.0, t / dur));
+    if (kind === "absolute" && name === "fly_forward_east") {
+      if (String(currentAnim) !== "fly_sky") return base;
+      const sampled = sampleGestureKeyframes(knots, u, base);
+      if (u < 0.40) {
+        const walkPose0 = jsPoseToPyPose(computePose("walk_casual", 0.0));
+        const ref = walkPose0.dy + Math.max(footLocalYs(walkPose0, "walk_casual")[0], footLocalYs(walkPose0, "walk_casual")[1]);
+        const clamped = clampFeetToGround(sampled, currentAnim, ref, 4.0);
+        const w = u < 0.30 ? 1.0 : 1.0 - smootherstep01((u - 0.30) / 0.10);
+        sampled.dy = sampled.dy + (clamped.dy - sampled.dy) * w;
+      }
+      return clampPose(sampled);
+    }
+    if (currentAnim != null && GENERIC_POSE_ANIMS.indexOf(String(currentAnim)) === -1) return base;
+    if (kind === "absolute") {
+      const sampled = sampleGestureKeyframes(knots, u, base);
+      if (name === "freeze") {
+        const env = smootherstep01((u - 0.05) / 0.20) * (1.0 - smootherstep01((u - 0.80) / 0.20));
+        const wob = Math.sin(t * 10.0);
+        sampled.dx = sampled.dx + 2.2 * wob * env;
+        sampled.head_tilt = sampled.head_tilt + 0.025 * Math.sin(t * 10.0 + 0.7) * env;
+      }
+      return clampPose(clampFeetToGround(sampled, currentAnim, plantedLine(currentAnim)));
+    }
+    if (kind === "blend" && knots != null) {
+      const w = sampleWeightKnots(knots, u);
+      const tgt = jsPoseToPyPose(computePose(name, t));
+      const out = Object.assign({}, base);
+      NUMERIC_POSE_KEYS_PY.forEach((key) => {
+        out[key] = base[key] + (tgt[key] - base[key]) * w;
+      });
+      if (w >= 0.5) {
+        MODE_KEYS.forEach((key) => { out[key] = tgt[key]; });
+      }
+      return out;
+    }
+    if (kind === "blend" && knots == null && name === "idea_point") {
+      const tgt = jsPoseToPyPose(computePose("idea_point", t));
+      const tgtKeys = {};
+      NUMERIC_POSE_KEYS_PY.forEach((key) => { tgtKeys[key] = tgt[key]; });
+      const ext1 = { r_sh: -0.20, r_el: -0.14, l_sh: 0.14, l_el: 0.10,
+        head_tilt: -0.06, dy: 3.0, rot: 0.06, dx: 8.0 };
+      const ext2 = { r_sh: -0.34, r_el: -0.22, l_sh: 0.20, l_el: 0.14,
+        head_tilt: -0.08, dy: 4.0, rot: 0.12, dx: 16.0 };
+      // Python builds ext knots as tgt + ext per key: ext values ADD
+      // to the target pose, they do not overwrite it.
+      const extKnot = (ext) => {
+        const d = {};
+        NUMERIC_POSE_KEYS_PY.forEach((key) => { d[key] = tgtKeys[key] + (ext[key] || 0.0); });
+        return d;
+      };
+      const pointKnots = [
+        [0.00, {}],
+        [0.45, Object.assign({}, tgtKeys)],
+        [0.75, extKnot(ext1)],
+        [1.00, extKnot(ext2)],
+      ];
+      const out = sampleGestureKeyframes(pointKnots, u, base);
+      if (u >= 0.40) {
+        MODE_KEYS.forEach((key) => { out[key] = tgt[key]; });
+      }
+      return clampPose(clampFeetToGround(out, currentAnim, plantedLine(currentAnim)));
+    }
+    return base;
+  }
+
+  function computeVerbPose(anim, t, verbCtx) {
+    const base = computePose(anim, t);
+    try {
+      if (!verbCtx || !verbCtx.driver) return base;
+      const dur = Number(verbCtx.dur);
+      if (!isFinite(dur) || dur <= 0) return base;
+      if (!anim || anim === "none") return base;
+      const outPy = applyDriverPose(jsPoseToPyPose(base), verbCtx.driver, String(anim), t, dur);
+      const out = pyPoseToJsPose(outPy);
+      out.t = base.t;
+      return out;
+    } catch (e) {
+      return base;
+    }
+  }
+
+  // ── Spec-action → effective anim (cartoon_engine.py mirror) ─────────────
+  const SPEC_ACTION_TO_ANIM = {
+    walk: "walk_casual", run: "run_fast", fly: "fly_sky",
+    fall: "freefall", float: "float_panic", sit: "sit_think",
+    kneel: "kneel_plead", lie: "lie_flat_floor", swim: "swim_tread",
+    climb: "climb_ladder", crawl: "crawl_ground",
+  };
+  function resolveSpecActionPreset(specAction) {
+    if (!specAction || typeof specAction !== "string") return null;
+    const key = specAction.trim().toLowerCase();
+    if (!key) return null;
+    if (hasOwn(SPEC_ACTION_TO_ANIM, key)) return SPEC_ACTION_TO_ANIM[key];
+    if (hasOwn(ANIM_PRESETS, key)) return key;
+    return null;
+  }
+  function resolveEffectiveAnim(anim, specAction) {
+    if (String(anim) !== "idle_breathe" && String(anim) !== "") return anim;
+    const preset = resolveSpecActionPreset(specAction);
+    return preset != null ? preset : anim;
+  }
+  function specCharacterAction(spec) {
+    if (!spec || typeof spec !== "object") return null;
+    const ss = spec.shot_spec;
+    if (!ss || typeof ss !== "object" || Array.isArray(ss)) return null;
+    const ch = ss.character;
+    if (!ch || typeof ch !== "object") return null;
+    const action = ch.action;
+    if (typeof action !== "string") return null;
+    const trimmed = action.trim();
+    return trimmed || null;
+  }
+  // Staging line wins (Python render path); a canonical spec verb is
+  // the fallback when no staging line exists, so shot_spec-only
+  // preview scenes still get their driver. Narration is never read.
+  function buildVerbContext(spec, currentAnim, dur) {
+    if (!spec || typeof spec !== "object") return null;
+    const d = Number(dur);
+    if (!isFinite(d) || d <= 0) return null;
+    let staging = null;
+    if (typeof spec.action_description === "string" && spec.action_description) staging = spec.action_description;
+    else if (typeof spec.visual_action === "string" && spec.visual_action) staging = spec.visual_action;
+    let driver = null;
+    if (staging) driver = directorVerbKeyframes(staging, currentAnim);
+    if (!driver) {
+      const specAction = specCharacterAction(spec);
+      if (specAction) driver = driverForCanonicalVerb(specAction, currentAnim);
+    }
+    return driver ? { driver: driver, dur: d } : null;
+  }
+
   function rotPt(x, y, cx, cy, ang) {
     const ca = Math.cos(ang), sa = Math.sin(ang);
     const rx = x - cx, ry = y - cy;
@@ -953,7 +1538,7 @@
     }
   }
 
-  function drawStickman(ctx, W, H, anim, t, normX = 0.5, normY = 0.67, charCfg = {}, requestRedraw = null) {
+  function drawStickman(ctx, W, H, anim, t, normX = 0.5, normY = 0.67, charCfg = {}, requestRedraw = null, verbCtx = null) {
     if (!anim || anim === "none") return;
 
     const scale = Number(charCfg.scale || 1.05);
@@ -978,7 +1563,7 @@
     const accessory = charCfg.accessory || "none";
 
     const s = (W / 1080.0) * scale;
-    const pose = computePose(anim, t);
+    const pose = verbCtx ? computeVerbPose(anim, t, verbCtx) : computePose(anim, t);
     const sxM = bodyState === "bloated_2x" ? pose.sxMod * 1.15 : (bodyState === "withered_thin" ? pose.sxMod * 0.78 : pose.sxMod);
     const poseFlip = sideDir < 0 && !isBack ? -1 : 1;
     const isFullRotAnim = ["freefall", "fall_tumble", "backflip_spin", "lie_flat_floor", "faint_flat", "crawl_ground", "fly_sky"].includes(anim) || (anim === "trip_fall" && t >= 0.75);
@@ -3582,12 +4167,12 @@
     }
   }
 
-  function computeFaceAnchor(anim, t, sx, sy, sScale, W, H) {
+  function computeFaceAnchor(anim, t, sx, sy, sScale, W, H, verbCtx = null) {
     const s = (W / 1080.0) * sScale;
     const baseX = W * sx;
     const baseY = H * sy;
     if (!anim || anim === "none") return { hx: baseX, hy: baseY - 187 * s, dyPx: 0 };
-    const pose = computePose(anim, t);
+    const pose = verbCtx ? computeVerbPose(anim, t, verbCtx) : computePose(anim, t);
     const hipX = baseX + pose.dx * s;
     const hipY = baseY + pose.dy * s;
     const ly = -187 * pose.syMod * s;
@@ -3862,7 +4447,11 @@
     const pathProg = easeOutCubic(prog);
     let sx = startX + (endX - startX) * pathProg;
     let sy = startY + (endY - startY) * pathProg;
-    const anim = spec.stickman_anim || "idle_breathe";
+    // DRAWPATH-D: effective anim + verb driver (mirrors
+    // render_unified_2d_frame). No shot_spec -> both are inert and
+    // the preview below is exactly the old behaviour.
+    let anim = resolveEffectiveAnim(spec.stickman_anim || "idle_breathe", specCharacterAction(spec));
+    const verbCtx = buildVerbContext(spec, anim, dur);
     const shotType = spec.shot_type || "medium";
     const camMotion = spec.camera_motion || "zoom_in";
     const camFx = spec.camera_fx || "auto";
@@ -3941,7 +4530,7 @@
     // camera will actually crop; the edge is applied AFTER all
     // anchor overrides. The face is recomputed after the decision,
     // as in render_unified_2d_frame.
-    const facePre = computeFaceAnchor(anim, effT, sx, sy, sScale, W, H);
+    const facePre = computeFaceAnchor(anim, effT, sx, sy, sScale, W, H, verbCtx);
     const heroAdj = resolveHeroActorAdjustment(spec, {
       t: localT, dur, actorXY: [sx, sy], faceXY: [facePre.hx, facePre.hy],
       sScale, stageSize: [W, H], anim, effT,
@@ -3949,7 +4538,7 @@
     if (heroAdj.edgeX != null && !hasFgLock) sx = heroAdj.edgeX;
     if (heroAdj.mult !== 1) sScale *= heroAdj.mult;
 
-    const face = computeFaceAnchor(anim, effT, sx, sy, sScale, W, H);
+    const face = computeFaceAnchor(anim, effT, sx, sy, sScale, W, H, verbCtx);
     const ax = sx * W;
     const ay = sy * H;
     const hx = face.hx, hy = face.hy;
@@ -4225,7 +4814,7 @@
         facing: actorMode === "xray_silhouette" ? "silhouette" : facing,
         hoodie_color: effHoodie,
       });
-      drawStickman(ctx, W, H, anim, effT, sx, sy, scaledChar, requestRedraw);
+      drawStickman(ctx, W, H, anim, effT, sx, sy, scaledChar, requestRedraw, verbCtx);
 
       if (storyFx.includes("frost_breath")) {
         for (let k = 0; k < 4; k++) {
@@ -4482,6 +5071,34 @@
     ANIM_CYCLE_SECONDS,
     WORLD_THEMES,
     computePose,
+    computeVerbPose,
+    resolveVerb,
+    directorVerbKeyframes,
+    directorGestureKeyframes,
+    directorActionPoseFamily,
+    classifyActionFamily,
+    driverForCanonicalVerb,
+    resolveSpecActionPreset,
+    resolveEffectiveAnim,
+    buildVerbContext,
+    specCharacterAction,
+    applyDriverPose,
+    sampleGestureKeyframes,
+    sampleWeightKnots,
+    clampFeetToGround,
+    clampPose,
+    footLocalYs,
+    plantedLine,
+    jsPoseToPyPose,
+    pyPoseToJsPose,
+    VERB_RESOLUTION,
+    VERB_GAPS,
+    GESTURE_KEYFRAMES,
+    BLEND_KEYFRAMES,
+    GOLDEN_FLIGHT_KEYFRAMES,
+    BLEND_PRESET,
+    GENERIC_POSE_ANIMS,
+    SPEC_ACTION_TO_ANIM,
     resolveHeroActorAdjustment,
     resetSolverHysteresis,
     register,

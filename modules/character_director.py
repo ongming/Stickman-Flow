@@ -953,8 +953,18 @@ def director_verb_keyframes(action_text, current_anim=None):
     # Canonical golden verb: exact token (or the spaced phrase) in
     # the staging line. Checked before the family classifier so the
     # "fly" cue inside it cannot downgrade it to locomotion_fast.
+    # DRAWPATH-INT (integration fix 5): the golden fixture's real
+    # @action staging line never carries the canonical token — it
+    # says "flying eastward" (earth_fixture.json / golden_s02
+    # fixture camera_plan_block) — so the beat sequence never
+    # fired on the real golden path. Accept exactly two same-meaning
+    # staging paraphrases of the golden verb, nothing broader:
+    # "flying eastward" and "flung forward". Generic "fly" lines
+    # still do not match (no bare "fly"/"flying" alternative here).
     low = re.sub(r"\s+", " ", text.strip().lower())
-    if re.search(r"\bfly_forward_east\b", low) or "fly forward east" in low:
+    if (re.search(r"\bfly_forward_east\b", low) or "fly forward east" in low
+            or re.search(r"\bflying eastward\b", low)
+            or re.search(r"\bflung forward\b", low)):
         if current_anim is None or str(current_anim) in _GENERIC_POSE_ANIMS + ("fly_sky",):
             return ("absolute", "fly_forward_east", _GOLDEN_FLIGHT_KEYFRAMES)
         return None

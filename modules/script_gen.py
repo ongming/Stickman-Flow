@@ -229,6 +229,10 @@ _DEBRIS_FLIGHT_RE = re.compile(
     r"|(mảnh|đất đá|tảng đá|cành lá|hòn đá|viên đá).{0,25}bay"
     r"|bay (tứ tung|ngược|lả tả)"
     r"|(đảo|island|hòn đảo|tảng đá|mảnh đá|khối đá).{0,30}bay (lên|vút|qua|lượn|cao)"
+    # DRAWPATH-C: hurled/flung objects are debris too, so the new
+    # forward-flight triggers ("hurled", "flung") in the fly rule
+    # must not turn "hurled rocks" into actor flight.
+    r"|(hurled|flung|thrown) (rocks?|debris|stones?|dust|embers?|branches|leaves|islands?)"
 )
 
 
@@ -242,7 +246,10 @@ def _is_actor_flight(text_low: str) -> bool:
     return has_kw(low, ("fly up", "soar", "levitate", "superman fly", "bay vút",
                         "bay lên trời", "đang bay", "bay lên", "bay qua",
                         "bay lượn", "cất cánh", "flying", "take off",
-                        "take flight", "gliding"))
+                        "take flight", "gliding",
+                        # DRAWPATH-C: directional forward flight.
+                        "fly forward", "flying forward", "fly eastward",
+                        "flying eastward", "fly across", "flying across"))
 
 
 # Plan-apply (R5-E): phrases that explicitly hide the actor in a camera-plan
@@ -417,6 +424,42 @@ def _parse_plan_prop_gfx(block_low: str) -> tuple[bool, bool, list[str]]:
 
 
 
+# DRAWPATH-C: pure-expression vocabulary, kept SEPARATE from the
+# motion rules below. A word here records the character's facial
+# expression only — it never selects a motion preset on its own.
+# Values are the SHOT_SPEC_EXPRESSIONS enum (validate_shot_spec
+# strips anything else); near-synonyms map to the closest enum
+# value (frightened/horrified/terrified -> "shocked").
+_EXPRESSION_WORDS = (
+    ("shocked", ("shocked", "startled", "frightened", "horrified", "terrified",
+                 "petrified", "scared", "fright", "in shock", "wide-eyed",
+                 "eyes wide", "wide eyes", "sững sờ", "hốt hoảng",
+                 "hoảng sợ", "kinh hãi", "kinh hoàng", "hoảng hốt",
+                 "sợ hãi", "mắt mở to", "mắt trợn tròn", "giật mình")),
+    ("worried", ("worried", "anxious", "lo lắng", "lo âu", "bồn chồn")),
+    ("angry", ("angry", "furious", "enraged", "tức giận", "giận dữ", "nổi giận")),
+    ("happy", ("happy", "joyful", "delighted", "vui vẻ", "vui mừng", "hạnh phúc")),
+)
+
+
+def _extract_expression(text_low: str) -> Optional[str]:
+    """Facial expression named in one lowercased action line, or None.
+
+    Only the given action/@action text is read — never narration.
+    Returns a SHOT_SPEC_EXPRESSIONS value, or None when the text
+    names no expression.
+    """
+    from modules.foreground_rig import has_kw
+
+    low = str(text_low or "").lower()
+    if not low:
+        return None
+    for value, kws in _EXPRESSION_WORDS:
+        if has_kw(low, kws):
+            return value
+    return None
+
+
 _ACTION_CHOREOGRAPHY_RULES = (
     # Specific multi-word poses & choreography BEFORE generic single-word triggers
     ("hero_landing", ("superhero landing", "hero landing", "3-point landing", "tiếp đất siêu anh hùng", "đáp đất ngầu")),
@@ -430,9 +473,29 @@ _ACTION_CHOREOGRAPHY_RULES = (
     ("run_fast", ("sprint", "running", "run", "runs", "ran", "run fast", "running fast", "dash", "chase", "chasing", "flee", "chạy nước rút", "chạy thục mạng", "chạy trốn", "đang chạy", "phi như bay")),
     ("pose_arms_crossed", ("arms crossed", "cross arms", "cool pose", "khoanh tay", "tạo dáng ngầu", "tư thế tự tin")),
     ("pose_victory_v", ("victory pose", "peace sign", "strike a pose", "tạo dáng chữ v", "giơ tay chữ v", "pose ăn mừng", "chữ v")),
+    # DRAWPATH-C: the fly motion rule sits BEFORE every startle rule
+    # (a flying verb beats a shocked expression), but AFTER the
+    # specific multi-word poses above. Forward-flight triggers are
+    # general ("flung/hurled + direction"), not golden-specific.
+    # The startle-motion rule sits before jump_leap so that
+    # "leap back in shock" (a startle jump) is not claimed by the
+    # generic "leap" trigger of jump_leap.
+    ("fly_sky", ("fly up", "soar", "levitate", "superman fly", "bay vút", "bay lên trời", "đang bay", "bay lên", "bay qua", "bay lượn", "cất cánh", "flying", "take off", "take flight", "gliding",
+                 "fly forward", "flying forward", "fly eastward", "flying eastward", "fly westward", "flying westward", "fly northward", "fly southward", "fly across", "flying across",
+                 "flung forward", "flung eastward", "hurled eastward", "hurled forward", "hurled", "hurl", "flung", "thrown forward",
+                 "lao về phía trước", "lao về phía đông", "lao về phía", "bay về phía đông", "bay về phía trước", "bay về phía", "bị hất văng", "văng về phía")),
+    # DRAWPATH-C: MOTION ONLY. Pure-expression words (shocked,
+    # startled, fright, giật mình, ...) were removed: they are
+    # recorded as expression by _extract_expression and must never
+    # select this preset alone. shock_jump needs a real startle
+    # jump ("shock jump", "nhảy dựng", "giật nảy", ...).
+    # COORDINATOR RULING 2026-12-05 (blocker adjudication): bare
+    # verb "startle" is a reflex MOTION, not an expression word, so
+    # it stays a trigger; has_kw matches whole words only, so the
+    # adjectives "startled"/"startling" still do NOT match it.
+    ("shock_jump", ("shock jump", "startle", "startle jump", "startle-jump", "startled jump", "frightened jump", "jump in shock", "jump back in shock", "jump up in shock", "leap back in shock", "nhảy dựng", "giật nảy", "hốt hoảng nhảy dựng")),
     ("jump_leap", ("leap", "jump over", "vault", "high jump", "nhảy vọt", "nhảy qua", "bật nhảy cao", "nhảy lên")),
     ("celebrate_jump", ("celebrate", "victory jump", "ăn mừng", "nhảy cẫng", "sung sướng")),
-    ("shock_jump", ("startle", "startled", "shocked", "shock jump", "fright", "giật mình", "giật nảy", "hốt hoảng nhảy dựng", "giật mình ôm đầu")),
     ("climb_ladder", ("climb", "climbing", "scale the wall", "leo trèo", "leo lên", "bám vách", "leo cầu thang")),
     ("crawl_ground", ("crawl", "crawling", "bò trườn", "bò sát đất", "bò lết", "lết trên sàn", "lết trên nền", "đang bò")),
     ("slump_desk", ("slump", "slumped", "slumped over", "slump over", "face down on desk", "gục mặt xuống bàn", "gục lên bàn", "gục đầu trên bàn", "gục đầu", "gục xuống", "gục mặt", "ngồi gục", "ngồi gục đầu", "ngồi gục xuống", "sit slumped", "slumped sitting")),
@@ -442,7 +505,6 @@ _ACTION_CHOREOGRAPHY_RULES = (
     ("dodge_lean", ("dodge", "matrix", "lean back", "evade", "né đòn", "ngả người né", "né tránh")),
     ("kick_attack", ("kick", "high kick", "karate", "martial", "tung cú đá", "đá vung chân", "đá bay")),
     ("punch_combo", ("punch", "boxing", "fight", "combo", "tung cú đấm", "đấm liên hoàn", "ra đòn đấm")),
-    ("fly_sky", ("fly up", "soar", "levitate", "superman fly", "bay vút", "bay lên trời", "đang bay", "bay lên", "bay qua", "bay lượn", "cất cánh", "flying", "take off", "take flight", "gliding")),
     ("float_panic", ("zero gravity", "weightless", "floating panic", "lơ lửng", "không trọng lực")),
     ("swim_tread", ("swim", "drowning", "treading water", "đang bơi", "đạp nước", "vùng vẫy dưới nước", "bơi", "swimming")),
     ("faint_flat", ("faint", "pass out", "collapse flat", "ngất xỉu", "xỉu ngang", "bất tỉnh", "ngã quỵ")),
@@ -504,6 +566,11 @@ def resolve_action_from_description(
                         continue
                     if has_kw(text_low, ("máy bay", "airplane", "tàu bay", "butterfly", "firefly")):
                         continue
+                    # DRAWPATH-C: "phi như bay" is a RUN idiom (run_fast
+                    # owns it); bare "bay" inside it is not flight
+                    # unless a real fly trigger is also present.
+                    if has_kw(text_low, ("phi như bay",)) and not has_kw(text_low, kws):
+                        continue
                     if has_kw(text_low, kws + ("fly", "glide", "bay", "soar")):
                         return anim_key
                     continue
@@ -531,6 +598,16 @@ def resolve_action_from_description(
         matched_anim = "idle_breathe"
 
     out: dict = {"stickman_anim": matched_anim}
+
+    # DRAWPATH-C: expression is recorded separately from the verb
+    # resolve and never influences it. Source is the explicit action
+    # line when one was given; otherwise the description text
+    # itself. Narration is never read here for expression: callers
+    # that pass combined text must gate on action_text (see
+    # parse_director_cues_from_script / apply_camera_plan_to_scenes).
+    _expr = _extract_expression(act_low if act_low else low)
+    if _expr:
+        out["expression"] = _expr
 
     # Facing direction hints
     if has_kw(low, ("từ sau lưng", "quay lưng", "from behind", "over the shoulder", "ots")):
@@ -755,6 +832,13 @@ def parse_director_cues_from_script(scene: dict, index: int = 0) -> dict:
     # is not re-derived from the narration on a later pass.
     if not scene.get("_plan_locked_anim") and not scene.get("_locked_actor") and scene.get("stickman_anim") != "none":
         choreo = resolve_action_from_description(txt, current_anim=scene.get("stickman_anim"), index=index, action_text=act_desc)
+        # DRAWPATH-C: record the action line's expression on the scene
+        # (it becomes shot_spec.character.expression in the plan path).
+        # Gated on a real action line: with no act_desc the resolve
+        # expression source is the combined text (incl. narration),
+        # which must not write the scene's expression.
+        if act_desc and choreo.get("expression"):
+            scene["expression"] = choreo["expression"]
         if choreo.get("stickman_anim") and choreo["stickman_anim"] != "idle_breathe":
             scene["stickman_anim"] = choreo["stickman_anim"]
         elif not scene.get("stickman_anim"):
@@ -1646,9 +1730,23 @@ SHOT_SPEC_FX_IMPLEMENTATION = {
     "vignette_focus": ("implemented", "cartoon_engine lens fx"),
     "rgb_glitch": ("implemented", "cartoon_engine lens fx"),
     "cinema_bars": ("implemented", "cartoon_engine lens fx"),
-    "speed_lines": ("rig_only", "stickman_rig fx vocabulary only; _fx_fragment pending (stream B/C)"),
-    "impact_shake": ("compose_exists", "camera_motion shake + camera_fx impact_flash exist; combined spec fx pending (stream B/C)"),
-    "motion_blur_background": ("pending", "only a GaussianBlur detail in cartoon_engine; spec fx pending (stream B/C)"),
+    # DRAWPATH-INT (integration fix 1): stream B implemented all
+    # three on the draw path — speed_lines via
+    # cartoon_engine._apply_speed_lines_overlay +
+    # svg_vector_engine.streak_overlay_svg/_scene_wants_speed_lines;
+    # impact_shake via cartoon_engine._shot_spec_impact_shake wired
+    # into the crop/lens pipeline + flash half; motion_blur_background
+    # via cartoon_engine._apply_motion_blur_background (directional
+    # background smear, wired in render_bg_layer paths). Statuses
+    # updated from B's evidence only; GOLDEN_VALUE_MAP untouched.
+    # NOTE: shot_contract._SHOT_SPEC_FX_PENDING still lists the
+    # three (stdlib-only duplicate, "keep in sync" comment) and its
+    # flag clears only when a composer record claims applied_fx,
+    # which no writer emits — left as a recorded gap, not silently
+    # redefined here.
+    "speed_lines": ("implemented", "cartoon_engine._apply_speed_lines_overlay + svg_vector_engine.streak_overlay_svg/_scene_wants_speed_lines (DRAWPATH-B)"),
+    "impact_shake": ("implemented", "cartoon_engine._shot_spec_impact_shake + crop/lens impact_shake/impact_flash_on_shake wiring (DRAWPATH-B)"),
+    "motion_blur_background": ("implemented", "cartoon_engine._apply_motion_blur_background directional smear in render_bg_layer paths (DRAWPATH-B)"),
 }
 SHOT_SPEC_FACINGS = ("front", "side_right", "side_left", "back_ots", "silhouette", "auto")
 SHOT_SPEC_LIGHTS = (
@@ -2104,9 +2202,11 @@ def _apply_plan_to_shot_spec(sc: dict, block_low: str, plan_theme, plan_shot, pl
     Repair sources, in order: the plan block (@action + env/shot/
     motion parse) and the scene's own structured fields. Narration,
     title and bg_description are NEVER read. Plan values win over an
-    LLM-supplied spec. Fields with no plan source and no valid
-    existing value are left missing and flagged via needs_review —
-    never guessed. prop:/gfx: none clears objects/fx.
+    LLM-supplied spec EXCEPT shot_spec.character.action, where an
+    authored value wins (DRAWPATH-C; the plan only repairs a
+    missing/invalid authored action). Fields with no plan source
+    and no valid existing value are left missing and flagged via
+    needs_review — never guessed. prop:/gfx: none clears objects/fx.
     """
     existing = sc.get("shot_spec") if isinstance(sc.get("shot_spec"), dict) else {}
     no_gfx = bool(sc.get("_plan_no_props") or sc.get("_plan_no_gfx"))
@@ -2137,12 +2237,31 @@ def _apply_plan_to_shot_spec(sc: dict, block_low: str, plan_theme, plan_shot, pl
             top = max(others) if others else 0.0
             primaries[0]["scale"] = round(min(2.0, max(float(primaries[0]["scale"]) * 1.25, top + 0.01)), 2)
 
-    # character: verb from the final stickman_anim (already plan
-    # re-asserted above); positions from the scene's own fields.
+    # character: DRAWPATH-C — an AUTHORED shot_spec.character.action
+    # wins over the plan-derived stickman_anim: the plan only
+    # repairs a missing/invalid authored value (via
+    # GOLDEN_SHOT_SPEC_REPAIRS) or supplies the action when no
+    # authored spec exists. The scene's stickman_anim is then
+    # synced to the spec action so the two can never disagree
+    # (e.g. spec fly_sky vs anim shock_jump on golden S02). A
+    # hidden actor (plan_hidden) always stays "none". Positions
+    # still come from the scene's own fields.
     ch_existing = existing.get("character") if isinstance(existing.get("character"), dict) else {}
-    anim = str(sc.get("stickman_anim") or "none")
-    if anim not in (set(STICKMAN_ANIMS) | {"none"}):
+    _authored_act = ch_existing.get("action")
+    _authored_act = str(_authored_act) if _authored_act is not None else ""
+    _repairs = GOLDEN_SHOT_SPEC_REPAIRS.get("character.action", {})
+    if plan_hidden:
         anim = "none"
+    elif _authored_act in _repairs:
+        anim = _repairs[_authored_act]
+        sc["stickman_anim"] = anim
+    elif _authored_act in (set(STICKMAN_ANIMS) | {"none"}):
+        anim = _authored_act
+        sc["stickman_anim"] = anim
+    else:
+        anim = str(sc.get("stickman_anim") or "none")
+        if anim not in (set(STICKMAN_ANIMS) | {"none"}):
+            anim = "none"
     facing = str(sc.get("facing") or "auto")
     if facing not in SHOT_SPEC_FACINGS:
         facing = "auto"
@@ -2154,7 +2273,10 @@ def _apply_plan_to_shot_spec(sc: dict, block_low: str, plan_theme, plan_shot, pl
         "end_y": sc.get("stickman_end_y", sc.get("stickman_y")),
         "facing": facing,
     }
-    expr = ch_existing.get("expression") or sc.get("eye_state")
+    # DRAWPATH-C: authored spec expression wins; else the
+    # expression recorded from the @action line on the scene;
+    # else the legacy eye_state fallback.
+    expr = ch_existing.get("expression") or sc.get("expression") or sc.get("eye_state")
     if expr is not None and str(expr) in SHOT_SPEC_EXPRESSIONS:
         character["expression"] = str(expr)
     # Drop unset coordinates rather than inventing positions.
@@ -2466,6 +2588,11 @@ def apply_camera_plan_to_scenes(plan_text: str, scenes: list[dict]) -> list[dict
                 plan_action, current_anim=None, index=idx, action_text=plan_action,
             )
             sc["stickman_anim"] = choreo.get("stickman_anim") or "idle_breathe"
+            # DRAWPATH-C: the @action line's expression (e.g. "shocked"
+            # in the golden S02 line) rides on the scene; the verb
+            # resolve above must not let it steal the motion preset.
+            if choreo.get("expression"):
+                sc["expression"] = choreo["expression"]
             for k in ("stickman_x", "stickman_y", "stickman_end_x", "stickman_end_y"):
                 if k in choreo:
                     sc[k] = choreo[k]

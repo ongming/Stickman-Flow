@@ -281,6 +281,89 @@ def _shot_spec_impact_shake(scene: dict, anim: str) -> bool:
     return str(spec.get("physics") or "").strip().lower() in _SHOT_SPEC_IMPACT_PHYSICS
 
 
+# ── DRAWPATH-B: spec-fx-driven effects (shot_spec.fx only) ───────────────
+# The three fx below read ONLY shot_spec.fx (via _scene_shot_spec):
+# never narration, never prose, never shot_intent. A scene without
+# the token renders exactly as before the change.
+
+def _spec_fx_tokens(scene: dict) -> frozenset:
+    """The shot_spec fx tokens for a scene, or empty when absent."""
+    try:
+        spec = _scene_shot_spec(scene)
+        fx = spec.get("fx")
+        if isinstance(fx, (list, tuple)):
+            return frozenset(str(t).strip() for t in fx if str(t).strip())
+        return frozenset()
+    except Exception:
+        return frozenset()
+
+
+def _scene_has_spec_fx(scene: dict, token: str) -> bool:
+    """True when the scene's shot_spec fx list names ``token``."""
+    return token in _spec_fx_tokens(scene)
+
+
+def _apply_motion_blur_background(stage: Image.Image, scene: dict) -> Image.Image:
+    """Horizontal motion blur of the BACKGROUND stage only.
+
+    Runs inside render_bg_layer, before the actor is composited, so
+    the actor/hero can never be blurred by it. Five edge-replicated
+    horizontal shifts averaged: true directional smear (horizontal
+    edges blur, vertical structure survives better than under a
+    Gaussian), deterministic, same strength at any stage size.
+    Any failure returns the stage unchanged — a blur must never
+    break a render.
+    """
+    if not _scene_has_spec_fx(scene, "motion_blur_background"):
+        return stage
+    try:
+        base = stage.convert("RGBA") if stage.mode != "RGBA" else stage
+        W, H = base.size
+        step = max(2, int(round(5.0 * W / 1080.0)))
+        arr = np.asarray(base, dtype=np.float32)
+        pad = 2 * step
+        padded = np.pad(arr, ((0, 0), (pad, pad), (0, 0)), mode="edge")
+        acc = np.zeros_like(arr)
+        for shift in (-2 * step, -step, 0, step, 2 * step):
+            acc += padded[:, pad + shift:pad + shift + W, :]
+        out = Image.fromarray(np.clip(acc / 5.0, 0, 255).astype(np.uint8), mode="RGBA")
+        return out
+    except Exception:
+        return stage
+
+
+def _apply_speed_lines_overlay(stage: Image.Image, scene: dict) -> Image.Image:
+    """Composite the streak overlay AFTER the actor (post-actor).
+
+    The overlay SVG itself is svg_vector_engine.streak_overlay_svg
+    (design 1080x1920, full-frame FG streaks); it is rasterized at
+    stage size via stage_scale — never a hand-written 1.1 — and
+    alpha-composited over the stage, which by this point already
+    carries the actor and the foreground layers. Gated by
+    _scene_wants_speed_lines on the render-time scene copy, so a
+    scene without spec speed_lines is pixel-identical. Absolute
+    fail-safe: any error drops the overlay, records one review
+    reason, and never crashes the render.
+    """
+    try:
+        from modules.svg_vector_engine import (
+            _scene_wants_speed_lines, render_svg_string_to_pil,
+            streak_overlay_svg)
+        if not _scene_wants_speed_lines(scene):
+            return stage
+        svg = streak_overlay_svg(scene)
+        if not svg:
+            return stage
+        overlay = render_svg_string_to_pil(svg, stage.size[0], stage.size[1])
+        if overlay.size != stage.size:
+            overlay = overlay.resize(stage.size, Image.Resampling.LANCZOS)
+        base = stage.convert("RGBA") if stage.mode != "RGBA" else stage
+        return Image.alpha_composite(base, overlay)
+    except Exception:
+        _append_joint_review_reason(scene, "speed_lines_overlay_failed")
+        return stage
+
+
 def _pil_vignette_applies(scene: dict) -> bool:
     """Whether the PIL side may add its own vignette bands.
 
@@ -3075,6 +3158,10 @@ def render_bg_layer(
                 fitted = ImageOps.fit(bg_image.convert("RGBA"), canvas_size, Image.Resampling.LANCZOS)
             else:
                 fitted = bg_image.convert("RGBA") if bg_image.mode != "RGBA" else bg_image.copy()
+        # DRAWPATH-B: a fixed image is still background only — the
+        # actor is composited later — so the spec motion blur
+        # applies here too, gated on shot_spec.fx as usual.
+        fitted = _apply_motion_blur_background(fitted, scene)
         return _apply_world_physics_overlay(fitted, theme, physics, t, (sx, sy), is_custom_bg=True)
 
     # Round 7-B: the vector stage renders from a shot_spec-populated
@@ -3158,6 +3245,10 @@ def render_bg_layer(
         stage = Image.new("RGBA", canvas_size, (18, 22, 38, 255))
         stage = _draw_world_stage(stage, theme, physics, t, (sx, sy), scene=caller_scene)
 
+    # DRAWPATH-B: blur the background stage (spec fx only) before
+    # the physics overlay and before the actor is composited onto
+    # it in render_unified_2d_frame — the actor stays sharp.
+    stage = _apply_motion_blur_background(stage, scene)
     return _apply_world_physics_overlay(stage, theme, physics, t, (sx, sy), is_custom_bg=False)
 
 
@@ -3734,7 +3825,16 @@ def _apply_shot_camera(
     s_scale: float = 1.0,
     actor_visible: bool = True,
     impact_shake: bool = False,
+    impact_flash_on_shake: bool = False,
 ) -> Image.Image:
+    """Crop + lens pipeline. ``impact_shake`` is the existing
+    last-beat crop shake (physics-gated by the caller, or
+    spec-fx-gated — see render_unified_2d_frame). When
+    ``impact_flash_on_shake`` is set (spec fx ``impact_shake``
+    only), the same last beat ALSO carries the impact_flash
+    white flash, spiking at the beat onset and decaying across
+    it — one combined spec-fx behaviour, not two independent
+    effects. Shots without the spec fx token are untouched."""
     W, H = stage.size
     out_w, out_h = out_size
     _prog = min(1.0, max(0.0, t / max(dur, 0.25)))
@@ -3776,6 +3876,18 @@ def _apply_shot_camera(
         _face_disc = ((face_xy[0] - x1) * _sc_out, (face_xy[1] - y1) * _sc_out,
                       _head_r * _sc_out)
     framed = _apply_lens_fx(framed, camera_fx, t, dur, shot_type, camera_motion, is_snap_moment=is_snap_moment, face_disc=_face_disc)
+
+    # DRAWPATH-B: spec-fx impact_shake's flash half. Same beat as
+    # the crop shake (prog >= 0.85): strongest at the beat onset,
+    # decaying to nothing by the shot end. Independent of
+    # camera_fx="impact_flash" (which flashes at t < 0.16).
+    if impact_flash_on_shake and _prog >= 0.85:
+        _flash_q = (_prog - 0.85) / 0.15
+        _flash_alpha = 0.55 * (1.0 - _flash_q)
+        if _flash_alpha > 0.02:
+            arr = np.asarray(framed.convert("RGB"), dtype=np.float32)
+            arr = arr * (1.0 - _flash_alpha) + 255.0 * _flash_alpha
+            framed = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
 
     if glitch_tr:
         arr = np.asarray(framed.convert("RGB"), dtype=np.uint8)
@@ -4362,11 +4474,23 @@ def render_unified_2d_frame(
     except Exception:
         pass
 
+    # DRAWPATH-B: post-actor speed-lines overlay (spec fx only,
+    # fail-safe inside the helper) and the spec-fx impact_shake
+    # behaviour: the crop shake (physics-gated OR fx-gated) plus,
+    # for the fx-gated case, the impact flash in the same beat.
+    # The overlay runs after the foreground-occlusion recorder so
+    # its intentional cover of the actor is never flagged as
+    # fg_covers_actor, and before the camera crop so it moves
+    # with the frame.
+    stage = _apply_speed_lines_overlay(stage, scene)
+    _fx_impact_shake = _scene_has_spec_fx(scene, "impact_shake")
+
     return _apply_shot_camera(
         stage, shot_type, cam_motion, t, dur, (sx, sy), (face_x, face_y),
         out_size=out_size, camera_fx=cam_fx, transition_in=tr_in, transition_out=tr_out,
         s_scale=s_scale, actor_visible=show_actor,
-        impact_shake=_shot_spec_impact_shake(scene, anim),
+        impact_shake=_shot_spec_impact_shake(scene, anim) or _fx_impact_shake,
+        impact_flash_on_shake=_fx_impact_shake,
     )
 
 
