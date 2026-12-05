@@ -136,3 +136,159 @@ Attribution per file is in `NOTICE.md` and `manifest.json`.
   original colours with the note "không recolor được" recorded in
   `modules/library_assets.py`. Palette unification for that asset comes
   from the single atmosphere pass, not from recolour.
+
+---
+
+# REBUILD-B appendix (2026-12-05, +45 files, total 73)
+
+Checked and vendored 2026-12-05 (+07) by the REBUILD-B implementer.
+Scope input: R6-LIB `LIBRARY_EVALUATION.md` / `COMPOSER_PLAN.md` (§2.2,
+§6, §1.5), the golden S02 shot, and the independent re-score baseline
+(`BASELINE.md`: whale, clock tower, golem, dinosaur herd, bridge, rubble).
+Evaluation first: the registry + parameterised painters already cover
+many R6-LIB GAPs at 19a5117 (rubble, cracked_ground, layered_clouds,
+speed_streaks, dust_burst, fire_hydrant, airship, tower/robot/monster/
+bridge/castle, crystal, dome, whale, golem, nest/egg, pearl, jewel,
+sun/sunset, lake, cliff) — the library only adds small props/dressing
+where no registry/painter canonical of the same name leads, or a
+qualified-only support glyph. Hero categories already owned by a
+registry/painter canonical were NOT shadowed with a library stem
+(see the coverage table below and `modules/focal_registry.py`
+`UNMAPPED_FILENAME_STEMS`).
+
+## License re-checks (2026-12-05, fetched from origin, SHA-256)
+
+| Set | License | Fetch (2026-12-05) |
+|---|---|---|
+| fluent-emoji-flat | MIT | https://raw.githubusercontent.com/microsoft/fluentui-emoji/main/LICENSE — HTTP 200, 1141 bytes, SHA-256 `c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383` |
+| noto | Apache 2.0 | https://raw.githubusercontent.com/googlefonts/noto-emoji/main/2D/svg/LICENSE — HTTP 200, 574 bytes, SHA-256 `611ceab36dae96644ca84e8ace6873821790192bf6f73b0d0624a21b24b4b332` (identical to vendored `noto-LICENSE.txt`) |
+| game-icons | CC BY 3.0 | https://raw.githubusercontent.com/game-icons/icons/master/license.txt — HTTP 200, 1421 bytes, SHA-256 `fac95252798668fab5ea2cb08338f2ebc6bf894a72b19a15af1ca62f0a6d2e79` (byte-identical to the `NOTICE.md` §3.1 quotation) |
+| Kenney | CC0 1.0 | Re-tested: `https://kenney.nl/download-link/1` and `https://kenney.nl/assets/background-elements` both HTTP 403 Forbidden from this VM. Zero files vendored. |
+| unDraw | Custom (pack distribution forbidden) | Not re-downloaded; exclusion from R6-LIB stands. Zero files. |
+
+## New vendored files and their exact sources
+
+### game-icons (CC BY 3.0, per-author; upstream repo file is the authority)
+
+| File | Source URL / upstream path | Author |
+|---|---|---|
+| `game-icons/zeppelin.svg` | https://github.com/game-icons/icons/blob/master/skoll/zeppelin.svg (upstream_path `skoll/zeppelin.svg`) | Skoll |
+| `game-icons/coral.svg` | https://github.com/game-icons/icons/blob/master/delapouite/coral.svg (upstream_path `delapouite/coral.svg`) | Delapouite |
+| `game-icons/bubbles.svg` | https://github.com/game-icons/icons/blob/master/lorc/bubbles.svg (upstream_path `lorc/bubbles.svg`) | Lorc |
+| `game-icons/spiral-shell.svg` | https://github.com/game-icons/icons/blob/master/lorc/spiral-shell.svg (upstream_path `lorc/spiral-shell.svg`) | Lorc |
+| `game-icons/fern.svg` | https://github.com/game-icons/icons/blob/master/delapouite/fern.svg (upstream_path `delapouite/fern.svg`) | Delapouite |
+| `game-icons/dinosaur-egg.svg` | https://github.com/game-icons/icons/blob/master/lorc/dinosaur-egg.svg (upstream_path `lorc/dinosaur-egg.svg`) | Lorc |
+| `game-icons/crystal-cluster.svg` | https://github.com/game-icons/icons/blob/master/lorc/crystal-cluster.svg (upstream_path `lorc/crystal-cluster.svg`) | Lorc |
+| `game-icons/floating-crystal.svg` | https://github.com/game-icons/icons/blob/master/lorc/floating-crystal.svg (upstream_path `lorc/floating-crystal.svg`) | Lorc |
+| `game-icons/fluffy-cloud.svg` | https://github.com/game-icons/icons/blob/master/lorc/fluffy-cloud.svg (upstream_path `lorc/fluffy-cloud.svg`) | Lorc |
+| `game-icons/clock-tower.svg` | https://github.com/game-icons/icons/blob/master/caro-asercion/clock-tower.svg (upstream_path `caro-asercion/clock-tower.svg`) | Caro Asercion |
+| `game-icons/gears.svg` | https://github.com/game-icons/icons/blob/master/lorc/gears.svg (upstream_path `lorc/gears.svg`) | Lorc |
+| `game-icons/cog.svg` | https://github.com/game-icons/icons/blob/master/lorc/cog.svg (upstream_path `lorc/cog.svg`) | Lorc |
+| `game-icons/lantern.svg` | https://github.com/game-icons/icons/blob/master/lorc/lantern.svg (upstream_path `lorc/lantern.svg`) | Lorc |
+| `game-icons/fire-gem.svg` | https://github.com/game-icons/icons/blob/master/delapouite/fire-gem.svg (upstream_path `delapouite/fire-gem.svg`) | Delapouite |
+| `game-icons/pine-tree.svg` | https://github.com/game-icons/icons/blob/master/lorc/pine-tree.svg (upstream_path `lorc/pine-tree.svg`) | Lorc |
+| `game-icons/steam-locomotive.svg` | https://github.com/game-icons/icons/blob/master/delapouite/steam-locomotive.svg (upstream_path `delapouite/steam-locomotive.svg`) | Delapouite |
+| `game-icons/rope-bridge.svg` | https://github.com/game-icons/icons/blob/master/delapouite/rope-bridge.svg (upstream_path `delapouite/rope-bridge.svg`) | Delapouite |
+| `game-icons/broken-wall.svg` | https://github.com/game-icons/icons/blob/master/delapouite/broken-wall.svg (upstream_path `delapouite/broken-wall.svg`) | Delapouite |
+| `game-icons/brick-pile.svg` | https://github.com/game-icons/icons/blob/master/delapouite/brick-pile.svg (upstream_path `delapouite/brick-pile.svg`) | Delapouite |
+| `game-icons/falling-rocks.svg` | https://github.com/game-icons/icons/blob/master/delapouite/falling-rocks.svg (upstream_path `delapouite/falling-rocks.svg`) | Delapouite |
+| `game-icons/high-grass.svg` | https://github.com/game-icons/icons/blob/master/delapouite/high-grass.svg (upstream_path `delapouite/high-grass.svg`) | Delapouite |
+| `game-icons/jellyfish.svg` | https://github.com/game-icons/icons/blob/master/lorc/jellyfish.svg (upstream_path `lorc/jellyfish.svg`) | Lorc |
+| `game-icons/waterfall.svg` | https://github.com/game-icons/icons/blob/master/delapouite/waterfall.svg (upstream_path `delapouite/waterfall.svg`) | Delapouite |
+| `game-icons/island.svg` | https://github.com/game-icons/icons/blob/master/delapouite/island.svg (upstream_path `delapouite/island.svg`) | Delapouite |
+| `game-icons/burning-embers.svg` | https://github.com/game-icons/icons/blob/master/lorc/burning-embers.svg (upstream_path `lorc/burning-embers.svg`) | Lorc |
+| `game-icons/traffic-cone.svg` | https://github.com/game-icons/icons/blob/master/delapouite/traffic-cone.svg (upstream_path `delapouite/traffic-cone.svg`) | Delapouite |
+| `game-icons/pocket-watch.svg` | https://github.com/game-icons/icons/blob/master/skoll/pocket-watch.svg (upstream_path `skoll/pocket-watch.svg`) | Skoll |
+| `game-icons/ancient-ruins.svg` | https://github.com/game-icons/icons/blob/master/delapouite/ancient-ruins.svg (upstream_path `delapouite/ancient-ruins.svg`) | Delapouite |
+
+### fluent-emoji-flat (MIT, Microsoft Corporation; Iconify endpoint)
+
+| File | Source URL / upstream path | Author |
+|---|---|---|
+| `fluent-emoji-flat/coral.svg` | https://api.iconify.design/fluent-emoji-flat/coral.svg | Microsoft Corporation |
+| `fluent-emoji-flat/spiral-shell.svg` | https://api.iconify.design/fluent-emoji-flat/spiral-shell.svg | Microsoft Corporation |
+| `fluent-emoji-flat/cloud.svg` | https://api.iconify.design/fluent-emoji-flat/cloud.svg | Microsoft Corporation |
+| `fluent-emoji-flat/gem-stone.svg` | https://api.iconify.design/fluent-emoji-flat/gem-stone.svg | Microsoft Corporation |
+| `fluent-emoji-flat/egg.svg` | https://api.iconify.design/fluent-emoji-flat/egg.svg | Microsoft Corporation |
+| `fluent-emoji-flat/nest-with-eggs.svg` | https://api.iconify.design/fluent-emoji-flat/nest-with-eggs.svg | Microsoft Corporation |
+| `fluent-emoji-flat/deciduous-tree.svg` | https://api.iconify.design/fluent-emoji-flat/deciduous-tree.svg | Microsoft Corporation |
+| `fluent-emoji-flat/jellyfish.svg` | https://api.iconify.design/fluent-emoji-flat/jellyfish.svg | Microsoft Corporation |
+| `fluent-emoji-flat/volcano.svg` | https://api.iconify.design/fluent-emoji-flat/volcano.svg | Microsoft Corporation |
+| `fluent-emoji-flat/sunset.svg` | https://api.iconify.design/fluent-emoji-flat/sunset.svg | Microsoft Corporation |
+| `fluent-emoji-flat/crystal-ball.svg` | https://api.iconify.design/fluent-emoji-flat/crystal-ball.svg | Microsoft Corporation |
+
+### noto (Apache 2.0, Google Inc; Iconify endpoint)
+
+| File | Source URL / upstream path | Author |
+|---|---|---|
+| `noto/bubbles.svg` | https://api.iconify.design/noto/bubbles.svg | Google Inc |
+| `noto/spiral-shell.svg` | https://api.iconify.design/noto/spiral-shell.svg | Google Inc |
+| `noto/cloud.svg` | https://api.iconify.design/noto/cloud.svg | Google Inc |
+| `noto/gem-stone.svg` | https://api.iconify.design/noto/gem-stone.svg | Google Inc |
+| `noto/egg.svg` | https://api.iconify.design/noto/egg.svg | Google Inc |
+| `noto/deciduous-tree.svg` | https://api.iconify.design/noto/deciduous-tree.svg | Google Inc |
+
+## Coverage before/after REBUILD-B (library column only)
+
+“Covered” below means a library file exists for the category; the
+registry/painter still LEADS every hero category it already owned.
+Categories with no library source remain painter/registry-covered
+or an honest GAP — nothing is hidden by counting a glyph as a scene.
+
+| Category | Before (R6-E library) | After REBUILD-B |
+|---|---|---|
+| rubble / debris | GAP (no source) | PARTIAL — brick-pile, broken-wall, falling-rocks dressing; painter `rubble` leads; no single `rubble` icon exists in any set (search 0 hits) |
+| airship | GAP (0 hits for `airship`) | SUPPORT — `game-icons:zeppelin` (qualified-only; phrase path owned by painter `airship`); painter `airship` leads |
+| cracked ground (large) | GAP | GAP for library — painter `cracked_ground` leads; `cracked-*` glyphs name objects, not ground |
+| large layered clouds | GAP (pictogram only) | PARTIAL — `fluffy-cloud` glyph + `cloud` pictograms (original-mode) as small puffs; painter `layered_clouds` leads |
+| tower / clock tower | tv-tower (R6-E); painter leads | SUPPORT — `game-icons:clock-tower` (qualified-only; painter `clock_tower` leads) |
+| robot | painter leads; no library file | UNCHANGED — painter `robot` leads; `vintage-robot`/`robot-golem` glyphs deliberately not vendored |
+| monster / dragon | painter leads; no library file | UNCHANGED — painter `monster`/`dragon` lead; dragon glyphs deliberately not vendored (hero creature) |
+| bridge | bridge, stone-bridge (R6-E) | COVERED — + `rope-bridge` variant |
+| sunset | painter `sunset_sun` (sun disc) | SUPPORT — `fluent-emoji-flat:sunset` landscape (original-mode; phrase `sunset` still resolves to the painter) |
+| crystal / jewel | registry `crystal`/`jewel` lead | COVERED (dressing) — crystal-cluster, floating-crystal, fire-gem, crystal-ball, gem-stone (noto + fluent) |
+| dome | habitat-dome (R6-E); registry leads | UNCHANGED — covered |
+| whale | whale x2 (R6-E); registry leads | UNCHANGED — covered |
+| golem | rock-golem (R6-E); painter leads | UNCHANGED — covered |
+| nest / eggs | nest-eggs (R6-E); registry leads | COVERED — + dinosaur-egg, nest-with-eggs, egg (noto + fluent) |
+| coral / reef (F1) | registry `coral` leads | COVERED (dressing) — coral (game-icons + fluent), spiral-shell x3 sets, bubbles x2 sets, jellyfish x2 sets |
+| seaweed / kelp (F1) | GAP | STILL GAP — no `seaweed`/`kelp` icon in any evaluated set (search 0 hits); painter/registry must cover or record undrawn |
+| volcano (F2) | gradient emoji excluded; registry leads | SUPPORT — `fluent-emoji-flat:volcano` (original-mode, qualified-only); registry `volcano` leads |
+| fern / grass / tree (F4) | palm-tree (R6-E) | COVERED (dressing) — fern, high-grass, pine-tree, deciduous-tree x2 sets |
+| gears / clockwork (F5) | registry `gear`/`clock` lead | COVERED (dressing) — gears, cog, lantern, pocket-watch, steam-locomotive, fire-gem |
+| golden S02 street | newspaper/office-chair/trash-can/street-light/dust-cloud/shattered-glass (R6-E) | PARTIAL — + brick-pile, broken-wall, falling-rocks, traffic-cone; speed streaks / cracked sidewalk / hydrant / dust burst / tire smoke remain painter/FX GAPs (correctly outside library scope) |
+| hydrant | GAP (0 hits) | GAP for library — painter `fire_hydrant` leads |
+| skyscraper / sidewalk | GAP (0 hits) | STILL GAP — no icon exists; horizon modules / painter must cover |
+
+## Inspected but NOT vendored in REBUILD-B (residuals)
+
+| `noto:coral` | 10 distinct fills (>8 recolour rule). Fluent coral (3 fills) covers the category instead. |
+| `noto:t-rex` | 11 distinct fills (>8). Hero creature; painter `dinosaur` leads. Fluent t-rex (3 fills) also not vendored — hero must stay the rig/painter, not library art. |
+| `noto:dragon`, `noto:jellyfish`, `noto:volcano`, `noto:sunset`, `noto:crystal-ball` | Baked gradient fills (`url(#…)`). Fluent equivalents without gradients were vendored instead (dragon deliberately not vendored — hero creature). |
+| `noto:nest-with-eggs` | 9 distinct fills (>8). Fluent nest-with-eggs (6 fills) covers the category. |
+| `fluent-emoji-flat:bubbles` | 9 distinct fills (>8). Noto bubbles (3 fills) covers the category. |
+| `game-icons:dinosaur-rex`, `game-icons:volcano`, `game-icons:chimney`, `game-icons:stalactites`, `game-icons:sea-dragon`, `game-icons:dragon-head`, `game-icons:suspension-bridge` | Painter/registry canonical of the same name already leads (dinosaur/volcano/chimney/dragon/bridge); vendoring a monochrome glyph would shadow or duplicate it. Not vendored. |
+| `game-icons:cog` under `badges/` | Badge variant exists at `badges/cog.svg`; the `lorc/cog.svg` file was vendored instead. |
+| Kenney (any pack) | HTTP 403 on the signed-download endpoint and pack page from this VM (re-tested 2026-12-05). Zero files. |
+| unDraw / Flaticon / Open Peeps | Exclusions from R6-LIB stand. Zero files. |
+
+## Filename normalisation (REBUILD-B)
+
+Unqualified stems added to `modules/focal_registry.py` only where the
+stem is unique in the subset and does not equal a registry/painter
+canonical (26 stems: zeppelin, fern, dinosaur-egg, crystal-cluster,
+floating-crystal, fluffy-cloud, gears, cog, lantern, fire-gem,
+pine-tree, steam-locomotive, rope-bridge, broken-wall, brick-pile,
+falling-rocks, high-grass, waterfall, island, burning-embers,
+traffic-cone, pocket-watch, ancient-ruins, sunset, crystal-ball,
+nest-with-eggs). Stems recorded as UNMAPPED (bare stem returns "",
+qualified `set/name` form still resolves): coral, bubbles,
+spiral-shell, cloud, gem-stone, egg, deciduous-tree, jellyfish
+(ambiguous across 2–3 sets), volcano and clock-tower (registry/
+painter canonical owns the phrase). Three qualified ids are
+shadowed on the phrase-query path by design and reachable only via
+exact-id library resolution (`game-icons:zeppelin` → painter
+`airship`, `fluent-emoji-flat:sunset` → painter `sunset_sun`,
+`game-icons:clock-tower` → painter `clock_tower`); the registry/
+painter lead is intentional and was probe-verified.
+

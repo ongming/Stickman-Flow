@@ -3034,6 +3034,52 @@ def _check_shot_spec_primary_visibility(scene: dict) -> list[dict]:
                     ),
                 })
             break
+    # REBUILD-A2: primary prominence measured ON THE FRAME. The
+    # composer's placed entries carry drawn bboxes (design frame
+    # 1080x1920) and a visible_share already net of actor cover;
+    # the primary must have the LARGEST visible share of any drawn
+    # placed object — scale-largest (above) is not enough, since a
+    # large spec scale can still lose to occlusion/crop on the
+    # frame. Silent when the record carries no measurable bboxes
+    # (no record, or placed entries without bbox/visible_share):
+    # this check never invents a measurement. A dedup-suppressed
+    # primary (drawn=False, subject drawn by the hero) is skipped
+    # here — its carrier, not the suppressed prop, carries the
+    # frame prominence, and the carrier is itself a placed entry.
+    _vis = []
+    for e in placed:
+        if e.get("drawn") is False:
+            continue
+        vs = e.get("visible_share")
+        if not (isinstance(vs, (int, float)) and not isinstance(vs, bool)):
+            bbox = e.get("bbox")
+            if (isinstance(bbox, (list, tuple)) and len(bbox) == 4
+                    and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in bbox)):
+                try:
+                    _area = max(0.0, bbox[2] - bbox[0]) * max(0.0, bbox[3] - bbox[1])
+                    vs = _area / (1080.0 * 1920.0)
+                except Exception:
+                    vs = None
+        if isinstance(vs, (int, float)) and not isinstance(vs, bool):
+            _vis.append((str(e.get("asset") or e.get("label") or e.get("query") or ""), float(vs)))
+    _p_vis = None
+    for _name, _vs in _vis:
+        if _norm_words(_name) == p_norm:
+            _p_vis = _vs
+            break
+    if _p_vis is not None and _vis:
+        _best_name, _best_vs = max(_vis, key=lambda t: t[1])
+        if _norm_words(_best_name) != p_norm and _best_vs - _p_vis > 0.001:
+            conflicts.append({
+                "code": "primary_not_largest_on_frame",
+                "severity": "warning",
+                "message": (
+                    f"primary_not_largest_on_frame: primary object {p_asset} "
+                    f"has visible_share {_p_vis:.4f} on the rendered frame, "
+                    f"smaller than {_best_name} ({_best_vs:.4f}); the main "
+                    f"idea must be the most prominent object on the frame"
+                ),
+            })
     return conflicts
 
 
@@ -3306,25 +3352,69 @@ def _render_populated_scene(scene: dict) -> dict:
     return populated if isinstance(populated, dict) else scene
 
 
-def flag_scene_with_contract(scene: dict, episode_scenes=None, scene_index=None) -> dict:
-    """Flag ``scene`` in place when its contract conflicts.
+def _attach_composer_record(caller: dict, populated: dict, episode_scenes=None, built_at: str = "") -> None:
+    """Attach the composer record to ``caller`` (both record keys).
 
-    Mutates ONLY ``needs_review`` / ``review_reasons`` (appended and
-    deduped, preserving pre-existing flags). Returns ``scene``.
-    R7-A: conflicts are computed on the render-populated copy
-    (shot_spec derived at render time), but ONLY the two flag keys
-    are ever written back to the caller — the caller gains no
-    shot_spec / _shot_spec_source key from flagging.
-    ``episode_scenes`` / ``scene_index`` enable the repeat check (j)
-    with an explicit episode list; without them (j) still fires
-    when the scene carries ``_excess_repeat`` context attached by
-    :func:`attach_excess_repeat_context` / :func:`flag_scenes_with_contract`,
-    and stays silent when it carries neither.
+    The record is built from the populated copy (the spec the render
+    draws from) and written back onto the caller-owned scene dict —
+    the ONLY way it survives ``renderer._pool_sanitized_scene``'s
+    per-segment copy (which discards every new key on the pooled
+    copy) into the post-render episode re-dump. Silent on any
+    failure; an existing record is never replaced. ``built_at``
+    names the choke point that built it (pre-pool vs per-frame),
+    because the record is built BEFORE pooling here and pool drops
+    are recorded separately (``_dropped_assets``).
+    """
+    try:
+        if not isinstance(caller, dict):
+            return
+        if "_composer_draw_record" in caller or "_composer_record" in caller:
+            return
+        from modules.world_composer import build_composer_record
+        record = build_composer_record(populated, episode_scenes)
+        if isinstance(record, dict):
+            if built_at:
+                record["built_at"] = built_at
+            caller["_composer_draw_record"] = record
+            caller["_composer_record"] = record
+    except Exception:
+        return
+
+
+def _flag_scene_with_contract_impl(scene: dict, episode_scenes=None, scene_index=None,
+                                   attach_composer_record: bool = False) -> dict:
+    """Shared flagging core; ``attach_composer_record`` is render-only.
+
+    The storyboard choke point (:func:`flag_scenes_with_contract`)
+    calls this with ``attach_composer_record=False`` and stays
+    flag-only, exactly as before. The render path
+    (:func:`flag_scene_with_contract`, called by the renderer on
+    the caller-owned scene dict) calls it with ``True``, so the
+    composer record survives pooling into episode.json.
     """
     if not isinstance(scene, dict):
         return scene
     populated = _render_populated_scene(scene)
+    # ORDER MATTERS: validate FIRST, attach the record AFTER.
+    # At 19a5117 checks (m)/(n)/(o) read the composer record, but
+    # no producer emitted one, so they were silent in this flagger;
+    # attaching the record before validation would newly flag
+    # scenes the 19a5117 flagger leaves clean (alg_A "consistent"
+    # pins). The record is evidence for the episode dump, not a
+    # new flag input here — it becomes flag input only in
+    # prepare_render_scene (per-frame), where it already was.
     _contract, needs, reasons = validate_shot_contract(populated, episode_scenes, scene_index)
+    if attach_composer_record:
+        _attach_composer_record(scene, populated, episode_scenes,
+                                built_at="flag_scene_with_contract")
+        try:
+            if "_composer_draw_record" not in populated:
+                _rec = scene.get("_composer_draw_record")
+                if isinstance(_rec, dict):
+                    populated["_composer_draw_record"] = _rec
+                    populated["_composer_record"] = _rec
+        except Exception:
+            pass
     if needs:
         existing = scene.get("review_reasons")
         if not isinstance(existing, list):
@@ -3337,19 +3427,48 @@ def flag_scene_with_contract(scene: dict, episode_scenes=None, scene_index=None)
     return scene
 
 
+def flag_scene_with_contract(scene: dict, episode_scenes=None, scene_index=None) -> dict:
+    """Flag ``scene`` in place when its contract conflicts (render path).
+
+    Mutates ``needs_review`` / ``review_reasons`` (appended and
+    deduped, preserving pre-existing flags) AND attaches the
+    composer record (``_composer_draw_record`` /
+    ``_composer_record``, same object) built from the
+    render-populated copy — the renderer calls this on the
+    caller-owned scene dict, so the record is what reaches the
+    post-render episode dump (the per-frame compositor's pooled
+    copy discards new keys). Returns ``scene``.
+    R7-A: conflicts are computed on the render-populated copy
+    (shot_spec derived at render time), but ONLY the two flag keys
+    (plus the record keys) are ever written back to the caller —
+    the caller gains no shot_spec / _shot_spec_source key from
+    flagging.
+    ``episode_scenes`` / ``scene_index`` enable the repeat check (j)
+    with an explicit episode list; without them (j) still fires
+    when the scene carries ``_excess_repeat`` context attached by
+    :func:`attach_excess_repeat_context` / :func:`flag_scenes_with_contract`,
+    and stays silent when it carries neither.
+    """
+    return _flag_scene_with_contract_impl(scene, episode_scenes, scene_index,
+                                          attach_composer_record=True)
+
+
 def flag_scenes_with_contract(scenes: list[dict]) -> list[dict]:
     """Flag every scene in ``scenes``; the single storyboard choke point
     calls this once, after all staging / camera / rig / asset steps.
 
-    The whole list is passed as episode context, so the repeat check
-    (j) runs here as well as the single-scene checks. The per-shot
-    ``_excess_repeat`` context is also attached to every scene, so
-    a later single-scene flagging call (for example the render
-    path, which sees one scene at a time) can still fire (j)
-    from the carried entries without the episode list.
+    FLAG-ONLY, unchanged: only ``needs_review`` / ``review_reasons``
+    are ever written (the composer record is a render-path
+    attachment and is NOT added here). The whole list is passed
+    as episode context, so the repeat check (j) runs here as well
+    as the single-scene checks. The per-shot ``_excess_repeat``
+    context is also attached to every scene, so a later
+    single-scene flagging call (for example the render path, which
+    sees one scene at a time) can still fire (j) from the carried
+    entries without the episode list.
     """
     for i, sc in enumerate(scenes or []):
-        flag_scene_with_contract(sc, scenes, i)
+        _flag_scene_with_contract_impl(sc, scenes, i, attach_composer_record=False)
     try:
         attach_excess_repeat_context(scenes)
     except Exception:
@@ -3420,6 +3539,60 @@ def prepare_render_scene(scene: dict, episode_scenes=None, scene_index=None) -> 
         existing = []
         scene["review_reasons"] = existing
     populated = _render_populated_scene(scene)
+    # REBUILD-A2: build the composer record from the populated copy
+    # (the spec the render draws from) BEFORE validation, so checks
+    # (m)/(n)/(o) judge the record on the first frame too — then
+    # mirror it onto the CALLER scene (once per scene dict; this
+    # choke point runs per frame, and the record is per-shot
+    # geometry). A present record is reused ONLY when it was built
+    # with the same recipe presence the scene has now
+    # (``built_with_recipe``): a record built before the recipe
+    # was attached must not freeze no-recipe geometry. ONLY the
+    # record keys are written back — the caller gains no shot_spec
+    # / _shot_spec_source key from this step, exactly as with the
+    # flag mirroring below. Two keys carry the SAME record object:
+    # ``_composer_draw_record`` (this module's composer_draw_record
+    # reader, checks (m)/(n)/(o)) and ``_composer_record`` (the
+    # rebuild harness's record key). Note the pooled-copy caveat:
+    # the render path renders from ``renderer._pool_sanitized_scene``
+    # copies, so a record built HERE dies with the copy — the
+    # record that reaches episode.json is the one
+    # :func:`flag_scene_with_contract` attaches to the caller-owned
+    # scene. Any failure here is silent: flagging and rendering
+    # must never depend on the record. This function is NOT
+    # flag_scenes_with_contract — that function stays flag-only
+    # and is untouched.
+    _has_recipe = isinstance(scene.get("world_recipe"), dict) and bool(scene.get("world_recipe"))
+    _existing = scene.get("_composer_draw_record") or scene.get("_composer_record")
+    _reuse = isinstance(_existing, dict) and _existing.get("built_with_recipe") == _has_recipe
+    if not _reuse:
+        try:
+            from modules.world_composer import build_composer_record
+            _record = build_composer_record(populated, episode_scenes)
+        except Exception:
+            _record = None
+        if isinstance(_record, dict):
+            _record["built_at"] = "prepare_render_scene"
+            try:
+                populated["_composer_draw_record"] = _record
+                populated["_composer_record"] = _record
+            except Exception:
+                pass
+            try:
+                scene["_composer_draw_record"] = _record
+                scene["_composer_record"] = _record
+            except Exception:
+                pass
+    elif isinstance(populated, dict):
+        # Later frame: the caller already carries a fresh record;
+        # make sure this frame's populated copy sees it too (a fresh
+        # derived copy does not share the caller's keys).
+        try:
+            if "_composer_draw_record" not in populated:
+                populated["_composer_draw_record"] = _existing
+                populated["_composer_record"] = _existing
+        except Exception:
+            pass
     contract, needs, reasons = validate_shot_contract(populated, episode_scenes, scene_index)
     if needs:
         for r in reasons:

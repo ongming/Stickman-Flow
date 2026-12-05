@@ -1966,6 +1966,690 @@ def populate_render_spec(scene):
     return out
 
 
+# ── REBUILD-A2: scene-graph composer record ─────────────────────────────
+# The composer record is the ONE place that states, per shot, what the
+# existing draw pipeline placed where — in the mandatory §3 order
+# (COMPOSER_PLAN §3 / SHOT_SPEC_DESIGN.md §3):
+#   (1) resolve registry -> library -> painter (the existing single
+#       resolver, scene_architect.resolve_scene_object_fragment,
+#       called once per query — never a detour, never a second
+#       fetch, never a re-derived lookup);
+#   (2) depth-layered solver: foreground / midground / background
+#       (+ sky) + ground plane + ONE depth->scale grade
+#       (depth_scale_for_layer, pinned coefficients) + occlusion
+#       budget + primary protection measured ON THE DRAWN BBOX
+#       (the Round 8 _r8a_* machinery, reused, not re-implemented);
+#   (3) ONE atmosphere pass (palette_map.map_bg_description — the
+#       Round 8 mapping, reused; no SVG/PIL split, no duplicate
+#       colour logic);
+#   (4) raster order record (background -> midground -> foreground,
+#       hero composite from the rig, ONE camera crop, validated FX
+#       — described by svg_vector_engine.composer_draw_plan);
+#   (5) placed / dropped / covered / cropped / absent, kept
+#       DISTINCT (the Round 3-4 lesson), every dropped object named
+#       with its reason.
+#
+# RECORD ONLY. This function never moves, scales, gates or drops a
+# prop: geometry enforcement already ran inside reconcile
+# (_enforce_primary_frame_prominence, Round 8, on the final kept
+# list). Re-solving here would double-enforce and change pixels.
+# What it adds — the GAP at 19a5117 — is the placed/bbox record
+# itself, so the contract (shot_contract checks (m)/(n)) and the
+# rebuild harness can measure primary prominence ON THE FRAME
+# instead of on spec fields, and so every described object is
+# accounted for instead of silently missing. The hero is ALWAYS
+# the vector rig; library art is never the hero (the resolver
+# refuses hero characters; the record states the same rule).
+# (The uncalled R6-A predecessor ``solve_depth_layers`` below
+# records placements WITHOUT bboxes or resolve sources; this
+# record supersedes it for measurement and leaves it untouched.)
+#
+# Kept props come from the SAME single reconcile the SVG builders
+# consume (reconcile_recipe_with_description for recipe scenes,
+# focal_props_for_description for no-recipe scenes — the two paths
+# _bg_object_overlay / the recipe compiler already use), so the
+# record measures the geometry actually drawn. A scene whose
+# authored shot_spec names objects the kept list never built
+# (the no-recipe path builds props from prose/diagram, not from
+# the spec) is reported honestly: those objects are DROPPED with
+# a named reason (``not_in_kept_list`` / ``unresolved_no_source`` /
+# ``painter_unreachable``), never invented into placed. Making
+# authored specs DRIVE kept construction is a draw-path change
+# for the integration step, not something this record fakes.
+
+_COMPOSER_DESIGN_W = 1080.0
+_COMPOSER_DESIGN_H = 1920.0
+
+
+def _composer_tokens(text: str) -> list[str]:
+    """Word tokens for stem matching: lowercased, singular-ish."""
+    toks = []
+    for tok in re.split(r"[^a-z0-9]+", str(text or "").lower()):
+        if not tok:
+            continue
+        if len(tok) > 3 and tok.endswith("es"):
+            tok = tok[:-2]
+        elif len(tok) > 3 and tok.endswith("s"):
+            tok = tok[:-1]
+        toks.append(tok)
+    return toks
+
+
+def _composer_resolve_source(query: str) -> str:
+    """Resolve source for one query, from the single resolver itself.
+
+    Calls ``scene_architect.resolve_scene_object_fragment`` once
+    (registry -> vendored library -> parameterised painter, local
+    only, no network — the same call the measurement path makes)
+    and labels its answer. A lookup-only mirror drifted three
+    times during development (verbatim vs mangled library keys;
+    an over-permissive filename-stem map that names assets with
+    no producible fragment), so the source is read off the real
+    resolve, never re-derived. The one derived label is
+    ``painter_unreachable:<canon>``: the resolver returns nothing
+    although a painter family of that canonical exists — the
+    painter is unreachable through resolve_focal_fragment because
+    the canonical has no registry fragment (a pre-existing
+    resolver gap in forbidden files, recorded here, not fixed
+    here). Anything else empty is ``unresolved``. Never raises.
+    """
+    try:
+        from modules.scene_architect import (
+            resolve_scene_object_fragment as _resolve)
+        from modules.focal_registry import _FRAGMENTS, canonical_query
+        from modules.object_painters import PAINTER_CANONICALS
+    except Exception:
+        return "unresolved"
+    try:
+        q = str(query or "").strip()
+        if not q:
+            return "unresolved"
+        frag, src = _resolve(q, 0.5, 0.5, size_px=220.0)
+        if frag and src:
+            if src == "registry":
+                return "registry"
+            if str(src).startswith("library:"):
+                return str(src)
+            if str(src).startswith("painter:"):
+                return str(src)
+            return str(src)
+        canon = canonical_query(q)
+        if canon and canon in PAINTER_CANONICALS and canon not in _FRAGMENTS:
+            return f"painter_unreachable:{canon}"
+        return "unresolved"
+    except Exception:
+        return "unresolved"
+
+
+def _composer_match_score(asset: str, fp: dict) -> tuple[int, str]:
+    """Match strength of one kept prop for one spec asset (0 = none).
+
+    Exact normalised name (100) > shared registry canonical (90) >
+    spec query/name field (70) > library-stem token containment
+    (50). An empty canonical NEVER matches (the R5-A reader
+    lesson: two empty keys are not the same asset). Never raises.
+    """
+    try:
+        query = str((fp or {}).get("query") or "")
+        if not asset or not query:
+            return 0, ""
+        a_norm = _focal_norm(asset)
+        q_norm = _focal_norm(query)
+        if a_norm and a_norm == q_norm:
+            return 100, "exact"
+        try:
+            from modules.focal_registry import canonical_query as _cq
+        except Exception:
+            _cq = None
+        if _cq is not None:
+            a_canon, q_canon = _cq(asset), _cq(query)
+            if a_canon and q_canon and a_canon == q_canon:
+                return 90, "canonical"
+        fp_canon = str((fp or {}).get("canonical") or "")
+        if fp_canon and _focal_norm(fp_canon) == a_norm:
+            return 90, "canonical"
+        a_stem = str(asset).split(":", 1)[-1]
+        a_toks = set(_composer_tokens(a_stem))
+        q_toks = set(_composer_tokens(query))
+        if a_toks and q_toks and (a_toks <= q_toks or q_toks <= a_toks):
+            return 50, "stem"
+        return 0, ""
+    except Exception:
+        return 0, ""
+
+
+def build_composer_record(scene: dict, episode_scenes=None) -> Optional[dict]:
+    """Build the scene-graph composer record for one shot.
+
+    Pure: never mutates ``scene`` (or the reconcile inputs). When
+    the scene carries no authored spec, the render-derived spec
+    (populate_render_spec, copy-only) is used for accounting, so
+    derived-spec shots are measured exactly as they render. When
+    there is neither a spec nor any kept prop, the record still
+    returns with empty lists — the contract reader treats that as
+    "no record" and stays silent, as before. Never raises: any
+    unexpected failure returns None (the pre-rebuild behaviour).
+    """
+    try:
+        if not isinstance(scene, dict):
+            return None
+        # (0) The spec the render draws from: authored wins, else
+        # the render-time derivation (Round 7, copy-only).
+        working = scene
+        spec = scene.get("shot_spec")
+        if not (isinstance(spec, dict) and isinstance(spec.get("objects"), list)
+                and len(spec["objects"]) > 0):
+            try:
+                working = populate_render_spec(scene)
+            except Exception:
+                working = scene
+            if not isinstance(working, dict):
+                working = scene
+        spec_entries = _shot_spec_entries(working)
+
+        # (1+2) Kept props from the SAME reconcile the builders use,
+        # then depth-layered ordering + ground plane + occlusion.
+        recipe = working.get("world_recipe")
+        reasons: list[str] = []
+        shell = "outdoor_open"
+        if isinstance(recipe, dict) and recipe:
+            try:
+                rc, reasons = reconcile_recipe_with_description(
+                    recipe, working, episode_scenes=episode_scenes)
+            except Exception:
+                return None
+            kept = [fp for fp in (rc.get("focal_props") or []) if isinstance(fp, dict)]
+            shell = str(rc.get("shell") or shell).lower()
+        else:
+            try:
+                kept, reasons = focal_props_for_description(
+                    working, episode_scenes=episode_scenes)
+            except Exception:
+                return None
+            kept = [fp for fp in (kept or []) if isinstance(fp, dict)]
+        shot_type = str(working.get("shot_type") or "medium").lower()
+        try:
+            hy = resolve_camera_horizon_y(shot_type, shell)
+        except Exception:
+            hy = 1460
+        floor_y_norm = round(min(0.88, max(0.42, (hy - 78) / 1920.0)), 4)
+        ground_plane = {"horizon_y_px": int(hy), "floor_y_norm": floor_y_norm,
+                        "design_frame": [1080, 1920],
+                        "note": "horizon from resolve_camera_horizon_y(shot_type, shell); "
+                                "floor_y_norm mirrors _resolve_prop_slot_xy's fy formula"}
+
+        # Suppression (render-time dedup) + primary carrier (Rounds
+        # 8/9): a suppressed prop draws no prop ink; its subject is
+        # the hero. The carrier inherits the prominence budget.
+        try:
+            suppressed = _r8a_suppressed_indices(working, kept)
+        except Exception:
+            suppressed = set()
+        prim_spec = None
+        prim_idx = None
+        for obj in spec_entries:
+            if isinstance(obj, dict) and obj.get("primary") is True:
+                prim_spec = obj
+                break
+        carrier_idx = None
+        carrier_for_primary = None
+        if prim_spec is not None:
+            for i, fp in enumerate(kept):
+                if _shot_spec_flags_for_query(
+                        working, str(fp.get("query") or ""))[0]:
+                    prim_idx = i
+                    break
+            if prim_idx is not None and prim_idx in suppressed:
+                try:
+                    carrier_idx = _r8a_find_carrier(
+                        kept, prim_idx, prim_spec, working, hy, suppressed)
+                except Exception:
+                    carrier_idx = None
+                if carrier_idx is not None:
+                    carrier_for_primary = str(
+                        prim_spec.get("asset") or prim_spec.get("query") or "")
+
+        # Measure every kept prop on its drawn bbox (Round 8
+        # machinery), front-to-back for the occlusion budget.
+        try:
+            actor_box = _r8a_actor_core_box(working)
+        except Exception:
+            actor_box = None
+        try:
+            is_ots = _r9_scene_is_ots(working)
+        except Exception:
+            is_ots = False
+        measured = []
+        for idx, fp in enumerate(kept):
+            try:
+                query = str(fp.get("query") or "")
+                slot = str(fp.get("slot") or "right_floor")
+                try:
+                    scale = float(fp.get("scale") or 1.15)
+                except (TypeError, ValueError):
+                    scale = 1.15
+                scale = max(0.5, min(_PRIMARY_MAX_SCALE, scale))
+                layer = _kept_prop_layer(fp, hy)
+                depth = _kept_prop_depth(fp, hy)
+                bbox = _r8a_measure_prop(query, slot, scale, fp, hy)
+                bbox_source = "fragment"
+                if bbox is None:
+                    bbox = _r8a_slot_box(slot, scale, hy)
+                    bbox_source = "slot_box"
+                try:
+                    _sx, _sy = _resolve_prop_slot_xy(slot, hy)
+                    slot_xy = [round(float(_sx), 4), round(float(_sy), 4)]
+                except Exception:
+                    slot_xy = None
+                full = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
+                clipped = (max(0.0, full[0]), max(0.0, full[1]),
+                           min(_COMPOSER_DESIGN_W, full[2]), min(_COMPOSER_DESIGN_H, full[3]))
+                clipped = clipped if clipped[2] > clipped[0] and clipped[3] > clipped[1] else None
+                source = _composer_resolve_source(query)
+                measured.append({
+                    "kept_index": idx, "query": query, "slot": slot,
+                    "slot_xy": slot_xy,
+                    "scale": round(scale, 2), "layer": layer,
+                    "depth": round(float(depth), 3),
+                    "depth_scale": depth_scale_for_layer(layer, depth),
+                    "source": source, "bbox_source": bbox_source,
+                    "full_bbox": [round(v, 1) for v in full],
+                    "bbox": ([round(v, 1) for v in clipped] if clipped is not None else None),
+                    "drawn": idx not in suppressed,
+                    "suppressed_by_dedup": idx in suppressed,
+                    "is_carrier": idx == carrier_idx,
+                    "support_of": fp.get("support_of"),
+                    "fp": fp,
+                })
+            except Exception:
+                continue
+        # Occlusion: a prop is covered only by props strictly in
+        # front of it in depth order (layer rank, then depth) —
+        # the same front-box rule _enforce_primary uses.
+        for m in measured:
+            hard = 0.0
+            covered_by = None
+            if m["bbox"] is not None:
+                box = tuple(m["bbox"])
+                for other in measured:
+                    if other is m or other["bbox"] is None:
+                        continue
+                    if (_LAYER_RANK.get(other["layer"], 2), other["depth"]) <= \
+                       (_LAYER_RANK.get(m["layer"], 2), m["depth"]):
+                        continue
+                    try:
+                        frac = _r8a_cover_frac(box, tuple(other["bbox"]))
+                    except Exception:
+                        frac = 0.0
+                    if frac > hard:
+                        hard = frac
+                        covered_by = other["query"]
+            m["covered_fraction"] = round(float(hard), 4)
+            m["covered_by"] = covered_by
+            try:
+                actor_cover = _r8a_cover_frac(tuple(m["bbox"]), actor_box) \
+                    if (m["bbox"] is not None and actor_box) else 0.0
+            except Exception:
+                actor_cover = 0.0
+            m["actor_cover"] = round(float(actor_cover), 4)
+            try:
+                disc = _r9_ots_disc_cover_frac(tuple(m["bbox"])) \
+                    if (is_ots and m["bbox"] is not None) else 0.0
+            except Exception:
+                disc = 0.0
+            m["ots_disc_cover"] = round(float(disc), 4)
+            if m["bbox"] is not None:
+                area = _r8a_area(tuple(m["bbox"]))
+                m["area_px"] = round(float(area), 1)
+                m["share"] = round(float(area) / _PRIMARY_DESIGN_AREA, 5)
+            else:
+                m["area_px"] = 0.0
+                m["share"] = 0.0
+            if not m["drawn"]:
+                m["visible_share"] = 0.0
+            else:
+                m["visible_share"] = round(m["share"] * (1.0 - m["actor_cover"]), 5)
+
+        # (5) Consume-all: match spec objects to kept props, then
+        # account for every described object as placed or dropped.
+        unmatched = set(range(len(measured)))
+        spec_match = {}  # id(entry) -> (measured index, kind, score)
+        for obj in spec_entries:
+            asset = str(obj.get("asset") or obj.get("query") or obj.get("name") or "")
+            if not asset:
+                continue
+            best_idx, best_score, best_kind = None, 0, ""
+            for idx in sorted(unmatched):
+                score, kind = _composer_match_score(asset, measured[idx]["fp"])
+                if score > best_score:
+                    best_idx, best_score, best_kind = idx, score, kind
+            if best_idx is not None and best_score >= 50:
+                unmatched.discard(best_idx)
+                spec_match[id(obj)] = (best_idx, best_kind, best_score)
+        placed = []
+        placed_by_spec_id = {}
+        for obj in spec_entries:
+            asset = str(obj.get("asset") or obj.get("query") or obj.get("name") or "")
+            if not asset:
+                continue
+            hit = spec_match.get(id(obj))
+            if hit is None:
+                continue
+            m = measured[hit[0]]
+            entry = _composer_placed_entry(m, working, asset=asset,
+                                           spec_obj=obj, match_kind=hit[1])
+            placed.append(entry)
+            placed_by_spec_id[id(obj)] = entry
+        for idx in sorted(unmatched):
+            m = measured[idx]
+            placed.append(_composer_placed_entry(m, working, asset=None,
+                                                 spec_obj=None, match_kind=""))
+        # Depth-layered draw order (far -> near), stable within a
+        # layer by depth, then by kept order.
+        order = sorted(range(len(placed)),
+                       key=lambda i: (_LAYER_RANK.get(placed[i]["layer"], 2),
+                                      placed[i]["depth"], placed[i]["kept_index"]))
+        for draw_pos, i in enumerate(order):
+            placed[i]["draw_order"] = draw_pos
+        placed.sort(key=lambda e: e["draw_order"])
+
+        dropped = []
+        for obj in spec_entries:
+            if id(obj) in placed_by_spec_id:
+                continue
+            asset = str(obj.get("asset") or obj.get("query") or obj.get("name") or "")
+            if not asset:
+                continue
+            layer = str(obj.get("layer") or "").strip().lower()
+            try:
+                dscale = float(obj.get("scale") or 0.0)
+            except (TypeError, ValueError):
+                dscale = 0.0
+            source = _composer_resolve_source(asset)
+            reason = _composer_drop_reason(asset, source, reasons)
+            dropped.append({
+                "asset": asset, "layer": layer or None,
+                "slot": obj.get("slot"), "scale": dscale,
+                "depth": obj.get("depth"),
+                "primary": bool(obj.get("primary") is True),
+                "source": source, "reason": reason,
+            })
+        covered = []
+        for m in measured:
+            if not m["drawn"] or m["bbox"] is None:
+                continue
+            if m["covered_fraction"] > 0.0:
+                covered.append({
+                    "asset": _composer_display_asset(m, placed),
+                    "query": m["query"], "fraction": m["covered_fraction"],
+                    "covered_by": m["covered_by"], "bbox": m["bbox"],
+                })
+        cropped = []
+        for m in measured:
+            if not m["drawn"] or m["bbox"] is None:
+                continue
+            full_area = _r8a_area(tuple(m["full_bbox"]))
+            clip_area = _r8a_area(tuple(m["bbox"]))
+            if full_area > 0 and clip_area < full_area:
+                cropped.append({
+                    "asset": _composer_display_asset(m, placed),
+                    "query": m["query"],
+                    "remaining": round(float(clip_area) / float(full_area), 4),
+                    "bbox": m["bbox"], "full_bbox": m["full_bbox"],
+                })
+        absent = []
+        for m in measured:
+            if m["drawn"] and m["bbox_source"] == "slot_box" \
+                    and (m["source"] == "unresolved"
+                         or str(m["source"]).startswith("painter_unreachable")):
+                absent.append({
+                    "asset": _composer_display_asset(m, placed),
+                    "query": m["query"], "reason": f"no_measurable_fragment:{m['query']}",
+                    "source": m["source"],
+                })
+
+        # Primary protection, measured on the frame (Round 8 bar).
+        primary = None
+        if prim_spec is not None:
+            p_asset = str(prim_spec.get("asset") or prim_spec.get("query") or "")
+            eff_entry = placed_by_spec_id.get(id(prim_spec))
+            eff_visible = None
+            eff_share = None
+            eff_hard = None
+            if eff_entry is not None and not eff_entry["drawn"]:
+                # Budget transferred to the carrier (Round 8/9).
+                for e in placed:
+                    if e.get("is_carrier"):
+                        eff_entry = e
+                        break
+            if eff_entry is not None:
+                eff_visible = eff_entry["visible_share"]
+                eff_share = eff_entry["share"]
+                eff_hard = eff_entry["covered_fraction"]
+            drawn_entries = [e for e in placed if e["drawn"] and e["bbox"] is not None]
+            ranked = sorted(drawn_entries, key=lambda e: e["visible_share"], reverse=True)
+            rank = None
+            for pos, e in enumerate(ranked, start=1):
+                if eff_entry is not None and e is eff_entry:
+                    rank = pos
+                    break
+            passes = bool(
+                eff_entry is not None and eff_entry["drawn"]
+                and eff_share is not None and eff_share >= _PRIMARY_SHARE_FLOOR
+                and eff_hard is not None and eff_hard <= _PRIMARY_OCCLUSION_BUDGET)
+            primary = {
+                "asset": p_asset,
+                "placed": id(prim_spec) in placed_by_spec_id,
+                "effective_asset": (eff_entry or {}).get("asset"),
+                "carrier_for_primary": carrier_for_primary,
+                "visible_share": eff_visible, "share": eff_share,
+                "covered_fraction": eff_hard,
+                "rank_by_visible_share": rank,
+                "largest_on_frame": rank == 1,
+                "share_floor": _PRIMARY_SHARE_FLOOR,
+                "occlusion_budget": _PRIMARY_OCCLUSION_BUDGET,
+                "passes": passes,
+                "ots_disc_cover": (eff_entry or {}).get("ots_disc_cover"),
+                "enforcement": _composer_primary_enforcement_note(p_asset, reasons),
+            }
+
+        # (3) ONE atmosphere pass, reused — never re-implemented.
+        atmosphere = _composer_atmosphere(working, spec_entries)
+        # (4) Raster plan from the raster module itself.
+        try:
+            from modules.svg_vector_engine import composer_draw_plan as _plan
+            fx_tokens = []
+            _spec = working.get("shot_spec")
+            if isinstance(_spec, dict) and isinstance(_spec.get("fx"), list):
+                fx_tokens = [str(t) for t in _spec.get("fx")]
+            raster = _plan(working, fx_tokens=fx_tokens)
+        except Exception:
+            raster = {"layers": ["background", "midground", "foreground"],
+                      "hero": {"source": "rig"},
+                      "camera": {"crop": "single", "crop_fn": "_apply_shot_camera"},
+                      "atmosphere": {"passes": 1}, "fx": []}
+        per_layer = {layer: 0 for layer in _SCENE_OBJECT_LAYERS}
+        for e in placed:
+            if e["layer"] in per_layer:
+                per_layer[e["layer"]] += 1
+        record = {
+            "composer": "rebuild-A2",
+            "scene_number": working.get("scene_number"),
+            "built_with_recipe": bool(isinstance(recipe, dict) and recipe),
+            "design_frame": [1080, 1920],
+            "resolve_order": ["registry", "library", "painter"],
+            "hero_source": "rig",
+            "ground_plane": ground_plane,
+            "depth_scale": {"fn": "depth_scale_for_layer: scale = 0.7 + 0.6 * depth "
+                                  "(explicit depth wins, else layer grade)",
+                            "grades": dict(_DEPTH_SCALE_BY_LAYER)},
+            "caps": {"per_layer": per_layer, "total": len(placed),
+                     "layer_caps": dict(_SCENE_OBJECT_LAYER_CAPS),
+                     "total_cap": _SCENE_OBJECT_TOTAL_CAP,
+                     "over_cap": any(per_layer[l] > _SCENE_OBJECT_LAYER_CAPS[l]
+                                     for l in per_layer)
+                     or len(placed) > _SCENE_OBJECT_TOTAL_CAP},
+            "atmosphere": atmosphere,
+            "raster": raster,
+            "primary": primary,
+            "ots_disc": {
+                "present": bool(is_ots),
+                "cover_of_primary": (primary or {}).get("ots_disc_cover"),
+                "carrier_repaint": "svg_vector_engine._r9_recipe_carrier_repaint / "
+                                   "_bg_object_overlay carrier_out (Round 9, unchanged): "
+                                   "carrier painted ABOVE the disc, BELOW the hero",
+            },
+            "reconcile_reasons": list(reasons),
+            "placed": placed, "dropped": dropped,
+            "covered": covered, "cropped": cropped, "absent": absent,
+        }
+        return record
+    except Exception:
+        return None
+
+
+def _composer_placed_entry(m: dict, scene: dict, asset=None, spec_obj=None,
+                           match_kind: str = "") -> dict:
+    """One placed entry: the contract reader's ``asset`` name first."""
+    try:
+        is_primary = False
+        if spec_obj is not None:
+            is_primary = bool(spec_obj.get("primary") is True)
+        elif asset is not None:
+            is_primary = _shot_spec_flags_for_query(scene, asset)[0]
+        slot_xy = None
+        try:
+            slot_xy = m.get("slot_xy")
+        except Exception:
+            slot_xy = None
+        return {
+            "asset": asset if asset else m["query"],
+            "query": m["query"],
+            "label": m["query"],
+            "layer": m["layer"], "depth": m["depth"],
+            "slot": m["slot"], "slot_xy": slot_xy,
+            "scale": m["scale"], "depth_scale": m["depth_scale"],
+            "scale_vs_depth_grade": (round(m["scale"] / m["depth_scale"], 3)
+                                     if m["depth_scale"] else None),
+            "source": m["source"], "bbox": m["bbox"],
+            "bbox_source": m["bbox_source"],
+            "area_px": m["area_px"], "share": m["share"],
+            "visible_share": m["visible_share"],
+            "covered_fraction": m["covered_fraction"],
+            "covered_by": m["covered_by"],
+            "actor_cover": m["actor_cover"],
+            "ots_disc_cover": m["ots_disc_cover"],
+            "primary": is_primary,
+            "drawn": m["drawn"],
+            "suppressed_by_dedup": m["suppressed_by_dedup"],
+            "is_carrier": m["is_carrier"],
+            "support_of": m.get("support_of"),
+            "spec_match": match_kind or None,
+            "spec_asset": asset,
+            "kept_index": m["kept_index"],
+            "draw_order": -1,
+            "feet_y_px": (round(float(m["bbox"][3]), 1) if m["bbox"] is not None else None),
+        }
+    except Exception:
+        return {"asset": asset or m.get("query", ""), "query": m.get("query", ""),
+                "layer": m.get("layer", "midground"), "depth": m.get("depth", 0.6),
+                "slot": m.get("slot", "right_floor"), "scale": m.get("scale", 1.15),
+                "bbox": m.get("bbox"), "drawn": bool(m.get("drawn")),
+                "primary": False, "kept_index": m.get("kept_index", 0),
+                "draw_order": -1}
+
+
+def _composer_display_asset(m: dict, placed: list) -> str:
+    """The placed-entry asset name for one measured prop, or its query."""
+    for e in placed:
+        if e.get("kept_index") == m["kept_index"]:
+            return str(e.get("asset") or m["query"])
+    return str(m["query"])
+
+
+def _composer_drop_reason(asset: str, source: str, reasons: list) -> str:
+    """Named drop reason for one described object (never silent)."""
+    try:
+        a_norm = _focal_norm(asset)
+        for r in reasons or []:
+            rn = _focal_norm(str(r))
+            if a_norm and a_norm in rn:
+                rl = str(r).lower()
+                if "cap" in rl:
+                    return f"cap_exceeded:{asset}"
+                if "gat" in rl:
+                    return f"context_gated:{asset}"
+                if "primary_not_drawn" in rl:
+                    return f"primary_not_drawn:{asset}"
+                if "unmapped" in rl or "undrawn" in rl:
+                    return f"unmapped_category:{asset}"
+                return f"reconcile_dropped:{asset}:{r}"
+        if source.startswith("painter_unreachable"):
+            return f"painter_unreachable:{asset}"
+        if source == "unresolved":
+            return f"unresolved_no_source:{asset}"
+        return f"not_in_kept_list:{asset}"
+    except Exception:
+        return f"not_in_kept_list:{asset}"
+
+
+def _composer_primary_enforcement_note(p_asset: str, reasons: list) -> str:
+    """What reconcile's Round 8 enforcement already decided, if anything."""
+    try:
+        for r in reasons or []:
+            s = str(r)
+            if s.startswith(("primary_prominence_enforced:",
+                             "primary_prominence_unmet:",
+                             "primary_carrier_prominence_enforced:",
+                             "primary_carrier_prominence_unmet:")):
+                return s
+            if s.startswith("primary_not_drawn:"):
+                return s
+            if s.startswith("primary_bbox_unmeasured:"):
+                return s
+    except Exception:
+        pass
+    return "no_enforcement_note"
+
+
+def _composer_atmosphere(scene: dict, spec_entries: list) -> dict:
+    """Single atmosphere pass, reused from palette_map (Round 8)."""
+    try:
+        from modules.palette_map import map_bg_description as _map_bg
+        atm = _map_bg(str(scene.get("bg_description") or ""))
+        palette = getattr(atm, "palette", None)
+        light = getattr(atm, "light", None)
+        colors = list(getattr(palette, "colors", []) or [])
+        out = {
+            "passes": 1, "source": "palette_map.map_bg_description (single pass; "
+                                   "no separate SVG/PIL atmosphere passes)",
+            "palette_mapped": bool(getattr(atm, "has_palette", False)),
+            "palette_colors": colors,
+            "light_mapped": bool(getattr(atm, "has_light", False)),
+            "light": {
+                "color": getattr(light, "color", None),
+                "kind": getattr(light, "kind", None),
+                "direction": getattr(light, "direction", None),
+                "opacity": getattr(light, "opacity", None),
+                "source": getattr(light, "source", None),
+            },
+        }
+    except Exception:
+        out = {"passes": 1, "source": "palette_map.map_bg_description",
+               "palette_mapped": False, "palette_colors": [],
+               "light_mapped": False, "light": {}}
+    try:
+        spec = scene.get("shot_spec")
+        theme = spec.get("theme") if isinstance(spec, dict) else None
+        if isinstance(theme, dict):
+            out["spec_theme"] = {"family": theme.get("family"),
+                                 "palette": theme.get("palette"),
+                                 "light": theme.get("light")}
+    except Exception:
+        pass
+    return out
+
+
 # ── R4-D: per-shot focal repetition demotion ─────────────────────────────
 # A storyboard recipe is often copied verbatim across every shot of an
 # episode (rule 10 in the script prompt: same location = same recipe),

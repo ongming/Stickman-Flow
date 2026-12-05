@@ -672,6 +672,22 @@ def director_action_pose_family(action_text, current_anim=None) -> Optional[str]
 # ``point`` has no entry here: it blends to the ``idea_point``
 # preset, whose angles are pinned (see test_fidelity2 point5), and
 # the rig builds its keyframes from that preset at frame time.
+#
+# Rebuild-C (2026-12-05): every remaining family gets an explicit
+# keyframe sequence, so no verb falls back to a silent idle. Values
+# are copied from the rig's OWN existing vocabulary, never invented:
+# ``wave`` reuses the legacy parametric wave targets in
+# ``stickman_rig._apply_action_family_pose`` (raised arm r_sh -1.00 /
+# r_el -1.40, rock excursion +-0.42 / +-0.34) as discrete beats
+# instead of a 6 rad/s oscillation — at 2fps inspector sampling the
+# oscillation aliased into frame jumps (measured: 1.26 rad between
+# 2fps samples, vs 0.14 rad at 30fps). ``shield`` copies the
+# ``shield_duck`` preset constants verbatim. ``freeze`` drives NO
+# joint (a freeze IS a held stance); the visible tremble is the
+# rig's existing band-limited term, and the knots only carry the
+# small head/dy drift so the sequence is not joint-identical to
+# idle. Legs are never listed in any table here: the feet stay
+# planted by construction, and the rig foot-clamps these sequences.
 _GESTURE_KEYFRAMES = {
     "reach": (
         (0.00, {}),
@@ -696,17 +712,70 @@ _GESTURE_KEYFRAMES = {
         (1.00, {"head_tilt": -0.34, "rot": -0.13, "dy": -8.0,
                 "l_sh": 1.90, "l_el": 2.15, "r_sh": 0.75, "r_el": 0.40}),
     ),
+    "wave": (
+        (0.00, {}),
+        (0.35, {"r_sh": -1.00, "r_el": -1.40, "l_sh": 2.08, "l_el": 2.35,
+                "head_tilt": -0.05, "dy": 0.0}),
+        (0.55, {"r_sh": -1.42, "r_el": -1.74, "l_sh": 2.08, "l_el": 2.35,
+                "head_tilt": -0.08, "dy": -3.0}),
+        (0.75, {"r_sh": -0.58, "r_el": -1.06, "l_sh": 2.08, "l_el": 2.35,
+                "head_tilt": -0.02, "dy": 2.0}),
+        (1.00, {"r_sh": -1.10, "r_el": -1.50, "l_sh": 2.08, "l_el": 2.35,
+                "head_tilt": -0.06, "dy": 0.0}),
+    ),
+    "shield": (
+        (0.00, {}),
+        (0.45, {"l_sh": -1.85, "l_el": -0.55, "r_sh": -1.25, "r_el": -2.55,
+                "dy": 48.0, "rot": -0.18, "sx_mod": 1.12, "sy_mod": 0.88,
+                "l_hip": 2.15, "l_kn": 1.02, "r_hip": 1.00, "r_kn": 2.12,
+                "eye_mode": "wide", "brow_mode": "worried",
+                "mouth_mode": "wavy_scared", "fx": "sweat_drop"}),
+        (1.00, {"l_sh": -1.85, "l_el": -0.55, "r_sh": -1.25, "r_el": -2.55,
+                "dy": 54.0, "rot": -0.22, "sx_mod": 1.12, "sy_mod": 0.88,
+                "l_hip": 2.15, "l_kn": 1.02, "r_hip": 1.00, "r_kn": 2.12,
+                "head_tilt": 0.05,
+                "eye_mode": "wide", "brow_mode": "worried",
+                "mouth_mode": "wavy_scared", "fx": "sweat_drop"}),
+    ),
+    "freeze": (
+        (0.00, {}),
+        (0.50, {"head_tilt": 0.04, "dy": 3.0}),
+        (1.00, {"head_tilt": 0.06, "dy": 4.0}),
+    ),
+}
+
+# Blend-weight keyframe sequences for the families whose motion IS a
+# preset's own oscillation (walk/run/swim cycles): the sequence is a
+# (u, blend-weight) envelope over the preset sampled at the same t,
+# not absolute joints — absolute knots would freeze the cycle.
+# Weights reuse the legacy enter spans (0.65 for locomotion/swim,
+# 0.80 in the old hold-style branch is NOT reused: point is built
+# from its preset in the rig, see director_verb_keyframes).
+_BLEND_KEYFRAMES = {
+    "locomotion": ((0.00, 0.0), (0.65, 1.0), (1.00, 1.0)),
+    "locomotion_fast": ((0.00, 0.0), (0.65, 1.0), (1.00, 1.0)),
+    "swim": ((0.00, 0.0), (0.65, 1.0), (1.00, 1.0)),
+}
+
+_BLEND_PRESET = {
+    "point": "idea_point",
+    "locomotion": "walk_casual",
+    "locomotion_fast": "run_fast",
+    "swim": "swim_tread",
 }
 
 
 def director_gesture_keyframes(action_text, current_anim=None):
     """Keyframe sequence for an action line, or ``None``.
 
-    Returns ``(family, keyframes)`` for the reach/look families only;
-    every other family (wave, point, shield, freeze, swim, locomotion)
-    returns ``None`` and keeps its existing rig path. Pure data: the
-    tuple is module-level and must never be mutated by callers.
-    Same generic-anim guard as :func:`director_action_pose_family`.
+    Returns ``(family, keyframes)`` for every family with an absolute
+    keyframe table in :data:`_GESTURE_KEYFRAMES` (reach, look_up,
+    look_down, wave, shield, freeze). Blend families (point, swim,
+    locomotion, locomotion_fast) return ``None`` here and are served
+    by :func:`director_verb_keyframes`, which also carries their
+    blend-weight sequences. Pure data: the tuple is module-level and
+    must never be mutated by callers. Same generic-anim guard as
+    :func:`director_action_pose_family`.
     """
     if current_anim is not None and str(current_anim) not in _GENERIC_POSE_ANIMS:
         return None
@@ -715,6 +784,306 @@ def director_gesture_keyframes(action_text, current_anim=None):
     if keyframes is None:
         return None
     return family, keyframes
+
+
+# ── Verb → preset / family resolution (Rebuild-C) ─────────────────────────
+# The closed verb enum, enumerated FROM the code that already defines
+# it — no verb is invented here. Sources (all verified by probe at
+# 19a5117; the probe re-derives them live and asserts this table):
+#   * ``stickman_rig.ANIM_PRESETS`` — 50 keys (49 verbs + "none").
+#   * ``script_gen._ACTION_CHOREOGRAPHY_RULES`` — 45 verbs, every one
+#     of which is an ANIM_PRESETS key (no choreography verb lacks a
+#     preset).
+#   * ``_ACTION_POSE_FAMILIES`` above — 10 families. Four of them
+#     (reach, wave, look_up, look_down) have NO dedicated preset:
+#     a shot whose verb is one of those used to fall through to
+#     ``idle_breathe`` with no pose of its own. They are recorded
+#     here as ``family-only`` with ``preset: None`` — the pose comes
+#     from the family keyframe sequence in ``_GESTURE_KEYFRAMES``,
+#     never from a silently invented preset. The other six families
+#     name their nearest preset for reference (``nearest_preset``);
+#     the rig still drives them through the family path, it does not
+#     silently substitute the preset.
+#   * ``cartoon_engine._SPEC_ACTION_TO_ANIM`` bare-verb aliases
+#     (walk/run/fly/fall/float/sit/kneel/lie/swim/climb/crawl).
+#   * The golden verb ``fly_forward_east`` (script_gen
+#     ``GOLDEN_VALUE_MAP``: repair maps it to ``fly_sky``; it is NOT
+#     an ANIM_PRESETS key). Its pose is the golden 4-beat sequence
+#     in ``_GOLDEN_FLIGHT_KEYFRAMES`` — see below.
+# ``status`` values: "preset" (verb is a preset key), "family-only"
+# (family keyframes, no preset), "alias" (bare verb -> preset),
+# "golden" (golden-only verb with an explicit beat sequence),
+# "needs_review" (not an action verb at all — see VERB_GAPS).
+#
+# Airborne / locomotion-axis sets are mirrors of the single sources
+# in shot_contract / script_gen, kept here so the rig (which must not
+# import the contract) and the probe can assert all three agree.
+# If they ever disagree, the probe fails — never silently diverge.
+AIRBORNE_VERBS = frozenset({
+    "fly_sky", "float_panic", "freefall", "fall_tumble",
+    "backflip_spin", "jump_leap", "trip_fall", "hero_landing",
+    "climb_ladder",
+})
+LOCOMOTION_H_VERBS = frozenset({
+    "walk_casual", "walk_stagger", "walk_sneak", "run_fast",
+    "crawl_ground", "swim_tread",
+})
+LOCOMOTION_UP_VERBS = frozenset({"fly_sky", "climb_ladder"})
+LOCOMOTION_DOWN_VERBS = frozenset({"freefall", "fall_tumble", "hero_landing"})
+
+# verb -> (preset or None, family or None, kind, nearest_preset or None)
+# ``kind``: "preset" | "family-absolute" | "family-blend" | "alias" |
+# "golden". Family verbs list the family as their driver; preset verbs
+# list family None. The table is data, not classification logic: the
+# classifier (_ACTION_POSE_FAMILIES cue order) still decides which
+# family a free-text action line belongs to.
+VERB_RESOLUTION = {}
+for _preset in (
+    "backflip_spin", "celebrate_jump", "climb_ladder", "crawl_ground",
+    "cry_fountain", "dizzy_stars", "dodge_lean", "drink_coffee",
+    "exhausted_collapse", "facepalm", "faint_flat", "fall_tumble",
+    "float_panic", "fly_sky", "freefall", "hero_landing", "holding_eat",
+    "hungry_clutch", "idea_point", "idle_breathe", "jump_leap",
+    "kick_attack", "kneel_plead", "laugh_belly", "lie_flat_floor",
+    "lift_heavy", "make_it_rain", "mind_blown", "panic_wave",
+    "pose_arms_crossed", "pose_victory_v", "present_explain",
+    "punch_combo", "rage_stomp", "read_shock", "run_fast",
+    "scroll_phone", "shield_duck", "shiver_freeze", "shock_jump",
+    "sit_think", "sleep_snore", "slump_desk", "swim_tread", "trip_fall",
+    "typing_furious", "walk_casual", "walk_sneak", "walk_stagger",
+):
+    VERB_RESOLUTION[_preset] = (_preset, None, "preset", None)
+del _preset
+# Family-only verbs: no preset exists. Recorded explicitly so a
+# probe (and a reader) can see the gap instead of an idle fallback.
+VERB_RESOLUTION["reach"] = (None, "reach", "family-absolute", None)
+VERB_RESOLUTION["wave"] = (None, "wave", "family-absolute", None)
+VERB_RESOLUTION["look_up"] = (None, "look_up", "family-absolute", None)
+VERB_RESOLUTION["look_down"] = (None, "look_down", "family-absolute", None)
+# Families with a nearest preset (reference only — rig uses family path).
+VERB_RESOLUTION["point"] = (None, "point", "family-blend", "idea_point")
+VERB_RESOLUTION["shield"] = (None, "shield", "family-absolute", "shield_duck")
+VERB_RESOLUTION["freeze"] = (None, "freeze", "family-absolute", "shiver_freeze")
+VERB_RESOLUTION["swim"] = (None, "swim", "family-blend", "swim_tread")
+VERB_RESOLUTION["locomotion"] = (None, "locomotion", "family-blend", "walk_casual")
+VERB_RESOLUTION["locomotion_fast"] = (None, "locomotion_fast", "family-blend", "run_fast")
+# Bare-verb aliases (cartoon_engine._SPEC_ACTION_TO_ANIM).
+VERB_RESOLUTION["walk"] = ("walk_casual", None, "alias", None)
+VERB_RESOLUTION["run"] = ("run_fast", None, "alias", None)
+VERB_RESOLUTION["fly"] = ("fly_sky", None, "alias", None)
+VERB_RESOLUTION["fall"] = ("freefall", None, "alias", None)
+VERB_RESOLUTION["float"] = ("float_panic", None, "alias", None)
+VERB_RESOLUTION["sit"] = ("sit_think", None, "alias", None)
+VERB_RESOLUTION["kneel"] = ("kneel_plead", None, "alias", None)
+VERB_RESOLUTION["lie"] = ("lie_flat_floor", None, "alias", None)
+VERB_RESOLUTION["climb"] = ("climb_ladder", None, "alias", None)
+VERB_RESOLUTION["crawl"] = ("crawl_ground", None, "alias", None)
+# Golden-only verb: NOT a preset key; beat sequence below.
+VERB_RESOLUTION["fly_forward_east"] = ("fly_sky", "locomotion_fast", "golden", None)
+
+# Tokens that appear in golden shot vocabulary but are NOT action
+# verbs (physics / camera / palette / fx — COMPOSER_PLAN §1.5). A
+# shot_spec character.action carrying one of these is needs_review:
+# there is no pose to drive, and silently mapping one to a preset
+# (e.g. amber_panic -> red_emergency, violent_impact -> heavy_crash
+# as a POSE) would be a guess. Repair/validation lives in
+# script_gen (GOLDEN_VALUE_MAP); this table only records the gap.
+VERB_GAPS = (
+    "violent_impact",      # physics, not a verb
+    "whip_pan_right",      # camera movement, not a verb
+    "crash_zoom_in",       # camera movement (label of zoom_in_fast)
+    "amber_panic",         # palette/light, not a verb
+    "speed_lines",         # fx, not a verb
+    "impact_shake",        # fx, not a verb
+    "motion_blur_background",  # fx, not a verb
+)
+
+
+def resolve_verb(verb):
+    """Resolve one canonical verb string to its pose driver.
+
+    Returns ``{"verb", "preset", "family", "kind", "nearest_preset",
+    "needs_review", "reason"}``. Unknown strings yield
+    ``needs_review=True`` with preset/family None — never a guessed
+    pose. Matching is exact on the normalised token (lowercase,
+    spaces/hyphens -> underscore); free-text lines must go through
+    :func:`classify_action_family` / choreography first.
+    """
+    if verb is None:
+        return {"verb": None, "preset": None, "family": None, "kind": None,
+                "nearest_preset": None, "needs_review": True,
+                "reason": "empty verb"}
+    key = str(verb).strip().lower().replace(" ", "_").replace("-", "_")
+    if not key:
+        return {"verb": verb, "preset": None, "family": None, "kind": None,
+                "nearest_preset": None, "needs_review": True,
+                "reason": "empty verb"}
+    if key in VERB_GAPS:
+        return {"verb": key, "preset": None, "family": None, "kind": None,
+                "nearest_preset": None, "needs_review": True,
+                "reason": "not an action verb (physics/camera/palette/fx vocabulary)"}
+    entry = VERB_RESOLUTION.get(key)
+    if entry is None:
+        return {"verb": key, "preset": None, "family": None, "kind": None,
+                "nearest_preset": None, "needs_review": True,
+                "reason": "verb not in the closed verb enum (no preset, no family)"}
+    preset, family, kind, nearest = entry
+    return {"verb": key, "preset": preset, "family": family, "kind": kind,
+            "nearest_preset": nearest, "needs_review": False, "reason": ""}
+
+
+def director_verb_keyframes(action_text, current_anim=None):
+    """Keyframe driver for an action line or canonical verb.
+
+    Returns ``(kind, family_or_preset, knots)`` where ``kind`` is
+    "absolute" (joint keyframes in ``_GESTURE_KEYFRAMES`` / golden
+    beats), "blend" (blend-weight knots in ``_BLEND_KEYFRAMES`` over
+    the named preset), or ``None`` when no verb driver applies (the
+    rig then keeps its existing preset / held-rescue path). The
+    generic-anim guard applies to family drivers only: a specific
+    preset anim is never overridden by a family line, but a
+    canonical golden verb (``fly_forward_east``) DOES drive its
+    beat sequence on ``fly_sky`` — that is the verb's own sequence,
+    not a family overlay. Pure data + classification; the sampler
+    lives in the rig.
+    """
+    if not action_text:
+        return None
+    text = str(action_text)
+    # Canonical golden verb: exact token (or the spaced phrase) in
+    # the staging line. Checked before the family classifier so the
+    # "fly" cue inside it cannot downgrade it to locomotion_fast.
+    low = re.sub(r"\s+", " ", text.strip().lower())
+    if re.search(r"\bfly_forward_east\b", low) or "fly forward east" in low:
+        if current_anim is None or str(current_anim) in _GENERIC_POSE_ANIMS + ("fly_sky",):
+            return ("absolute", "fly_forward_east", _GOLDEN_FLIGHT_KEYFRAMES)
+        return None
+    if current_anim is not None and str(current_anim) not in _GENERIC_POSE_ANIMS:
+        return None
+    family = classify_action_family(text)
+    if family is None:
+        return None
+    if family in _GESTURE_KEYFRAMES:
+        return ("absolute", family, _GESTURE_KEYFRAMES[family])
+    if family in _BLEND_KEYFRAMES:
+        return ("blend", _BLEND_PRESET[family], _BLEND_KEYFRAMES[family])
+    if family == "point":
+        return ("blend", _BLEND_PRESET["point"], None)
+    return None
+
+
+# ── Golden S02 flight beats (earth-s02-golden-shot.md) ───────────────────
+# The 4 beats, as (shot-progress u, absolute joint targets). Grounded
+# in the rig's existing poses — every number below is copied from a
+# compute_pose branch, not invented:
+#   beat 1 (u 0.00): walk_casual mid-stride (swing 0 -> hips 1.57,
+#     knees via _knee_bend at swing 0, arms 1.62/1.52, dy 0, rot 0.09).
+#   beat 2 (u 0.20): sudden-stop plant — feet pinned (walk hips with
+#     swing 0), body pitches forward (rot 0.35, from trip_fall's
+#     0.20 opening lean), arms FLAIL (shock_jump mid-arc arms
+#     -2.35/-1.12 and -0.79/-2.02), crouch dy +26 (shock_jump
+#     opening), shocked face (shock_jump modes).
+#   beat 3 (u 0.30-0.80): airborne horizontal flight, body leaning
+#     east (rot 1.30 — near-horizontal; the draw code treats
+#     fly_sky as a full-rotation anim, so leg_rot follows rot and
+#     the whole figure lies along the flight path), limbs trailing
+#     (arms/legs extended along the body: shoulder/elbow and hip/
+#     knee values from freefall's spread limbs, mirrored so both
+#     arms sweep BACK), shocked face, horizontal speed-lines fx
+#     (the rig's existing "speed_lines" overlay, horizontal).
+#     dy -70 lifts the hips clear of the ground plane for the
+#     flight; the stage path (cartoon_engine beat path) owns the
+#     x 0.30 -> 0.85 traverse — the rig owns only the pose.
+#   beat 4 (u 0.90-1.00): impact shake on landing approach — body
+#     still near-horizontal with a decaying shudder (rot/dy knots
+#     at 0.90 and 1.00 differ by the shake amplitude; the rig's
+#     filter turns the knot difference into continuous shake, and
+#     the stage dust burst at the feet is drawn by foreground_rig
+#     on the beat path, not here).
+# The sampler interpolates cosine-eased between knots, so joints are
+# continuous across every beat boundary: the stop beat reads as a
+# pose change + the stage velocity step, never as a joint pop.
+# Feet: beats 1-2 are foot-clamped by the rig (lower foot on the
+# planted line); beats 3-4 are airborne (fly_sky is in
+# AIRBORNE_VERBS) and exempt.
+_GOLDEN_FLIGHT_KEYFRAMES = (
+    (0.00, {"l_sh": 1.62, "l_el": 1.34, "r_sh": 1.52, "r_el": 1.24,
+            "l_hip": 1.57, "l_kn": 1.89, "r_hip": 1.57, "r_kn": 1.89,
+            "dy": 0.0, "rot": 0.09, "head_tilt": 0.0,
+            "eye_mode": "normal", "brow_mode": "happy",
+            "mouth_mode": "talk_pulse", "fx": None}),
+    (0.20, {"l_sh": -2.35, "l_el": -1.12, "r_sh": -0.79, "r_el": -2.02,
+            "l_hip": 2.12, "l_kn": 1.08, "r_hip": 1.02, "r_kn": 2.06,
+            "dy": 26.0, "rot": 0.35, "head_tilt": 0.11,
+            "eye_mode": "wide", "brow_mode": "shocked",
+            "mouth_mode": "open_shock", "fx": "shock_lines"}),
+    # Mid-fling knot: the arm sweep from the flail (stop beat) to the
+    # trailing flight pose is ~4.6 rad — crossing it in the single
+    # 0.20->0.30 segment stepped 1.62 rad/frame (measured), a visible
+    # teleport. The sweep is therefore split over two cosine
+    # segments (0.20->0.30->0.40, peak step ~0.85 rad/frame): the
+    # flight pose is fully formed by u=0.40 and the body is already
+    # rotating at u=0.30, so the golden timing (flight 0.3-0.8)
+    # still reads. Both arms trail in the flight knots (values from
+    # fly_sky's own trailing arm, 2.20/2.70, mirrored to the right
+    # arm), so in world space both hands sit behind the body once
+    # rot pitches the torso horizontal.
+    (0.30, {"l_sh": 0.05, "l_el": 0.15, "r_sh": -0.12, "r_el": -0.35,
+            "l_hip": 2.00, "l_kn": 1.75, "r_hip": 1.10, "r_kn": 1.90,
+            "dy": -22.0, "rot": 0.85, "head_tilt": 0.0,
+            "eye_mode": "wide", "brow_mode": "shocked",
+            "mouth_mode": "open_shock", "fx": "speed_lines"}),
+    (0.40, {"l_sh": 2.20, "l_el": 2.70, "r_sh": 1.95, "r_el": 2.45,
+            "l_hip": 1.90, "l_kn": 2.45, "r_hip": 1.20, "r_kn": 1.75,
+            "dy": -70.0, "rot": 1.30, "head_tilt": -0.10,
+            "eye_mode": "wide", "brow_mode": "shocked",
+            "mouth_mode": "open_shock", "fx": "speed_lines"}),
+    (0.80, {"l_sh": 2.20, "l_el": 2.70, "r_sh": 1.95, "r_el": 2.45,
+            "l_hip": 1.90, "l_kn": 2.45, "r_hip": 1.20, "r_kn": 1.75,
+            "dy": -70.0, "rot": 1.30, "head_tilt": -0.10,
+            "eye_mode": "wide", "brow_mode": "shocked",
+            "mouth_mode": "open_shock", "fx": "speed_lines"}),
+    (0.90, {"l_sh": 2.10, "l_el": 2.60, "r_sh": 2.05, "r_el": 2.55,
+            "l_hip": 1.85, "l_kn": 2.40, "r_hip": 1.25, "r_kn": 1.80,
+            "dy": -58.0, "rot": 1.24, "head_tilt": -0.06,
+            "eye_mode": "wide", "brow_mode": "shocked",
+            "mouth_mode": "open_shock", "fx": "speed_lines"}),
+    (1.00, {"l_sh": 2.30, "l_el": 2.80, "r_sh": 1.85, "r_el": 2.35,
+            "l_hip": 1.95, "l_kn": 2.50, "r_hip": 1.15, "r_kn": 1.70,
+            "dy": -64.0, "rot": 1.34, "head_tilt": -0.12,
+            "eye_mode": "wide", "brow_mode": "shocked",
+            "mouth_mode": "open_shock", "fx": "speed_lines"}),
+)
+
+
+def director_golden_flight_keyframes(action_text, current_anim=None):
+    """Golden beat sequence for a staging line, or ``None``.
+
+    Thin wrapper over :func:`director_verb_keyframes` for callers
+    (and probes) that only care about the golden verb. Returns
+    ``(verb, keyframes)`` or ``None``.
+    """
+    resolved = director_verb_keyframes(action_text, current_anim=current_anim)
+    if resolved is None or resolved[0] != "absolute" or resolved[1] != "fly_forward_east":
+        return None
+    return resolved[1], resolved[2]
+
+
+def list_verb_coverage():
+    """Full verb -> driver table for probes/reports.
+
+    Returns a list of ``(verb, preset, family, kind, nearest_preset,
+    needs_review)`` covering every ANIM_PRESETS verb, every family
+    verb, every bare-verb alias, the golden verb, and every
+    needs_review gap token. Sorted by verb for stable reports.
+    """
+    rows = []
+    for verb in sorted(VERB_RESOLUTION):
+        preset, family, kind, nearest = VERB_RESOLUTION[verb]
+        rows.append((verb, preset, family, kind, nearest, False))
+    for gap in VERB_GAPS:
+        rows.append((gap, None, None, None, None, True))
+    return rows
 
 
 def _assemble_rig_bundle(

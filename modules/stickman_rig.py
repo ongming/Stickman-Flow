@@ -321,6 +321,44 @@ def _resolve_gesture_keyframes(action_text, anim: str):
     return resolved
 
 
+_VERB_DRIVER_CACHE: dict = {}
+
+
+def _resolve_verb_driver(action_text, anim: str):
+    """``(kind, driver, knots)`` for a staging line, else None.
+
+    One resolver for every verb driver in character_director
+    (absolute keyframes, blend-weight sequences, golden beats):
+    the rig never re-derives a family from cue text a second time.
+    Cached per (action_text, anim); the director data is immutable.
+    """
+    if not action_text or str(anim) not in ("idle_breathe", "none", "", "fly_sky"):
+        return None
+    cache_key = (str(action_text), str(anim))
+    if cache_key in _VERB_DRIVER_CACHE:
+        return _VERB_DRIVER_CACHE[cache_key]
+    from modules.character_director import director_verb_keyframes
+    resolved = director_verb_keyframes(action_text, current_anim=anim)
+    if len(_VERB_DRIVER_CACHE) > 512:
+        _VERB_DRIVER_CACHE.clear()
+    _VERB_DRIVER_CACHE[cache_key] = resolved
+    return resolved
+
+
+def _resolve_golden_flight(action_text, anim: str):
+    """Golden beat sequence for a staging line, else None.
+
+    Only fires for the canonical golden verb on ``fly_sky`` (see
+    ``director_golden_flight_keyframes``): a generic "fly" line
+    keeps the plain fly_sky pose, so ordinary soaring shots do not
+    inherit the inertia beats.
+    """
+    if str(anim) != "fly_sky" or not action_text:
+        return None
+    from modules.character_director import director_golden_flight_keyframes
+    return director_golden_flight_keyframes(action_text, current_anim=anim)
+
+
 def _cosine_ease(frac: float) -> float:
     """0->0, 1->1 with zero slope at both ends and peak slope 1.57x
     the segment average (gentler than smootherstep's 1.875x, so a
@@ -331,6 +369,9 @@ def _cosine_ease(frac: float) -> float:
     if frac >= 1.0:
         return 1.0
     return 0.5 - 0.5 * math.cos(math.pi * frac)
+
+
+_MODE_KEYS = ("eye_mode", "brow_mode", "mouth_mode", "fx")
 
 
 def _sample_gesture_keyframes(keyframes, u: float, base: dict) -> dict:
@@ -346,9 +387,16 @@ def _sample_gesture_keyframes(keyframes, u: float, base: dict) -> dict:
     segment: continuous in value and slope at every knot, so no
     frame-to-frame angle jump and no pop-in at segment joins — the
     hand travels on one continuous path for the whole shot.
+
+    Categorical mode keys (``eye_mode`` / ``brow_mode`` /
+    ``mouth_mode`` / ``fx``) are carried from the latest knot at or
+    before ``u`` that defines them (a knot at u=0.0 defines them from
+    the first frame, as the golden walk beat does); knots without a
+    mode key keep the base mode. Modes change only at knot
+    boundaries, never mid-segment, so a face never half-flips.
     """
     out = dict(base)
-    if not keyframes or u <= keyframes[0][0]:
+    if not keyframes or u < keyframes[0][0]:
         return out
     for i in range(len(keyframes) - 1):
         u0, d0 = keyframes[i]
@@ -357,6 +405,8 @@ def _sample_gesture_keyframes(keyframes, u: float, base: dict) -> dict:
             frac = 1.0 if u1 <= u0 else min(1.0, max(0.0, (u - u0) / (u1 - u0)))
             e = _cosine_ease(frac)
             for key in set(d0) | set(d1):
+                if key in _MODE_KEYS:
+                    continue
                 if i == 0:
                     v0 = d0.get(key, base.get(key))
                 else:
@@ -365,7 +415,113 @@ def _sample_gesture_keyframes(keyframes, u: float, base: dict) -> dict:
                 if v0 is None or v1 is None:
                     continue
                 out[key] = v0 + (v1 - v0) * e
+            for key in _MODE_KEYS:
+                for _u, _d in keyframes:
+                    if _u <= u + 1e-9 and key in _d:
+                        out[key] = _d[key]
             return out
+    return out
+
+
+def _sample_weight_knots(knots, u: float) -> float:
+    """Cosine-eased blend weight at shot progress ``u``.
+
+    Same segment easing as :func:`_sample_gesture_keyframes`, for the
+    blend families (locomotion / swim): the weight travels
+    monotonically 0 -> 1 and then holds, so the preset cycle fades
+    in once and never snaps back.
+    """
+    if not knots:
+        return 1.0
+    if u <= knots[0][0]:
+        return float(knots[0][1])
+    for i in range(len(knots) - 1):
+        u0, w0 = knots[i]
+        u1, w1 = knots[i + 1]
+        if u <= u1 or i == len(knots) - 2:
+            frac = 1.0 if u1 <= u0 else min(1.0, max(0.0, (u - u0) / (u1 - u0)))
+            return w0 + (w1 - w0) * _cosine_ease(frac)
+    return float(knots[-1][1])
+
+
+# ── Feet-on-ground for keyframe sequences (Rebuild-C) ─────────────────────
+# The stage foot-lock in cartoon_engine owns the FINAL anchor, but a
+# keyframe sequence that lifts both feet mid-gesture would fight it:
+# the lock can only shift the whole actor, it cannot re-plant a foot
+# the pose itself raised. These helpers measure the LOWER foot from
+# the pose's own leg chain — the same geometry
+# draw_stickman_on_image uses (upper leg 82, lower leg 80, hip
+# offsets, leg_rot = rot * 0.16 except full-rotation anims) — and
+# clamp ``dy`` so the lower foot stays on the planted line the shot
+# started from. Only the keyframe sequences owned by this module are
+# clamped (family gestures, the held rescue, golden beats 1-2):
+# analytic presets keep their own stride bob, and airborne verbs
+# (AIRBORNE_VERBS in character_director, asserted equal to
+# shot_contract._AIRBORNE_ANIMS by probe) are exempt by design.
+_FOOT_REF_CACHE: dict = {}
+_FULL_ROT_ANIMS = frozenset({
+    "freefall", "fall_tumble", "backflip_spin", "lie_flat_floor",
+    "faint_flat", "crawl_ground", "fly_sky",
+})
+
+
+def _foot_local_ys(pose: dict, anim: str) -> tuple:
+    """(left, right) foot Y in hip-local units (s=1, hip at origin).
+
+    Front-facing geometry (hip_off 21): pose values are
+    facing-invariant joint angles, so the planted line measured
+    here is the same in every facing the draw code renders.
+    """
+    leg_rot = pose["rot"] if str(anim) in _FULL_ROT_ANIMS else pose["rot"] * 0.16
+    sx_m, sy_m = pose["sx_mod"], pose["sy_mod"]
+    ca, sa = math.cos(leg_rot), math.sin(leg_rot)
+    hip_off = 21.0
+
+    def _foot(ox: float, a1: float, a2: float) -> float:
+        mx = ox + math.cos(a1) * 82.0
+        my = 4.0 + math.sin(a1) * 82.0
+        ex = mx + math.cos(a2) * 80.0
+        ey = my + math.sin(a2) * 80.0
+        lx, ly = ex * sx_m, ey * sy_m
+        return lx * sa + ly * ca
+
+    return (_foot(-hip_off, pose["l_hip"], pose["l_kn"]),
+            _foot(hip_off, pose["r_hip"], pose["r_kn"]))
+
+
+def _planted_line(anim: str, dur: float) -> float:
+    """Screen-local Y of the planted foot for ``anim`` at shot start.
+
+    Measured from the filtered pose at t=0 (no action overlay), so
+    the reference is the pose the shot actually opens with. Cached
+    per (anim, dur): it depends only on those two.
+    """
+    key = (str(anim), round(float(dur), 2))
+    cached = _FOOT_REF_CACHE.get(key)
+    if cached is not None:
+        return cached
+    pose0 = compute_pose(anim, 0.0)
+    ref = pose0["dy"] + max(_foot_local_ys(pose0, anim))
+    if len(_FOOT_REF_CACHE) > 256:
+        _FOOT_REF_CACHE.clear()
+    _FOOT_REF_CACHE[key] = ref
+    return ref
+
+
+def _clamp_feet_to_ground(pose: dict, anim: str, ref: float,
+                          tol: float = 6.0) -> dict:
+    """Shift ``dy`` only, so the lower foot rests on ``ref``.
+
+    Legs are never re-angled: the clamp only removes the vertical
+    float/sink the overlay introduced. Within ``tol`` local units
+    the pose is untouched (breathing bob survives).
+    """
+    out = dict(pose)
+    lower = pose["dy"] + max(_foot_local_ys(pose, anim))
+    if lower < ref - tol:
+        out["dy"] = pose["dy"] + (ref - lower)
+    elif lower > ref + tol:
+        out["dy"] = pose["dy"] - (lower - ref)
     return out
 
 
@@ -381,6 +537,29 @@ def _apply_shot_pose_keyframes(filtered: dict, anim: str, t: float,
     if not anim or anim == "none" or dur is None or dur <= 0.0:
         return filtered
     u = min(1.0, max(0.0, t / dur))
+
+    # Rebuild-C golden beats: the canonical verb fly_forward_east on
+    # fly_sky drives the 4-beat inertia sequence (walk -> sudden
+    # stop -> horizontal flight -> impact shake) as the pose itself,
+    # sampled at this frame's own shot progress. Beats 1-2 are
+    # foot-clamped to the walk planted line (the flight beats are
+    # airborne and exempt). A plain fly_sky shot never reaches
+    # here: _resolve_golden_flight only fires on the golden verb.
+    golden = _resolve_golden_flight(action_text, anim)
+    if golden is not None:
+        _verb, _knots = golden
+        sampled = _sample_gesture_keyframes(_knots, u, filtered)
+        if u < 0.40:
+            # Feet stay planted through the stop beat, then the
+            # clamp fades out over the fling (u 0.30-0.40) so the
+            # release into flight cannot step dy: the correction
+            # is a continuous function of u, fading to zero.
+            _walk_pose0 = compute_pose("walk_casual", 0.0)
+            _ref = _walk_pose0["dy"] + max(_foot_local_ys(_walk_pose0, "walk_casual"))
+            _clamped = _clamp_feet_to_ground(sampled, anim, _ref, tol=4.0)
+            _w = 1.0 if u < 0.30 else 1.0 - _smootherstep((u - 0.30) / 0.10)
+            sampled["dy"] = sampled["dy"] + (_clamped["dy"] - sampled["dy"]) * _w
+        return _clamp_pose(sampled)
 
     family = _resolve_action_family(action_text, anim)
     if family is not None:
@@ -469,6 +648,10 @@ def _apply_shot_pose_keyframes(filtered: dict, anim: str, t: float,
         out["head_tilt"] = out["head_tilt"] + 0.025 * math.sin(t * 10.0 + 0.7) * env
         out["r_sh"] = out["r_sh"] + 0.03 * wob * env
         out["l_sh"] = out["l_sh"] - 0.03 * wob * env
+    # Rebuild-C: the held sweep's dy sink must not push the feet
+    # below the ground plane (the sweep never touches the legs, so
+    # the clamp only removes the sink/float it introduced).
+    out = _clamp_feet_to_ground(out, anim, _planted_line(anim, dur))
     return _clamp_pose(out)
 
 
@@ -498,7 +681,39 @@ def _apply_action_family_pose(base: dict, anim: str, t: float, u: float,
     enter envelope plus creep. The legacy parametric branches below
     remain as fallbacks for when no keyframe table resolves; the
     keyframe path is authoritative whenever it does.
+
+    Rebuild-C: ALL families now resolve through the single verb
+    driver (``director_verb_keyframes``): absolute keyframe tables
+    for reach/wave/look/shield/freeze, blend-weight sequences for
+    locomotion/swim. Absolute sequences are foot-clamped (legs are
+    never driven by the knots, so the clamp only removes overlay
+    float/sink); freeze keeps its band-limited tremble on top of
+    its knots. Point has no weight knots (its sequence is built
+    from the idea_point preset at frame time) and falls through
+    to the existing point path below.
     """
+    _driver = _resolve_verb_driver(action_text, anim)
+    if _driver is not None:
+        _kind, _drv, _knots = _driver
+        if _kind == "absolute":
+            _sampled = _sample_gesture_keyframes(_knots, u, base)
+            if family == "freeze":
+                _env = _smootherstep((u - 0.05) / 0.20) * (1.0 - _smootherstep((u - 0.80) / 0.20))
+                _wob = math.sin(t * 10.0)
+                _sampled["dx"] = _sampled["dx"] + 2.2 * _wob * _env
+                _sampled["head_tilt"] = _sampled["head_tilt"] + 0.025 * math.sin(t * 10.0 + 0.7) * _env
+            _ref = _planted_line(anim, dur)
+            return _clamp_pose(_clamp_feet_to_ground(_sampled, anim, _ref))
+        if _kind == "blend" and _knots is not None:
+            _w = _sample_weight_knots(_knots, u)
+            _tgt = resolve_anim_pose(_drv, t, dur, action_text=None)
+            _out = dict(base)
+            for key in _NUMERIC_POSE_KEYS:
+                _out[key] = base[key] + (_tgt[key] - base[key]) * _w
+            if _w >= 0.5:
+                for key in ("eye_mode", "brow_mode", "mouth_mode", "fx"):
+                    _out[key] = _tgt[key]
+            return _out
     # Hold-style gestures arrive progressively across most of the
     # shot; locomotion presets carry their own continuous motion.
     _enter_span = 0.80 if family in ("reach", "wave", "point", "shield",
@@ -568,7 +783,11 @@ def _apply_action_family_pose(base: dict, anim: str, t: float, u: float,
             if u >= 0.40:
                 for key in ("eye_mode", "brow_mode", "mouth_mode", "fx"):
                     out[key] = tgt[key]
-            return out
+            # Rebuild-C: the point sequence drives arms/head only, so
+            # its feet stay planted like every other absolute
+            # sequence (the legacy path returned unclamped).
+            return _clamp_pose(_clamp_feet_to_ground(
+                out, anim, _planted_line(anim, dur)))
     if family in ("point", "shield", "locomotion", "locomotion_fast", "swim"):
         preset = {"point": "idea_point", "shield": "shield_duck",
                   "locomotion": "walk_casual", "locomotion_fast": "run_fast",
@@ -2121,22 +2340,32 @@ def draw_stickman_on_image(
         fcy = base_y - 70.0 * s + bob
         d.ellipse([fcx - 122 * ts, fcy + 6 * ts, fcx + 122 * ts, fcy + 178 * ts],
                   fill=(10, 12, 22, 90))
+        # Rebuild-C black-disc fix: with a silhouette facing every
+        # fill above is near-black (hoodie_main 11,14,26; arms
+        # hoodie_dark 7,9,18), so the figure read as one black disc
+        # on bird-eye shots (baseline F1). A silhouette keeps its
+        # dark body but gets the same cyan rim the silhouette face
+        # uses, and the arms swing gently with t so consecutive
+        # frames are not identical.
+        _rim = (125, 211, 252, 255) if is_sil else (10, 12, 22, 255)
+        _arm_fill = hoodie_hi if is_sil else hoodie_dark
+        _swing = math.sin(float(t) * 2.2) * 14.0 * ts
         # Arms: short capsules angled out from the shoulders.
         for _side in (-1, 1):
             ax0, ay0 = fcx + _side * 92 * ts, fcy + 8 * ts
-            ax1, ay1 = fcx + _side * 128 * ts, fcy + 82 * ts
-            d.line([(ax0, ay0), (ax1, ay1)], fill=hoodie_dark, width=max(8, int(26 * ts)))
+            ax1, ay1 = fcx + _side * 128 * ts, fcy + 82 * ts + _side * _swing
+            d.line([(ax0, ay0), (ax1, ay1)], fill=_arm_fill, width=max(8, int(26 * ts)))
             d.ellipse([ax1 - 17 * ts, ay1 - 17 * ts, ax1 + 17 * ts, ay1 + 17 * ts],
-                      fill=(232, 196, 160, 255), outline=(10, 12, 22, 255),
+                      fill=(232, 196, 160, 255), outline=_rim,
                       width=max(2, int(3 * ts)))
         # Shoulders / back in the hoodie colour.
         d.ellipse([fcx - 108 * ts, fcy - 52 * ts, fcx + 108 * ts, fcy + 96 * ts],
-                  fill=hoodie_main, outline=(10, 12, 22, 255), width=max(3, int(5 * ts)))
+                  fill=hoodie_main, outline=_rim, width=max(3, int(5 * ts)))
         d.ellipse([fcx - 68 * ts, fcy - 40 * ts, fcx + 68 * ts, fcy + 34 * ts],
                   fill=hoodie_hi)
         # Head: hair disc seen from above + crown swirl, no face.
         d.ellipse([fcx - 54 * ts, fcy - 62 * ts, fcx + 54 * ts, fcy + 46 * ts],
-                  fill=(18, 18, 26, 255), outline=(10, 12, 22, 255),
+                  fill=(18, 18, 26, 255), outline=_rim,
                   width=max(3, int(5 * ts)))
         d.ellipse([fcx - 26 * ts, fcy - 38 * ts, fcx + 26 * ts, fcy + 14 * ts],
                   fill=(58, 58, 76, 255))

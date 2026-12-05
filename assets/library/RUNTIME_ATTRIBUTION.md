@@ -29,6 +29,10 @@ same `iconify_engine` fetch path and are covered by the same table below.
 | `twemoji` | CC BY 4.0 | YES — credit Twitter/Twemoji + link + indicate changes | Twitter — https://github.com/jdecked/twemoji — license: https://creativecommons.org/licenses/by/4.0/ |
 | `game-icons` | CC BY 3.0 (per author; a few CC0) | YES — per-author credit: "Icons made by {author}. Available on https://game-icons.net" | GameIcons — https://github.com/game-icons/icons — license: https://github.com/game-icons/icons/blob/master/license.txt |
 
+REBUILD-B (2026-12-05) adds NO runtime set and changes no runtime
+behaviour: the 45 new files are vendored only, with per-file attribution
+in `NOTICE.md` §5 and `manifest.json`. The runtime path below is unchanged.
+
 License facts re-verified 2026-12-04 from the Iconify collections API
 license objects + `iconify/icon-sets` `collections.md` (see
 `SOURCES.md`), and re-verified 2026-12-05 (R7-C) from the origins,

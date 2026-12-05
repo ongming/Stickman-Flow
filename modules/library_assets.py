@@ -1,7 +1,8 @@
 """
 library_assets.py — resolver for the VENDORED SVG library (R6-E).
 
-The vendored subset lives in ``assets/library/`` (28 files, see
+The vendored subset lives in ``assets/library/`` (73 files after
+REBUILD-B, 2026-12-05: 28 from R6-E + 45 new; see
 ``assets/library/manifest.json`` + ``NOTICE.md`` + ``SOURCES.md``).
 This module is the ONLY code path that reads those files: stream B
 (the composer) resolves a library asset through here, never by
@@ -16,9 +17,13 @@ Style contract (COMPOSER_PLAN §6, LIBRARY_EVALUATION §5):
 * Recolour maps original fills onto the shot palette by ROLE
   (``body`` / ``trim`` / ``accent``), keeping the INK outline
   (``#141724``) and ``paint-order="stroke fill"``. Assets whose fills
-  carry meaning (the traffic light) or that contain baked gradients
-  are returned in their ORIGINAL colours with a recorded note
-  ("không recolor được") — never silently re-mapped.
+  carry meaning (the traffic light), that contain baked gradients,
+  or whose scene/sky meaning role-recolour destroys (REBUILD-B: the
+  two ``cloud`` pictograms, ``fluent-emoji-flat:volcano`` and
+  ``fluent-emoji-flat:sunset`` — eye-checked on probe renders) are
+  returned in their ORIGINAL colours with a recorded note
+  ("không recolor được") — never silently re-mapped; palette
+  unification for them comes from the single atmosphere pass.
 * Every returned document is sanitized (no ``script`` /
   ``foreignObject`` / ``iframe`` / raster / text / font, no ``on*``
   attributes) and its ``id`` attributes are namespaced per canonical,

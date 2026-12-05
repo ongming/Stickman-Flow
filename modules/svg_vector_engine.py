@@ -1775,6 +1775,108 @@ def _fx_fragment(token: str, rng: random.Random, theme: Optional[str] = None,
     return ""
 
 
+# ── REBUILD-A2: composer draw plan + FX status (record only) ────────────
+# Pure helpers for the scene-graph composer record
+# (world_composer.build_composer_record). They change NO pixels: the
+# draw plan below DESCRIBES the raster order the existing builders
+# already use (background -> midground -> foreground, hero composite,
+# ONE camera crop, FX last), and the FX status is DERIVED from
+# _fx_fragment itself (a token is "implemented" exactly when the
+# fragment emitter returns markup for it). The single exception to
+# the order — streak-type FX composited AFTER the actor — is the
+# probed Round 6-B decision (streak_overlay_svg, option (a)); it is
+# recorded as such, never generalised to other foreground objects.
+# The hero is ALWAYS the vector rig (stickman_rig /
+# character_director / cartoon_engine); library art is never the
+# hero — resolve_scene_object_fragment refuses hero characters
+# (``hero_rig:never_library``) and this plan states the same rule.
+
+# Golden FX vocabulary with no _fx_fragment implementation yet
+# (SHOT_SPEC_DESIGN.md §1.5 / COMPOSER_PLAN §1.5). Keep in sync with
+# shot_contract._SHOT_SPEC_FX_PENDING — the same keep-in-sync
+# comment pattern that module uses for script_gen. A token in this
+# set is "pending", never silently treated as implemented.
+_PENDING_FX_TOKENS = frozenset({
+    "speed_lines", "impact_shake", "motion_blur_background",
+})
+
+# Streak-type FX: the ONLY fx allowed a post-actor overlay layer
+# (Round 6-B probe verdict, streak_overlay_svg).
+_STREAK_FX_TOKENS = frozenset({"speed_lines"})
+
+
+def fx_fragment_status(token: str) -> str:
+    """Status of one fx token: ``implemented`` / ``pending`` / ``unknown``.
+
+    Derived, not listed: the token is implemented exactly when
+    :func:`_fx_fragment` returns markup for it (fixed seed, so the
+    answer is deterministic). Pending tokens are the golden
+    vocabulary above; anything else is unknown. Never raises.
+    """
+    try:
+        tok = str(token or "").strip()
+        if not tok:
+            return "unknown"
+        frag = _fx_fragment(tok, random.Random(0))
+        if frag:
+            return "implemented"
+        if tok in _PENDING_FX_TOKENS:
+            return "pending"
+        return "unknown"
+    except Exception:
+        return "unknown"
+
+
+def composer_draw_plan(scene: dict, fx_tokens=None) -> dict:
+    """The raster plan for one shot, as data for the composer record.
+
+    Pure: reads framing / movement / zoom / fx from the scene's
+    shot_spec (validated upstream) and falls back to the scene's
+    own shot_type / camera_motion fields when there is no spec —
+    the same fallback the compositor uses. Narration is never read.
+    The plan names ONE camera crop (``_apply_shot_camera``) and the
+    single atmosphere order (``ATMOSPHERE_ORDER``); it does not
+    re-implement either.
+    """
+    try:
+        spec = scene.get("shot_spec") if isinstance(scene, dict) else None
+        camera = spec.get("camera") if isinstance(spec, dict) else None
+        if not isinstance(camera, dict):
+            camera = {}
+        framing = str(camera.get("framing") or scene.get("shot_type") or "medium")
+        movement = str(camera.get("movement") or scene.get("camera_motion") or "zoom_in")
+        try:
+            zoom = float(camera.get("zoom") if camera.get("zoom") is not None else 1.0)
+        except (TypeError, ValueError):
+            zoom = 1.0
+        tokens = list(fx_tokens) if isinstance(fx_tokens, (list, tuple)) else []
+        if not tokens and isinstance(spec, dict) and isinstance(spec.get("fx"), list):
+            tokens = [str(t) for t in spec.get("fx")]
+        fx = []
+        for tok in tokens:
+            status = fx_fragment_status(tok)
+            fx.append({
+                "token": str(tok),
+                "status": status,
+                "layer": "post_actor_overlay" if tok in _STREAK_FX_TOKENS else "post_crop",
+            })
+        return {
+            "layers": ["background", "midground", "foreground"],
+            "hero": {"source": "rig", "note": "hero always from stickman_rig/character_director/cartoon_engine, never library art"},
+            "camera": {"framing": framing, "movement": movement, "zoom": zoom,
+                       "crop": "single", "crop_fn": "_apply_shot_camera"},
+            "atmosphere": {"passes": 1, "order": list(ATMOSPHERE_ORDER)},
+            "fx": fx,
+        }
+    except Exception:
+        return {"layers": ["background", "midground", "foreground"],
+                "hero": {"source": "rig", "note": "hero always from rig, never library art"},
+                "camera": {"framing": "medium", "movement": "zoom_in", "zoom": 1.0,
+                           "crop": "single", "crop_fn": "_apply_shot_camera"},
+                "atmosphere": {"passes": 1, "order": list(ATMOSPHERE_ORDER)},
+                "fx": []}
+
+
 # ── Phase 6: shot-intent compositions ─────────────────────────────────────
 # Hand-drawn hero props (pure SVG, no network, seeded only for dust).
 # Every hero fragment carries data-hero / data-hero-w so QA and tests can

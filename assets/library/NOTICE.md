@@ -1,7 +1,8 @@
 # NOTICE — vendored SVG library (`assets/library/`)
 
-Vendored 2026-12-04 (round R6-E) from the sources in `SOURCES.md`. Only the
-28 files listed in `manifest.json` are vendored here. Every file was
+Vendored 2026-12-04 (round R6-E) from the sources in `SOURCES.md`, plus
+45 more files vendored 2026-12-05 (round REBUILD-B, see §5). Only the
+73 files listed in `manifest.json` are vendored here. Every file was
 sanitized before committing (dangerous elements/attributes removed, `id`s
 namespaced per asset, `width`/`height` normalised from `1em` to the viewBox
 size); colours in the committed files are the upstream colours, unchanged.
@@ -186,7 +187,67 @@ If you use them in one of your project, don't hesitate to drop a message to dela
 More info and icons available at https://game-icons.net
 ```
 
-## 4. What is NOT in this directory (and why)
+## 5. REBUILD-B (2026-12-05) — 45 additional files
+
+- **fluent-emoji-flat — MIT (11 files):** `coral.svg`, `spiral-shell.svg`,
+  `cloud.svg`, `gem-stone.svg`, `egg.svg`, `nest-with-eggs.svg`,
+  `deciduous-tree.svg`, `jellyfish.svg`, `volcano.svg`, `sunset.svg`,
+  `crystal-ball.svg`. Same MIT notice as §1 (Microsoft Corporation);
+  the license text was re-fetched verbatim from
+  https://raw.githubusercontent.com/microsoft/fluentui-emoji/main/LICENSE
+  on 2026-12-05 (HTTP 200, 1141 bytes, SHA-256
+  `c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383`).
+- **noto — Apache 2.0 (6 files):** `bubbles.svg`, `spiral-shell.svg`,
+  `cloud.svg`, `gem-stone.svg`, `egg.svg`, `deciduous-tree.svg`. Same
+  Apache 2.0 header as §2; `noto-LICENSE.txt` was re-fetched and its
+  SHA-256 re-verified unchanged
+  (`611ceab36dae96644ca84e8ace6873821790192bf6f73b0d0624a21b24b4b332`).
+- **game-icons — CC BY 3.0, per-author attribution (28 files):** taken
+  from the upstream repo at the author folder recorded in
+  `manifest.json` (`upstream_path`), plate path removed, glyph fill
+  normalised `#fff` → `currentColor` (same transforms as §3). The
+  `license.txt` was re-fetched verbatim from
+  https://raw.githubusercontent.com/game-icons/icons/master/license.txt
+  on 2026-12-05 (HTTP 200, 1421 bytes, SHA-256
+  `fac95252798668fab5ea2cb08338f2ebc6bf894a72b19a15af1ca62f0a6d2e79`);
+  the §3.1 quotation is byte-identical to it.
+
+  | Author | Files |
+  |---|---|
+  | Skoll | zeppelin, pocket-watch |
+  | Delapouite | coral, fern, fire-gem, steam-locomotive, rope-bridge, broken-wall, brick-pile, falling-rocks, high-grass, waterfall, island, traffic-cone, ancient-ruins |
+  | Lorc | bubbles, spiral-shell, dinosaur-egg, crystal-cluster, floating-crystal, fluffy-cloud, gears, cog, lantern, pine-tree, jellyfish, burning-embers |
+  | Caro Asercion | clock-tower |
+
+  Credit line per icon, as required by `license.txt`:
+  "Icons made by {author}. Available on https://game-icons.net".
+  Authors were resolved from the GitHub API recursive tree of
+  `game-icons/icons` (`master`, not truncated) — each new file exists
+  at exactly one author folder (except `cog`, where the `badges/`
+  variant was not used; the `lorc/cog.svg` file was vendored).
+  Geometry was checked against the Iconify-served file for the same
+  icon: the numeric sequences differ slightly (upstream edits and
+  Iconify's command-letter normalisation), so the upstream file is
+  the vendored authority and the Iconify comparison is recorded as
+  informational only in `SOURCES.md` — the vendored files are NOT
+  claimed byte-identical to the Iconify-served files.
+- **Recolour:** 41 of the 45 use `recolor_mode: "roles"`. Four are
+  `"original"` (recorded in `manifest.json` with reasons, eye-checked
+  on probe renders 2026-12-05): `fluent-emoji-flat:cloud`,
+  `noto:cloud`, `fluent-emoji-flat:volcano`,
+  `fluent-emoji-flat:sunset` — role recolour destroyed their meaning
+  (solid red cloud, yellow triangle volcano, flat yellow sunset
+  block). They keep original colours; palette unification comes from
+  the single atmosphere pass, as for `noto:vertical-traffic-light`.
+- **Kenney re-test (2026-12-05):** `GET
+  https://kenney.nl/download-link/1` and the Background Elements pack
+  page both returned HTTP 403 Forbidden from this VM. Zero Kenney
+  files vendored, as in R6-E/R6-LIB.
+- Changes made to the files: see the header of this notice (sanitize,
+  id-namespacing, `1em` → viewBox size; game-icons plate removal +
+  fill normalisation). No colours were changed in the committed files.
+
+## 6. What is NOT in this directory (and why)
 
 - **openmoji / twemoji**: CC BY-SA 4.0 / CC BY 4.0 — not vendored in the
   primary subset. Runtime fetching of those sets is covered by

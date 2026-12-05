@@ -235,6 +235,34 @@ _QUERY_ALIASES = {
     "dinosaur herd": "herd",
     "herd of dinosaurs": "herd",
     "flock of birds": "flock",
+    # REBUILD-B (2026-12-05): phrases naming a distinct vendored
+    # library stem (no registry/painter canonical of the same name).
+    # Deliberately NOT aliased: "coral"/"bubbles"/"spiral shell"/
+    # "jellyfish"/"cloud"/"egg"/"volcano"/"clock tower" — those names
+    # collide with a registry/painter canonical or are ambiguous
+    # across vendored sets, so they resolve only via the qualified
+    # "set:name" id or via the registry/painter that already owns
+    # the name (see UNMAPPED_FILENAME_STEMS).
+    "fern": "fern",
+    "waterfall": "waterfall",
+    "island": "island",
+    "cog": "cog",
+    "brick pile": "brick_pile",
+    "falling rocks": "falling_rocks",
+    "high grass": "high_grass",
+    "burning embers": "burning_embers",
+    "traffic cone": "traffic_cone",
+    "pocket watch": "pocket_watch",
+    "steam locomotive": "steam_locomotive",
+    "rope bridge": "rope_bridge",
+    "broken wall": "broken_wall",
+    "ancient ruins": "ancient_ruins",
+    "crystal cluster": "crystal_cluster",
+    "floating crystal": "floating_crystal",
+    "fire gem": "fire_gem",
+    "pine tree": "pine_tree",
+    "dinosaur egg": "dinosaur_egg",
+    "fluffy cloud": "fluffy_cloud",
 }
 
 
@@ -305,6 +333,33 @@ _VENDORED_LIBRARY_IDS = frozenset({
     "game-icons:tv-tower", "game-icons:office-chair",
     "game-icons:trash-can", "game-icons:street-light",
     "game-icons:dust-cloud", "game-icons:shattered-glass",
+    # REBUILD-B (2026-12-05): 45 new vendored files; see manifest.json.
+    # Qualified ids only for stems that collide with a registry/painter
+    # canonical or that are ambiguous across sets (coral, bubbles,
+    # spiral-shell, cloud, gem-stone, egg, deciduous-tree, jellyfish,
+    # volcano, clock-tower): those stems are in UNMAPPED_FILENAME_STEMS
+    # below and resolve ONLY via the qualified "set:name" form.
+    "game-icons:zeppelin", "game-icons:coral", "game-icons:bubbles",
+    "game-icons:spiral-shell", "game-icons:fern",
+    "game-icons:dinosaur-egg", "game-icons:crystal-cluster",
+    "game-icons:floating-crystal", "game-icons:fluffy-cloud",
+    "game-icons:clock-tower", "game-icons:gears", "game-icons:cog",
+    "game-icons:lantern", "game-icons:fire-gem",
+    "game-icons:pine-tree", "game-icons:steam-locomotive",
+    "game-icons:rope-bridge", "game-icons:broken-wall",
+    "game-icons:brick-pile", "game-icons:falling-rocks",
+    "game-icons:high-grass", "game-icons:jellyfish",
+    "game-icons:waterfall", "game-icons:island",
+    "game-icons:burning-embers", "game-icons:traffic-cone",
+    "game-icons:pocket-watch", "game-icons:ancient-ruins",
+    "fluent-emoji-flat:coral", "fluent-emoji-flat:spiral-shell",
+    "fluent-emoji-flat:cloud", "fluent-emoji-flat:gem-stone",
+    "fluent-emoji-flat:egg", "fluent-emoji-flat:nest-with-eggs",
+    "fluent-emoji-flat:deciduous-tree", "fluent-emoji-flat:jellyfish",
+    "fluent-emoji-flat:volcano", "fluent-emoji-flat:sunset",
+    "fluent-emoji-flat:crystal-ball",
+    "noto:bubbles", "noto:spiral-shell", "noto:cloud",
+    "noto:gem-stone", "noto:egg", "noto:deciduous-tree",
 })
 
 # Unqualified stems with exactly ONE canonical. Ambiguous stems
@@ -363,6 +418,34 @@ _LIBRARY_FILENAME_STEMS = {
     "layered-clouds": "layered_clouds",
     "tire-smoke": "tire_smoke",
     "smoke-plume": "smoke_plume",
+    # REBUILD-B (2026-12-05): unqualified stems unique in the subset
+    # and not equal to any registry/painter canonical.
+    "zeppelin": "game-icons:zeppelin",
+    "fern": "game-icons:fern",
+    "dinosaur-egg": "game-icons:dinosaur-egg",
+    "crystal-cluster": "game-icons:crystal-cluster",
+    "floating-crystal": "game-icons:floating-crystal",
+    "fluffy-cloud": "game-icons:fluffy-cloud",
+    "gears": "game-icons:gears",
+    "cog": "game-icons:cog",
+    "lantern": "game-icons:lantern",
+    "fire-gem": "game-icons:fire-gem",
+    "pine-tree": "game-icons:pine-tree",
+    "steam-locomotive": "game-icons:steam-locomotive",
+    "rope-bridge": "game-icons:rope-bridge",
+    "broken-wall": "game-icons:broken-wall",
+    "brick-pile": "game-icons:brick-pile",
+    "falling-rocks": "game-icons:falling-rocks",
+    "high-grass": "game-icons:high-grass",
+    "waterfall": "game-icons:waterfall",
+    "island": "game-icons:island",
+    "burning-embers": "game-icons:burning-embers",
+    "traffic-cone": "game-icons:traffic-cone",
+    "pocket-watch": "game-icons:pocket-watch",
+    "ancient-ruins": "game-icons:ancient-ruins",
+    "sunset": "fluent-emoji-flat:sunset",
+    "crystal-ball": "fluent-emoji-flat:crystal-ball",
+    "nest-with-eggs": "fluent-emoji-flat:nest-with-eggs",
 }
 
 # Stems investigated in R6-LIB / R6-E with NO canonical. Recorded so a
@@ -370,9 +453,19 @@ _LIBRARY_FILENAME_STEMS = {
 # "brick"/"sidewalk"/"skyscraper" name a part / surface / horizon
 # mechanism rather than a drawable object, "speed-boat" /
 # "high-speed-train" are not streaks, and a bare "bệ" is ambiguous.
+# REBUILD-B stems with NO unqualified canonical (recorded, never
+# guessed): "coral"/"bubbles"/"spiral-shell"/"cloud"/"gem-stone"/
+# "egg"/"deciduous-tree"/"jellyfish" exist in 2-3 vendored sets, so a
+# bare stem cannot choose a set; "volcano" is a registry/painter
+# canonical (registry volcano leads; fluent volcano is qualified-only)
+# and "clock-tower" is the painter canonical clock_tower (painter
+# leads; game-icons clock-tower is qualified-only). "chimney" was not
+# vendored (registry _structure chimney leads).
 UNMAPPED_FILENAME_STEMS = frozenset({
     "f1-car", "brick", "sidewalk", "skyscraper",
     "speed-boat", "high-speed-train", "bệ",
+    "coral", "bubbles", "spiral-shell", "cloud", "gem-stone", "egg",
+    "deciduous-tree", "jellyfish", "volcano", "clock-tower", "chimney",
 })
 
 _NUM_SUFFIX_RE = re.compile(r"^(?P<stem>.*?)(?:[_\-.]v?\d+|[_-]\d+[a-z]?)$")
